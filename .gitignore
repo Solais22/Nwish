@@ -1,0 +1,9 @@
+target/
+prueba/*
+!prueba/fixtures-aes256/
+*.log
+*.zip
+*.docx
+*.pdf
+.venv/
+*~

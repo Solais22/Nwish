@@ -1,0 +1,43 @@
+[package]
+name = "nwish"
+version = "0.49.0"
+edition = "2021"
+description = "Nwish: motor offline de conversión Word (.docx) a PDF y PDF a Word para Amaranto, en Rust"
+license = "Apache-2.0"
+
+[[bin]]
+name = "nwish"
+path = "src/bin/nwish.rs"
+
+[[bin]]
+name = "vera-ojos"
+path = "src/bin/vera_ojos.rs"
+
+[dependencies]
+zip = "2"
+quick-xml = "0.37"
+printpdf = { version = "0.7", features = ["embedded_images"] }
+ttf-parser = "0.21"
+lopdf = "0.31"
+png = "0.17"
+flate2 = "1"
+image = { version = "0.24", default-features = false, features = ["png", "jpeg"] }
+rustybuzz = "0.14"
+# Decodificadores de imagen para PDF->Word (v0.6): JPEG 2000, fax
+# CCITT (G3/G4) y JBIG2. Librerías libres (MIT/Apache) como piezas.
+jpeg2k = "0.11"
+hayro-ccitt = "0.5"
+hayro-jbig2 = "0.4"
+# Brotli puro en Rust (v0.32): antes se cargaba libbrotlidec.so.1 por
+# dlopen, que en Android casi seguro siempre falla.
+brotli-decompressor = "4"
+# Decodificador JPEG directo (v0.37): se usa en runtime para leer las
+# muestras crudas de los JPEG CMYK/YCCK y convertirlas con nuestra
+# propia matemática (jpeg-decoder es transitivo de `image`, misma versión).
+jpeg-decoder = "0.3"
+sha2 = "0.11.3"
+aes = "=0.8.4"
+
+[profile.release]
+opt-level = 2
+

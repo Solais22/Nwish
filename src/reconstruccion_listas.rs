@@ -1,0 +1,622 @@
+//! Reconstruccion listas (v0.41, punto 5).
+//!
+//! Código movido sin cambios desde src/reconstruccion.rs; solo
+//! cambia la visibilidad a `pub(crate)` y los imports.
+
+use crate::config::Config;
+use crate::lineas::{Linea, segmentos_de_linea, texto_linea};
+use crate::pdf_entrada::Fragmento;
+use crate::documento_logico::ElementoFila;
+
+pub(crate) fn fila_con_huecos(
+    lista: &[&crate::pdf_entrada::ImagenExtraida],
+    fila: Vec<(usize, f32, f32, Option<String>)>,
+) -> Vec<ElementoFila> {
+    let mut pares: Vec<(f32, f32, ElementoFila)> = lista
+        .iter()
+        .zip(fila.into_iter())
+        .map(|(img, t)| (img.x, img.ancho_pt, ElementoFila::de_imagen(t)))
+        .collect();
+    pares.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut x1_prev = f32::NEG_INFINITY;
+    for (x, ancho, el) in pares.iter_mut() {
+        let hueco = if x1_prev.is_finite() {
+            (*x - x1_prev).max(0.0)
+        } else {
+            0.0
+        };
+        el.fijar_hueco(hueco);
+        x1_prev = *x + *ancho;
+    }
+    pares.into_iter().map(|(_, _, el)| el).collect()
+}
+
+/// Un bloque del documento reconstruido.
+
+// (v0.36) Este grupo vive ahora en `crate::lineas`.
+/// Marcador de lista al inicio de una línea.
+pub(crate) struct Marcador {
+    pub(crate) numerada: bool,
+    pub(crate) valor: Option<u32>,
+    /// Caracteres del marcador (sin el espacio posterior).
+    pub(crate) ancho: usize,
+}
+
+pub(crate) fn romano_a_numero(s: &str) -> Option<u32> {
+    // (v0.45, WC) Solo numerales romanos CANÓNICOS: la suma ingenua
+    // aceptaba cualquier ristra de [ivxlcdm], y «LIC.» (abreviatura
+    // de Licenciado/a) se leía como 149 (L=50, I=1, C=100) y marcaba
+    // la línea como ítem numerado. «LIC» no es un numeral válido:
+    // la C (centenas) va después de la I (unidades), y el orden de
+    // magnitud debe ser decreciente salvo los pares sustractivos
+    // (IV IX XL XC CD CM). Se valida la forma canónica
+    // M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3}) y solo
+    // entonces se suma. «IV», «XII», «XVIII» siguen valiendo;
+    // «LIC», «CIL», «VIC», «MIL» (en minúscula o mayúscula) ya no.
+    if !es_romano_canonico(s) {
+        return None;
+    }
+    let valor = |c: char| match c.to_ascii_lowercase() {
+        'i' => Some(1),
+        'v' => Some(5),
+        'x' => Some(10),
+        'l' => Some(50),
+        'c' => Some(100),
+        'd' => Some(500),
+        'm' => Some(1000),
+        _ => None,
+    };
+    let mut total = 0u32;
+    let mut anterior = 0u32;
+    for c in s.chars().rev() {
+        let v = valor(c)?;
+        if v < anterior {
+            total = total.saturating_sub(v);
+        } else {
+            total += v;
+        }
+        anterior = v;
+    }
+    if total > 0 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// ¿Es `s` un numeral romano en forma canónica (1-3999)?
+/// Implementación manual de
+/// ^M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$:
+/// cada grupo de magnitud va en su sitio (millares, centenas,
+/// decenas, unidades) y dentro de cada grupo solo valen sus
+/// símbolos y un único par sustractivo. Insensible a mayúsculas.
+fn es_romano_canonico(s: &str) -> bool {
+    let b: Vec<u8> = s.bytes().map(|c| c.to_ascii_lowercase()).collect();
+    let n = b.len();
+    if n == 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    // Millares: M{0,3}.
+    let mut c = 0;
+    while i < n && b[i] == b'm' && c < 3 {
+        i += 1;
+        c += 1;
+    }
+    // Centenas: CM | CD | D?C{0,3}.
+    if i + 1 < n && b[i] == b'c' && (b[i + 1] == b'm' || b[i + 1] == b'd') {
+        i += 2;
+    } else {
+        if i < n && b[i] == b'd' {
+            i += 1;
+        }
+        let mut c = 0;
+        while i < n && b[i] == b'c' && c < 3 {
+            i += 1;
+            c += 1;
+        }
+    }
+    // Decenas: XC | XL | L?X{0,3}.
+    if i + 1 < n && b[i] == b'x' && (b[i + 1] == b'c' || b[i + 1] == b'l') {
+        i += 2;
+    } else {
+        if i < n && b[i] == b'l' {
+            i += 1;
+        }
+        let mut c = 0;
+        while i < n && b[i] == b'x' && c < 3 {
+            i += 1;
+            c += 1;
+        }
+    }
+    // Unidades: IX | IV | V?I{0,3}.
+    if i + 1 < n && b[i] == b'i' && (b[i + 1] == b'x' || b[i + 1] == b'v') {
+        i += 2;
+    } else {
+        if i < n && b[i] == b'v' {
+            i += 1;
+        }
+        let mut c = 0;
+        while i < n && b[i] == b'i' && c < 3 {
+            i += 1;
+            c += 1;
+        }
+    }
+    i == n
+}
+
+pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcador> {
+    let texto = texto_linea(linea, config);
+    let t = texto.trim_start();
+    let mut chars = t.chars();
+    let primero = chars.next()?;
+    // Viñeta: • ◦ ▪ ▸ – — - * · y los caracteres de viñeta del área de
+    // uso privado que usan Word/LibreOffice en sus PDF (U+F0B7, U+F0A7).
+    if matches!(
+        primero,
+        '•' | '◦' | '▪' | '▸' | '–' | '—' | '-' | '*' | '·' | '\u{f0b7}' | '\u{f0a7}'
+    ) {
+        let segundo = chars.next();
+        if segundo.is_none() || segundo.map(|c| c.is_whitespace()).unwrap_or(false) {
+            return Some(Marcador {
+                numerada: false,
+                valor: None,
+                ancho: 1,
+            });
+        }
+        return None;
+    }
+    // Numerada: dígitos + '.' o ')'.
+    let mut digitos = String::new();
+    let mut i = 0;
+    for c in t.chars() {
+        if c.is_ascii_digit() && digitos.len() < 3 {
+            digitos.push(c);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !digitos.is_empty() {
+        let resto = &t[i..];
+        if let Some(r) = resto
+            .strip_prefix('.')
+            .or_else(|| resto.strip_prefix(')'))
+        {
+            if r.is_empty() || r.starts_with(char::is_whitespace) {
+                return Some(Marcador {
+                    numerada: true,
+                    valor: digitos.parse().ok(),
+                    ancho: i + 1,
+                });
+            }
+        }
+    }
+    // Letra sola: "a." / "b)".
+    if primero.is_ascii_alphabetic() {
+        let resto = &t[1..];
+        if let Some(r) = resto
+            .strip_prefix('.')
+            .or_else(|| resto.strip_prefix(')'))
+        {
+            if r.is_empty() || r.starts_with(char::is_whitespace) {
+                let valor =
+                    (primero.to_ascii_lowercase() as u32).saturating_sub('a' as u32) + 1;
+                return Some(Marcador {
+                    numerada: true,
+                    valor: Some(valor),
+                    ancho: 2,
+                });
+            }
+        }
+    }
+    // Romano: "iv." / "II)" — solo si se lee como número romano válido.
+    let mut romano = String::new();
+    for c in t.chars() {
+        if "ivxlcdmIVXLCDM".contains(c) && romano.len() < 5 {
+            romano.push(c);
+        } else {
+            break;
+        }
+    }
+    if romano.len() >= 2 {
+        let resto = &t[romano.len()..];
+        if let Some(r) = resto
+            .strip_prefix('.')
+            .or_else(|| resto.strip_prefix(')'))
+        {
+            if (r.is_empty() || r.starts_with(char::is_whitespace))
+                && romano_a_numero(&romano).is_some()
+            {
+                return Some(Marcador {
+                    numerada: true,
+                    valor: romano_a_numero(&romano),
+                    ancho: romano.len() + 1,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Quita el marcador del inicio de una línea (clonada).
+pub(crate) fn quitar_marcador(linea: &Linea, ancho: usize) -> Linea {
+    let mut l = linea.clone();
+    let mut por_quitar = ancho;
+    let mut frags: Vec<Fragmento> = Vec::new();
+    for mut frag in l.fragmentos.drain(..) {
+        if por_quitar > 0 {
+            let n = frag.texto.chars().count();
+            if n <= por_quitar {
+                por_quitar -= n;
+                continue; // fragmento entero era el marcador
+            }
+            let resto: String = frag.texto.chars().skip(por_quitar).collect();
+            frag.texto = resto.trim_start().to_string();
+            por_quitar = 0;
+        }
+        frags.push(frag);
+    }
+    l.fragmentos = frags;
+    if let Some(prim) = l.fragmentos.first() {
+        l.x = prim.x;
+    }
+    l
+}
+
+/// Parte una línea de lista en un ítem por columna cuando trae
+/// varias columnas de lista en la misma base (v0.43, punto 12).
+///
+/// Diagnóstico (Cosmos, página «Autores»): la lista va en dos
+/// columnas lado a lado (15 filas × 2 nombres) y cada fila llega
+/// como UNA línea — un solo renglón con dos viñetas — porque el
+/// detector de columnas (`detectar_banda_columnas`) rechaza la
+/// banda cuando ambos lados comparten las bases: las filas de una
+/// tabla también las comparten, y la guarda no las distingue de
+/// dos columnas de texto. La línea salía como un solo ítem con los
+/// dos nombres juntos («Antxón Alberdi (coord.) • Martín
+/// Guerrero»): faltaba el espacio — la separación de columnas —
+/// entre nombres, y la lista empezaba pegada al párrafo
+/// introductorio como si fuera parte de ella.
+///
+/// Regla general (vale para cualquier PDF, no solo para el Cosmos):
+/// una línea que empieza con marcador de lista y se parte en dos o
+/// más segmentos (hueco ≥ `hueco_segmento_min_pt`) es un ítem por
+/// segmento, SI cada segmento empieza con su propio marcador. Si
+/// algún segmento no trae marcador, no se parte: una viñeta con una
+/// nota al margen en la misma base no son dos ítems. Cada ítem
+/// conserva la base de la fila (misma y) y su x propia, así que el
+/// agrupado posterior los trata como ítems seguidos de la misma
+/// lista (mismo numId en viñetas; en numeradas, el valor de cada
+/// marcador manda en la continuidad, como siempre).
+pub(crate) fn partir_lineas_lista_multisegmento(
+    lineas: &[Linea],
+    config: &Config,
+) -> Vec<Linea> {
+    let mut out: Vec<Linea> = Vec::with_capacity(lineas.len());
+    for linea in lineas {
+        // Solo líneas que empiezan con marcador de lista.
+        if marcador_de_linea(linea, config).is_none() {
+            out.push(linea.clone());
+            continue;
+        }
+        let segmentos = segmentos_de_linea(linea, config.hueco_segmento_min_pt);
+        if segmentos.len() < 2 {
+            out.push(linea.clone());
+            continue;
+        }
+        // Cada segmento debe empezar con su propio marcador; si
+        // alguno no lo trae, la línea queda como estaba.
+        let mut sublineas: Vec<Linea> = Vec::with_capacity(segmentos.len());
+        let mut vale = true;
+        for (_, frags) in &segmentos {
+            let sub = Linea {
+                fragmentos: frags.clone(),
+                x: frags[0].x,
+                y: linea.y,
+                tamano: linea.tamano,
+                capitular: None,
+            };
+            if marcador_de_linea(&sub, config).is_none() {
+                vale = false;
+                break;
+            }
+            sublineas.push(sub);
+        }
+        if vale {
+            out.extend(sublineas);
+        } else {
+            out.push(linea.clone());
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TipoLista {
+    Vineta,
+    Numerada,
+}
+
+/// Estado de las listas de una página (para numerar grupos).
+#[derive(Debug, Default)]
+pub(crate) struct EstadoListas {
+    pub(crate) ultimo_tipo: Option<TipoLista>,
+    pub(crate) ultimo_valor: u32,
+    /// Siguiente numId para un grupo numerado nuevo (1 = viñetas).
+    pub(crate) siguiente_num_id: u32,
+    /// x del marcador del primer ítem del grupo actual (para niveles).
+    pub(crate) x_base: f32,
+}
+
+/// Espacio después de un párrafo que termina: el hueco hasta la
+/// siguiente base menos el alto de línea sencillo (1.2 × tamaño).
+/// Se limita a [0, 30] pt; -1.0 si no se puede medir.
+/// Redondea un espaciado medido (antes/después) al entero de Word
+/// más cercano: los valores de Word son enteros o mitades, pero la
+/// medición del PDF tiene ruido de ~0.5 pt (cuantización de las
+/// baselines y el borde de la tabla que el modelo no descuenta), así
+/// que un valor a menos de media unidad de un entero se toma como ese
+/// entero (en el empate exacto, el par más cercano: 14.5 -> 14).
+/// Un valor genuinamente a media unidad (p. ej. 6.5) queda en el
+/// entero par más cercano; es el precio de absorber el ruido.
+pub(crate) fn redondear_espaciado(v: f32) -> f32 {
+    redondear_espaciado_tope(v, 30.0)
+}
+
+/// Como redondear_espaciado, pero con tope de 72 pt: los huecos
+/// alrededor de una imagen en una portada o una diapositiva son
+/// reales y grandes (40-60 pt); el tope de 30 pt los recortaría y
+/// la página saldría más compacta que el original (v0.19).
+pub(crate) fn redondear_espaciado_amplio(v: f32) -> f32 {
+    redondear_espaciado_tope(v, 72.0)
+}
+
+pub(crate) fn redondear_espaciado_tope(v: f32, tope: f32) -> f32 {
+    if !v.is_finite() {
+        return -1.0;
+    }
+    let bajo = v.floor();
+    let frac = v - bajo;
+    let entero = if frac < 0.5 {
+        bajo
+    } else if frac > 0.5 {
+        bajo + 1.0
+    } else if (bajo as i64) % 2 == 0 {
+        bajo
+    } else {
+        bajo + 1.0
+    };
+    entero.clamp(0.0, tope)
+}
+
+/// Espacio después de un párrafo: el hueco hasta la base siguiente
+/// menos el paso de renglón medido del documento (factor_paso ×
+/// tamaño), menos la diferencia de ascenso cuando la línea siguiente
+/// es de otro tamaño (un título más grande deja más hueco arriba) y
+/// menos el margen superior de celda (1 pt) cuando lo que sigue es
+/// una tabla. El paso medido es el que hace exactos los valores: con
+/// el 1.2× fijo salían 6.85 en vez de 6 y 9.85 en vez de 8.
+pub(crate) fn despues_de(
+    hueco: f32,
+    tam_prev: f32,
+    tam_siguiente: f32,
+    factor_paso: f32,
+    siguiente_es_tabla: bool,
+) -> f32 {
+    let mut d = hueco - factor_paso * tam_prev.max(6.0) - 0.9 * (tam_siguiente - tam_prev);
+    if siguiente_es_tabla {
+        d -= 1.0;
+    }
+    redondear_espaciado(d)
+}
+
+/// Espacio ANTES de un párrafo que sigue a una tabla: el hueco desde
+/// la última base de la tabla menos el descenso de su renglón, el
+/// margen inferior de celda (1 pt) y el ascenso del párrafo que
+/// empieza. (El hueco tras una tabla no es el después de la tabla:
+/// las tablas no llevan después; es el antes del párrafo.)
+pub(crate) fn antes_tras_tabla(hueco: f32, tam_prev: f32, tam_siguiente: f32) -> f32 {
+    let d = hueco - 0.212 * tam_prev.max(6.0) - 1.0 - 0.905 * tam_siguiente.max(6.0);
+    redondear_espaciado(d)
+}
+
+#[cfg(test)]
+mod pruebas_listas {
+    use super::*;
+
+    fn fragmento(texto: &str, x: f32, y: f32, tamano: f32, ancho: f32) -> Fragmento {
+        Fragmento {
+            texto: texto.to_string(),
+            x,
+            y,
+            tamano,
+            negrita: false,
+            cursiva: false,
+            ancho,
+            color: None,
+            fuente: String::new(),
+            enlace: None,
+            enlace_interno: None,
+            angulo: 0.0,
+            vertical: false,
+            nota_pie: None,
+            subrayado: false,
+            tachado: false,
+            orden: 0,
+            desplazamiento: 0.0,
+            resaltado: None,
+            mcid: None,
+            orden_estructura: None,
+            rol_estructura: None,
+            lang: None,
+            campo_formulario: None,
+        }
+    }
+
+    fn linea(frags: Vec<Fragmento>, y: f32, tamano: f32) -> Linea {
+        let x = frags[0].x;
+        Linea {
+            fragmentos: frags,
+            x,
+            y,
+            tamano,
+            capitular: None,
+        }
+    }
+
+    #[test]
+    fn fila_con_dos_vinetas_se_parte_en_dos_items() {
+        // La fila de «Autores» del Cosmos: dos viñetas en la misma
+        // base, una por columna.
+        let config = Config::default();
+        let l = linea(
+            vec![
+                fragmento("•", 230.0, 316.0, 10.29, 4.0),
+                fragmento("Antxón", 239.0, 316.0, 10.29, 30.0),
+                fragmento("Alberdi", 271.0, 316.0, 10.29, 30.0),
+                fragmento("(coord.)", 303.0, 316.0, 10.29, 32.0),
+                fragmento("•", 407.0, 316.0, 10.29, 4.0),
+                fragmento("Martín", 415.0, 316.0, 10.29, 28.0),
+                fragmento("Guerrero", 446.0, 316.0, 10.29, 37.0),
+            ],
+            316.0,
+            10.29,
+        );
+        let partidas = partir_lineas_lista_multisegmento(&[l], &config);
+        assert_eq!(partidas.len(), 2, "dos ítems, uno por columna");
+        assert_eq!(texto_linea(&partidas[0], &config), "• Antxón Alberdi (coord.)");
+        assert_eq!(texto_linea(&partidas[1], &config), "• Martín Guerrero");
+        // Misma base, x propia de cada columna.
+        assert!((partidas[0].y - 316.0).abs() < 0.01);
+        assert!((partidas[1].y - 316.0).abs() < 0.01);
+        assert!((partidas[0].x - 230.0).abs() < 0.01);
+        assert!((partidas[1].x - 407.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn fila_numerada_de_dos_columnas_tambien_se_parte() {
+        let config = Config::default();
+        let l = linea(
+            vec![
+                fragmento("1.", 100.0, 200.0, 11.0, 12.0),
+                fragmento("Paso", 118.0, 200.0, 11.0, 25.0),
+                fragmento("2.", 300.0, 200.0, 11.0, 12.0),
+                fragmento("Otro", 318.0, 200.0, 11.0, 25.0),
+            ],
+            200.0,
+            11.0,
+        );
+        let partidas = partir_lineas_lista_multisegmento(&[l], &config);
+        assert_eq!(partidas.len(), 2);
+        assert_eq!(texto_linea(&partidas[0], &config), "1. Paso");
+        assert_eq!(texto_linea(&partidas[1], &config), "2. Otro");
+    }
+
+    #[test]
+    fn vineta_con_nota_al_margen_sin_marcador_no_se_parte() {
+        // Un ítem con una nota en otra columna de la misma base no
+        // son dos ítems: el segundo segmento no trae marcador.
+        let config = Config::default();
+        let l = linea(
+            vec![
+                fragmento("•", 100.0, 200.0, 11.0, 4.0),
+                fragmento("Texto", 110.0, 200.0, 11.0, 30.0),
+                fragmento("Nota", 400.0, 200.0, 11.0, 25.0),
+            ],
+            200.0,
+            11.0,
+        );
+        let partidas = partir_lineas_lista_multisegmento(&[l], &config);
+        assert_eq!(partidas.len(), 1);
+        assert_eq!(texto_linea(&partidas[0], &config), "• Texto Nota");
+    }
+
+    #[test]
+    fn linea_sin_marcador_o_de_un_solo_segmento_no_se_toca() {
+        let config = Config::default();
+        let normal = linea(
+            vec![
+                fragmento("Texto", 100.0, 200.0, 11.0, 30.0),
+                fragmento("corrido", 135.0, 200.0, 11.0, 40.0),
+            ],
+            200.0,
+            11.0,
+        );
+        assert_eq!(
+            partir_lineas_lista_multisegmento(&[normal], &config).len(),
+            1
+        );
+        let una_vineta = linea(
+            vec![
+                fragmento("•", 100.0, 200.0, 11.0, 4.0),
+                fragmento("Solo", 110.0, 200.0, 11.0, 25.0),
+            ],
+            200.0,
+            11.0,
+        );
+        let partidas = partir_lineas_lista_multisegmento(&[una_vineta], &config);
+        assert_eq!(partidas.len(), 1);
+        assert_eq!(texto_linea(&partidas[0], &config), "• Solo");
+    }
+
+    #[test]
+    fn romano_canonico_acepta_los_de_lista_y_rechaza_abreviaturas() {
+        // Numerales reales de lista (canónicos): siguen siendo marcadores.
+        for (s, v) in [
+            ("i", 1),
+            ("ii", 2),
+            ("iii", 3),
+            ("iv", 4),
+            ("v", 5),
+            ("vi", 6),
+            ("ix", 9),
+            ("x", 10),
+            ("xii", 12),
+            ("xiv", 14),
+            ("xviii", 18),
+            ("xix", 19),
+            ("xx", 20),
+            ("xl", 40),
+            ("xc", 90),
+            ("cd", 400),
+            ("cm", 900),
+            ("m", 1000),
+            ("mmxxiv", 2024),
+        ] {
+            assert_eq!(romano_a_numero(s), Some(v), "s={s}");
+            assert_eq!(romano_a_numero(&s.to_ascii_uppercase()), Some(v), "s={s}");
+        }
+        // Ristras con letras romanas que NO son numerales canónicos:
+        // la magnitud crece donde no debe (la C de «LIC» va tras la I).
+        // Son abreviaturas o palabras («LIC.» = Licenciado/a).
+        for s in ["lic", "cil", "vic", "dil", "mil", "ic", "il", "id", "vx", "iiii", "vv", ""] {
+            assert_eq!(romano_a_numero(s), None, "s={s}");
+        }
+    }
+
+    #[test]
+    fn lic_no_es_marcador_de_lista() {
+        // El cierre del registro: «LIC. ANA MARÍA PÉREZ...» no es un
+        // ítem numerado 149; «LIC.» es la abreviatura del título.
+        let config = Config::default();
+        let l = linea(
+            vec![
+                fragmento("LIC.", 86.2, 602.2, 13.0, 24.4),
+                fragmento("MARÍA", 114.1, 602.2, 13.0, 42.1),
+            ],
+            602.2,
+            13.0,
+        );
+        assert!(marcador_de_linea(&l, &config).is_none());
+        // Y un romano real sí sigue siendo marcador.
+        let real = linea(
+            vec![fragmento("IV.", 100.0, 200.0, 11.0, 20.0)],
+            200.0,
+            11.0,
+        );
+        let m = marcador_de_linea(&real, &config).expect("IV. es marcador");
+        assert!(m.numerada);
+        assert_eq!(m.valor, Some(4));
+    }
+}
