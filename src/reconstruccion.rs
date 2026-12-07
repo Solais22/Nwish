@@ -6642,6 +6642,7 @@ mod pruebas_pagina_capitulo {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -8162,6 +8163,7 @@ mod pruebas_marco_imagen {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -8433,6 +8435,7 @@ mod pruebas_tarjeta_degradado {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -9561,6 +9564,7 @@ mod pruebas_borde_titulo {
                 rol_estructura: None,
                 lang: None,
                 campo_formulario: None,
+                de_ocr: false,
             }],
             x: 80.1,
             y,
@@ -9666,6 +9670,7 @@ mod pruebas_rotulos_figura {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -10218,6 +10223,7 @@ mod pruebas_columnas_n {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -10909,6 +10915,7 @@ mod pruebas_cuadro_columnas {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -11245,6 +11252,7 @@ mod pruebas_columnas_flujo {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -11383,6 +11391,7 @@ mod pruebas_titulo_relativo {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -11986,6 +11995,7 @@ mod pruebas_anclas {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -13672,6 +13682,7 @@ mod pruebas_region_wd {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 

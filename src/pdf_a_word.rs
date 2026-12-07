@@ -1461,7 +1461,7 @@ fn convertir_pdf_a_word_interno(
     }
     // PDF escaneado: páginas sin texto, solo imagen. El documento
     // convertido muestra esas páginas como imágenes y su texto no es
-    // editable; para extraerlo hará falta Nwish OCR. Se cuenta desde las
+    // editable. Se cuenta desde las
     // páginas extraídas (sin fragmentos de texto y con imagen), no desde
     // la reconstrucción: una página escaneada puede clasificarse como
     // portada o fondo y no aparecer como "solo imagen" allí.
@@ -1470,15 +1470,14 @@ fn convertir_pdf_a_word_interno(
             reporte.avisos.push(
                 "Este PDF parece escaneado: no tiene texto seleccionable, \
                  solo imágenes de las páginas. El documento convertido \
-                 muestra las páginas como imágenes y el texto no es editable; \
-                 para extraer el texto hará falta Nwish OCR."
+                 muestra las páginas como imágenes y el texto no es editable."
                     .to_string(),
             );
         } else {
             reporte.avisos.push(format!(
                 "{} de {} páginas no tienen texto, solo imagen (parecen \
                  escaneadas): esas páginas salen como imágenes y su texto no \
-                 es editable; para leerlo hará falta Nwish OCR.",
+                 es editable.",
                 reporte.paginas_escaneadas, reporte.paginas
             ));
         }

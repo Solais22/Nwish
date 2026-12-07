@@ -812,6 +812,32 @@ pub(crate) fn region_a_tabla(
     muestras_interlineado: &mut Vec<(f32, f32)>,
     config: &Config,
 ) -> DestinoRegion {
+    // (v0.50, W1b) Los fragmentos recuperados por OCR no participan
+    // en la detección de tablas: el OCR recupera texto lineal sin
+    // estructura tabular, y agrupar sus fragmentos inventa tablas que
+    // el PDF no tiene (el pie de la p. 230 de Cosmos salía como tabla
+    // 1x4 con basura OCR). Se retiran los fragmentos OCR de cada
+    // línea y se descartan las líneas que quedan vacías; el resto de
+    // la detección trabaja solo con texto nativo del PDF. Las líneas
+    // OCR siguen su camino normal a párrafos fuera de aquí.
+    let sin_ocr: Vec<Linea> = region
+        .iter()
+        .filter_map(|l| {
+            let mut copia = l.clone();
+            copia.fragmentos.retain(|f| !f.de_ocr);
+            if copia.fragmentos.is_empty() {
+                None
+            } else {
+                copia.x = copia
+                    .fragmentos
+                    .iter()
+                    .map(|f| f.x)
+                    .fold(f32::INFINITY, f32::min);
+                Some(copia)
+            }
+        })
+        .collect();
+    let region: &[Linea] = &sin_ocr;
     if region.len() < 2 || columnas.len() < 2 {
         depurar_region("ninguna:pocas-lineas-o-columnas", region);
         return DestinoRegion::Ninguna;
@@ -2930,7 +2956,7 @@ pub(crate) fn bloque_dibujo(
             // de página (sello, logotipo, filete), no contenido del
             // flujo: va anclada en su posición medida. En línea cae
             // al inicio del flujo (arriba a la izquierda) y el texto
-            // del membrete se le encima (boleta de la boleta: el
+            // del membrete se le encima (boleta de prueba: el
             // círculo guinda del logotipo, 32 pt, salía arriba a la
             // izquierda tapando el sello). Margen de 8 pt: una viñeta
             // o un marcador de la primera línea no dispara la regla.
@@ -2951,7 +2977,7 @@ pub(crate) fn bloque_dibujo(
             // logotipo), no contenido del flujo: va anclada en su
             // posición medida. En línea cae al inicio del flujo
             // (arriba a la izquierda) y el texto del membrete se le
-            // encima (boleta de la boleta: el círculo guinda del
+            // encima (boleta de prueba: el círculo guinda del
             // logotipo, 28 pt, arranca a la altura del título y salía
             // arriba a la izquierda tapando el sello). El tope de
             // 120 pt deja fuera los marcos de figura (anchos) y la
@@ -3764,6 +3790,7 @@ mod pruebas_cuadro_texto {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -3888,6 +3915,7 @@ mod pruebas_fondo_medido_v046 {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -4114,6 +4142,7 @@ mod pruebas_tablas_v045 {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -4255,6 +4284,98 @@ mod pruebas_tablas_v045 {
             .iter()
             .flat_map(|l| l.iter().map(|c| c.texto.as_str()))
             .collect()
+    }
+
+    fn marcar_ocr(lineas: &mut [Linea]) {
+        for l in lineas {
+            for f in &mut l.fragmentos {
+                f.de_ocr = true;
+            }
+        }
+    }
+
+    fn filas_de(b: &Bloque) -> usize {
+        if let Bloque::Tabla { filas, .. } = b {
+            filas.len()
+        } else {
+            panic!("se esperaba Tabla")
+        }
+    }
+
+    #[test]
+    fn region_solo_ocr_no_es_tabla() {
+        // (v0.50, W1b) Los fragmentos recuperados por OCR no
+        // participan en la detección de tablas: una región formada
+        // solo por texto OCR (p. ej. el pie de la p. 230 de Cosmos,
+        // que salía como tabla falsa 1x4) no da tabla aunque su
+        // geometría alinee columnas.
+        let (mut region, reglas, reglas_v, rellenos) = region_registro();
+        marcar_ocr(&mut region);
+        let config = Config::default();
+        let mut muestras = Vec::new();
+        let degradados: Vec<Degradado> = Vec::new();
+        match region_a_tabla(
+            &region,
+            &[141.0, 211.0, 707.0],
+            792.0,
+            &reglas,
+            &reglas_v,
+            &rellenos,
+            &degradados,
+            None,
+            &mut muestras,
+            &config,
+        ) {
+            DestinoRegion::Ninguna => {}
+            DestinoRegion::Columnas(_) => {}
+            DestinoRegion::Tabla(_) => {
+                panic!("una región solo con fragmentos OCR no debe dar tabla")
+            }
+        }
+    }
+
+    #[test]
+    fn region_mixta_detecta_tabla_con_texto_nativo() {
+        // (v0.50, W1b) Una línea OCR suelta dentro de una región con
+        // texto nativo no impide la tabla ni cambia sus filas: los
+        // fragmentos OCR se retiran y la detección trabaja solo con
+        // el texto nativo.
+        let (mut region, reglas, reglas_v, rellenos) = region_registro();
+        let mut linea_ocr = linea(
+            vec![
+                frag("basura", 141.0, 900.0, 15.5, 60.0),
+                frag("ocr", 211.0, 900.0, 15.5, 40.0),
+                frag("suelta", 707.0, 900.0, 15.5, 50.0),
+            ],
+            900.0,
+            15.5,
+        );
+        marcar_ocr(std::slice::from_mut(&mut linea_ocr));
+        region.push(linea_ocr);
+        let config = Config::default();
+        let mut muestras = Vec::new();
+        let degradados: Vec<Degradado> = Vec::new();
+        let esperado = filas_de(&convertir_registro());
+        match region_a_tabla(
+            &region,
+            &[141.0, 211.0, 707.0],
+            792.0,
+            &reglas,
+            &reglas_v,
+            &rellenos,
+            &degradados,
+            None,
+            &mut muestras,
+            &config,
+        ) {
+            DestinoRegion::Tabla(b) => assert_eq!(filas_de(&b), esperado),
+            DestinoRegion::Ninguna => {
+                panic!("la región mixta debía seguir dando tabla")
+            }
+            DestinoRegion::Columnas(_) => {
+                panic!("la región mixta debía seguir dando tabla")
+            }
+        }
     }
 
     #[test]
@@ -4745,6 +4866,7 @@ mod pruebas_wd_v048 {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 

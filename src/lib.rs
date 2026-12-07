@@ -74,7 +74,7 @@ pub fn convertir_archivo(
     Ok((n, avisos))
 }
 
-/// Ruta del PDF de prueba para los tests que lo necesitan para los tests que lo necesitan (v0.46).
+/// Ruta del PDF de prueba para los tests que lo necesitan (v0.46).
 /// Variable de entorno `NWISH_PDF_PRUEBA`; si no está puesta o el archivo no
 /// existe, el test que la use se salta en vez de fallar: el repositorio es
 /// reproducible sin ese archivo, que no forma parte del repo.

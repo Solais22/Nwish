@@ -2530,6 +2530,7 @@ mod pruebas_marca_produccion {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -2708,6 +2709,7 @@ mod pruebas {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -2800,6 +2802,7 @@ mod pruebas_topes_membrete {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 

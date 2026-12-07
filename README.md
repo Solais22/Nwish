@@ -10,7 +10,7 @@ servidor y sin ningún SDK rentado**. Todo el código —lectura de PDF y de
 `.docx`, reconstrucción de líneas, párrafos y tablas, diseño y paginación,
 escritura de PDF y de `.docx`— está escrito en Rust en este repositorio.
 
-Versión actual: **0.49.0**. Licencia: **Apache License 2.0** (ver `LICENSE`).
+Versión actual: **0.50.0**. Licencia: **Apache License 2.0** (ver `LICENSE`).
 
 ## Qué hace
 
@@ -122,7 +122,7 @@ Los permisos del documento (`/Perms`) se leen pero no se imponen.
 cargo test --release
 ```
 
-La suite tiene **532 pruebas de biblioteca + 11 del binario** (v0.49,
+La suite tiene **534 pruebas de biblioteca + 11 del binario** (v0.50,
 0 fallos). La mayoría son pruebas unitarias autocontenidas; unas pocas
 necesitan archivos de prueba que **no forman parte de este repositorio**
 y se saltan si no están:
@@ -168,7 +168,7 @@ credenciales de ningún servicio.
 
 ## Documentación
 
-- `TESTS.md` — resultados de pruebas anonimizados (v0.49): suite,
+- `TESTS.md` — resultados de pruebas anonimizados (v0.50): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas, algoritmos, VERA, color, cifrado, límites).
 - `examples/` — sondas de texto para inspeccionar PDFs durante el

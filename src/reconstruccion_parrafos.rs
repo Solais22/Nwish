@@ -3373,6 +3373,7 @@ mod tests {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -3689,6 +3690,7 @@ mod tests {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -3735,6 +3737,7 @@ mod tests {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -4501,7 +4504,7 @@ mod tests {
         assert!(der.is_none(), "sin sangría derecha");
     }
 
-    /// Geometría del cierre del registro (dos firmas lado a lado)
+    /// Geometría del cierre del registro de prueba (dos firmas lado a lado)
     /// para los tests del bloque compacto de dos columnas.
     fn cierre_registro() -> (Linea, Linea) {
         let nombre = Linea {
@@ -4557,7 +4560,7 @@ mod tests {
 
     #[test]
     fn cierre_registro_dos_renglones_es_bloque_dos_columnas() {
-        // (v0.48, W5) El cierre del registro: dos renglones, dos
+        // (v0.48, W5) El cierre del registro de prueba: dos renglones, dos
         // firmas lado a lado, sin hueco para firmar (un solo hueco
         // de 18,8 pt) y sin regla entre ellos. Antes se rechazaba
         // por el hueco irregular y salía como un párrafo centrado
@@ -4619,7 +4622,7 @@ mod tests {
 
     #[test]
     fn cierre_con_regla_entre_renglones_no_es_bloque_dos_columnas() {
-        // El mismo cierre del registro pero con una regla horizontal
+        // El mismo cierre del registro de prueba pero con una regla horizontal
         // cruzando el canal entre los dos renglones: es una tabla
         // real con separador de filas, no un bloque de firmas.
         let (nombre, cargo) = cierre_registro();

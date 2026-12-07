@@ -146,7 +146,7 @@ impl CodigoError {
                 "El archivo no trae páginas que leer: vuelve a exportarlo desde su origen"
             }
             CodigoError::SinContenidoLegible => {
-                "El archivo está tan dañado que no se pudo rescatar su texto ni sus imágenes: vuelve a descargarlo o a exportarlo; si es un escaneo, hará falta Nwish OCR"
+                "El archivo está tan dañado que no se pudo rescatar su texto ni sus imágenes: vuelve a descargarlo o a exportarlo"
             }
             CodigoError::CifradoSinContrasena => {
                 "Vuelve a convertir indicando la contraseña del PDF (--password)"

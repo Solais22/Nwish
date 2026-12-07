@@ -5210,7 +5210,7 @@ mod pruebas {
 
     #[test]
     fn celda_titulo_estrecha_se_ensancha_con_holgura() {
-        // (v0.43, punto 5) La boleta de la boleta: título en una celda
+        // (v0.43, punto 5) La boleta de prueba: título en una celda
         // de 28.3 pt (rejilla [28.3, 205.8, 137.4]) que necesita ~57 pt
         // su palabra más larga. La columna se ensancha con holgura de
         // las vecinas, el total no cambia y el layout sigue fixed.

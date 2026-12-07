@@ -729,6 +729,7 @@ pub(crate) fn procesar_pie(
                             .and_then(|f| f.rol_estructura),
                         lang: linea.fragmentos.first().and_then(|f| f.lang.clone()),
                         campo_formulario: None,
+                        de_ocr: false,
                     }];
                 }
             }

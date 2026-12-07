@@ -381,6 +381,7 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
             rol_estructura: None,
             lang: None,
             campo_formulario: Some(campo.nombre.clone()),
+            de_ocr: false,
         });
     }
     // Árbol de estructura (v0.14, Paquete B): si el PDF está etiquetado,

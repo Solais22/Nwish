@@ -104,6 +104,11 @@ pub struct Fragmento {
     /// en su rectángulo para que salga como control de contenido
     /// (w:sdt) en el Word. None = texto normal del PDF.
     pub campo_formulario: Option<String>,
+    /// True si el fragmento lo recuperó el OCR (v0.50, W1b): el OCR
+    /// lee píxeles, no la capa de texto del PDF, así que sus
+    /// fragmentos son texto lineal sin estructura tabular y no
+    /// participan en la detección de tablas (ver `region_a_tabla`).
+    pub de_ocr: bool,
 }
 
 /// Formato de una imagen extraída, lista para incrustar en el .docx.
@@ -2812,8 +2817,14 @@ mod pruebas_cmyk_jpeg {
         return;
     };
         for (datos, gt) in [
-            (venus1.as_slice(), (68u32, 74, 33)),
-            (venus2.as_slice(), (62u32, 67, 29)),
+            (
+                venus1.as_slice(),
+                (68u32, 74, 33),
+            ),
+            (
+                venus2.as_slice(),
+                (62u32, 67, 29),
+            ),
         ] {
             let rgb_jpeg =
                 convertir_jpeg_cmyk_a_rgb(&doc, &dict, &datos, 0).expect("debe convertir");
@@ -3024,6 +3035,7 @@ mod pruebas_cropbox {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 

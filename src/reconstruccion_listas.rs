@@ -451,6 +451,7 @@ mod pruebas_listas {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
@@ -597,7 +598,7 @@ mod pruebas_listas {
 
     #[test]
     fn lic_no_es_marcador_de_lista() {
-        // El cierre del registro: «LIC. ANA MARÍA PÉREZ...» no es un
+        // El cierre del registro de prueba: «LIC. ANA MARÍA PÉREZ...» no es un
         // ítem numerado 149; «LIC.» es la abreviatura del título.
         let config = Config::default();
         let l = linea(

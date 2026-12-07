@@ -862,6 +862,7 @@ mod pruebas_verificacion_visual {
             rol_estructura: None,
             lang: None,
             campo_formulario: None,
+            de_ocr: false,
         }
     }
 
