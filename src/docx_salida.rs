@@ -1751,6 +1751,9 @@ fn xml_cuadro_texto_anclado(
     alto_pt: f32,
     borde: Option<((u8, u8, u8), f32)>,
     relleno: Option<(u8, u8, u8)>,
+    // (v0.53) Ancla relativa al párrafo portador: el cuadro viaja con
+    // su texto al repaginar, como las formas con ancla_parrafo.
+    ancla_parrafo: bool,
     id_dibujo: u32,
     ctx: &Ctx,
 ) -> String {
@@ -1760,8 +1763,17 @@ fn xml_cuadro_texto_anclado(
     let cy = emu(alto_pt).max(1);
     let grafico =
         xml_cuadro_texto_grafico(parrafos, ancho_pt, alto_pt, borde, relleno, id_dibujo, ctx);
+    // (v0.53) Como xml_forma_anclada: relativa al portador (dx desde
+    // el margen, dy desde el párrafo) o absoluta de página.
+    let (rel_h, rel_v) = if ancla_parrafo {
+        ("margin", "paragraph")
+    } else {
+        ("page", "page")
+    };
     format!(
-        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="0" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Cuadro de texto {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
+        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="0" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rel_h}"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{rel_v}"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Cuadro de texto {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
+        rel_h = rel_h,
+        rel_v = rel_v,
         ox = ox,
         oy = oy,
         cx = cx,
@@ -4363,11 +4375,14 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 parrafos,
                 borde,
                 relleno,
+                ancla_parrafo,
                 ..
             } => {
-                // Cuadro de texto anclado en su posición absoluta de
-                // la página (v0.11): el párrafo es solo el portador
-                // del anclaje, sin espaciado (como Dibujo/Forma).
+                // Cuadro de texto anclado (v0.11): el párrafo es solo
+                // el portador del anclaje, sin espaciado (como
+                // Dibujo/Forma). Con ancla_parrafo (v0.53) el ancla es
+                // relativa al portador (el cuadro viaja con su texto);
+                // sin ella, absoluta de página (lo de siempre).
                 // (v0.43, punto 10) Portador por el constructor.
                 let ppr = PPr::new()
                     .con_si(
@@ -4391,6 +4406,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                     *alto_pt,
                     *borde,
                     *relleno,
+                    *ancla_parrafo,
                     id_dibujo,
                     ctx,
                 ));

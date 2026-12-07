@@ -661,12 +661,35 @@ pub(crate) fn anclar_a_parrafo(
         match b {
             Bloque::Forma { ancla_parrafo, .. } => *ancla_parrafo,
             Bloque::ImagenAnclada { ancla_parrafo, .. } => *ancla_parrafo,
+            // (v0.53) El cuadro de texto también es relativo a su
+            // portador: su dy se mide desde su propia racha (ver
+            // abajo: un cuadro es siempre su propia racha).
+            Bloque::CuadroTexto { ancla_parrafo, .. } => *ancla_parrafo,
             _ => false,
         }
     }
     fn pie_foto(b: &Bloque) -> Option<f32> {
         match b {
             Bloque::ImagenAnclada {
+                ancla_parrafo: true,
+                y_pt,
+                alto_pt,
+                ..
+            } => Some(*y_pt + *alto_pt),
+            // (v0.53) Una forma relativa que no es fondo y un cuadro
+            // de texto relativo también ocupan altura en el flujo: el
+            // bloque siguiente no debe fluir sobre ellos (el demo: el
+            // párrafo tras el cuadro se encimaba con él). Un fondo
+            // detrás (detras: true) no reserva: el texto fluye sobre
+            // él por diseño.
+            Bloque::Forma {
+                ancla_parrafo: true,
+                detras: false,
+                y_pt,
+                alto_pt,
+                ..
+            } => Some(*y_pt + *alto_pt),
+            Bloque::CuadroTexto {
                 ancla_parrafo: true,
                 y_pt,
                 alto_pt,
@@ -694,8 +717,21 @@ pub(crate) fn anclar_a_parrafo(
         // Racha de portadores consecutivos (el escritor los fusiona
         // en un solo párrafo portador).
         let mut j = i;
-        while j < bloques.len() && es_portador(&bloques[j].0) {
-            j += 1;
+        // (v0.53) Un cuadro de texto es siempre su propia racha: el
+        // escritor le da su propio párrafo portador (no lo fusiona con
+        // las formas), así que su dy se mide desde su propia y, no
+        // desde la parte superior de la racha; si compartiera racha,
+        // el dy se contaría dos veces (el cuadro caería el doble de
+        // lejos de su portador).
+        if matches!(bloques[i].0, Bloque::CuadroTexto { .. }) {
+            j = i + 1;
+        } else {
+            while j < bloques.len()
+                && es_portador(&bloques[j].0)
+                && !matches!(bloques[j].0, Bloque::CuadroTexto { .. })
+            {
+                j += 1;
+            }
         }
         let y_racha = bloques[i].1;
         // 1. Convertir las anclas relativas de la racha: dx desde el
@@ -748,10 +784,19 @@ pub(crate) fn anclar_a_parrafo(
                 Bloque::ImagenAnclada { x_pt, y_pt, .. } => {
                     (*x_pt - x_margen, *y_pt - y_racha)
                 }
+                // (v0.53) El cuadro, en su propia racha, tiene dy=0
+                // por construcción (y_racha es su propia y): se dibuja
+                // en su portador y el hueco reservado lo baja lo que el
+                // PDF mide hasta el bloque siguiente.
+                Bloque::CuadroTexto { x_pt, y_pt, .. } => {
+                    (*x_pt - x_margen, *y_pt - y_racha)
+                }
                 _ => continue,
             };
             match &mut bloques[k].0 {
-                Bloque::Forma { x_pt, y_pt, .. } | Bloque::ImagenAnclada { x_pt, y_pt, .. } => {
+                Bloque::Forma { x_pt, y_pt, .. }
+                | Bloque::ImagenAnclada { x_pt, y_pt, .. }
+                | Bloque::CuadroTexto { x_pt, y_pt, .. } => {
                     *x_pt = dx;
                     *y_pt = dy.max(0.0);
                 }

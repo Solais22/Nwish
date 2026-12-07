@@ -518,9 +518,17 @@ pub enum Bloque {
     /// Cuadro de texto real de Word (v0.11): el texto de un rectángulo
     /// dibujado del PDF (o de una anotación /FreeText) va dentro de un
     /// wps:wsp con w:txbxContent, anclado en su posición y tamaño, con
-    /// su borde y su relleno. `anclado` es true en diapositivas
-    /// (posición absoluta de página) y en documentos normales también:
-    /// el cuadro tiene una posición fija en el PDF.
+    /// su borde y su relleno. `ancla_parrafo` (v0.53): true = el ancla
+    /// es relativa a su párrafo portador (positionH relativeFrom=
+    /// "margin", positionV relativeFrom="paragraph") y x_pt/y_pt son
+    /// desplazamientos desde ese párrafo, no coordenadas absolutas de
+    /// página; el cuadro viaja con su texto cuando Word repagina, en
+    /// vez de quedarse en un punto fijo que el párrafo que fluye
+    /// alcanza y con el que se encima (el demo: el cuadro fijo en
+    /// (128, 259) se encimaba con «Las cuatro formas son vectores...»).
+    /// false = ancla absoluta de página (lo de siempre), para
+    /// diapositivas y para los cuadros que el pase de anclaje no
+    /// convierte.
     CuadroTexto {
         x_pt: f32,
         y_pt: f32,
@@ -538,6 +546,11 @@ pub enum Bloque {
         /// invisible). Un cuadro sobre la página blanca (pie de
         /// figura) lleva false y su texto claro sí se oscurece.
         sobre_foto: bool,
+        /// Ancla relativa al párrafo portador (v0.53, ver el
+        /// comentario de la variante): true = x_pt/y_pt son
+        /// desplazamientos desde el portador; false = coordenadas
+        /// absolutas de página.
+        ancla_parrafo: bool,
     },
     /// Cambio de formato de hoja: la sección que termina aquí tenía
     /// este tamaño (la siguiente empieza con otro). El escritor emite

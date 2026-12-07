@@ -1656,6 +1656,9 @@ fn anclar_lado_a_lado(
                     // Pie sobre la página blanca (no sobre foto): su
                     // texto claro sí se oscurece en el post-pase.
                     sobre_foto: false,
+                    // (v0.53) Ancla absoluta por defecto; el pase de
+                    // anclaje la pasa a párrafo fuera de diapositivas.
+                    ancla_parrafo: false,
                 };
                 for &ck in continuaciones.iter().rev() {
                     bloques.remove(ck);
@@ -5476,6 +5479,9 @@ pub fn reconstruir(
                 relleno: None,
                 // (fusión v0.43) La nota no va sobre una foto.
                 sobre_foto: false,
+                // (v0.53) Ancla absoluta por defecto; el pase de
+                // anclaje la pasa a párrafo fuera de diapositivas.
+                ancla_parrafo: false,
             };
             let pos = bloques_pagina
                 .iter()
@@ -5565,6 +5571,9 @@ pub fn reconstruir(
                 // Anotación /FreeText: como antes (su texto claro se
                 // oscurece en el post-pase si no lleva fondo).
                 sobre_foto: false,
+                // (v0.53) Ancla absoluta por defecto; el pase de
+                // anclaje la pasa a párrafo fuera de diapositivas.
+                ancla_parrafo: false,
             };
             let pos = bloques_pagina
                 .iter()
@@ -5700,6 +5709,37 @@ pub fn reconstruir(
         cajas_tarjeta_pagina.extend(cajas_fondos_anclados(&bloques_pagina));
         reporte.texto_claro_oscurecido +=
             oscurecer_texto_claro_sin_fondo(&mut bloques_pagina, &cajas_tarjeta_pagina);
+        // (v0.53) REGLA: «Una forma nativa suelta cuya x no coincide
+        // con el margen izquierdo (centrada, indentada o a la derecha)
+        // se ancla a su párrafo portador, y un cuadro de texto entre
+        // párrafos también, para que viajen con su texto al repaginar
+        // y conserven su posición medida.» El demo: el rectángulo y
+        // la elipse centrados salían en línea a la izquierda, y el
+        // cuadro fijo de página se encimaba con el párrafo que fluía.
+        // Una forma en el margen queda en línea (su posición en línea
+        // es la del PDF). En diapositivas no se toca (la posición
+        // absoluta manda). Va aquí, con los bloques ya definitivos,
+        // antes de fondos_detras y del pase de anclaje.
+        if !diapositiva {
+            let x_margen = doc.margenes.3;
+            for (b, _) in bloques_pagina.iter_mut() {
+                match b {
+                    Bloque::Forma {
+                        anclado,
+                        ancla_parrafo,
+                        x_pt,
+                        ..
+                    } if !*anclado && *x_pt > x_margen + 12.0 => {
+                        *anclado = true;
+                        *ancla_parrafo = true;
+                    }
+                    Bloque::CuadroTexto { ancla_parrafo, .. } => {
+                        *ancla_parrafo = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
         // (v0.43, punto 4) Fragmentos de símbolos (ˆ ˜ ✦) en párrafo
         // propio: se funden con el párrafo normal vecino. Va tras los
         // demás post-pases, con los bloques ya definitivos.
@@ -9955,6 +9995,7 @@ mod pruebas_w4_duplicado_y_palido {
             borde: None,
             relleno,
             sobre_foto: false,
+            ancla_parrafo: false,
         }
     }
 
@@ -13303,6 +13344,89 @@ mod pruebas_anclas {
         } else {
             panic!("se esperaba ImagenAnclada, hay {:?}", bloques[0].0);
         }
+    }
+
+    #[test]
+    fn anclar_a_parrafo_cuadro_texto_propia_racha_y_reserva_hueco() {
+        // (v0.53) El demo: rectángulo centrado + cuadro de texto en
+        // una racha de portadores, con el párrafo de cuerpo debajo. El
+        // cuadro es su propia racha (dy=0, dx desde el margen) y se
+        // reserva su altura, para que el párrafo no se encime con él
+        // como en la v0.52; la forma también reserva la suya.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            (
+                Bloque::Forma {
+                    forma: FormaNativa::Rectangulo,
+                    x_pt: 184.0,
+                    y_pt: 100.0,
+                    ancho_pt: 227.0,
+                    alto_pt: 85.0,
+                    grosor_pt: 0.0,
+                    color_trazo: (0x2E, 0x75, 0xB6),
+                    color_relleno: Some((0x2E, 0x75, 0xB6)),
+                    con_trazo: false,
+                    anclado: true,
+                    detras: false,
+                    ancla_parrafo: true,
+                    rect_original: None,
+                    polilineas: vec![],
+                },
+                100.0,
+            ),
+            (
+                Bloque::CuadroTexto {
+                    x_pt: 128.0,
+                    y_pt: 280.0,
+                    ancho_pt: 341.0,
+                    alto_pt: 71.0,
+                    parrafos: vec![ParrafoTexto {
+                        corridas: vec![corrida("Texto dentro de un cuadro", 10.0)],
+                        estilo: Estilo::Normal,
+                        lista: None,
+                        centrado: true,
+                    }],
+                    borde: None,
+                    relleno: None,
+                    sobre_foto: false,
+                    ancla_parrafo: true,
+                },
+                280.0,
+            ),
+            parrafo("Las cuatro formas son vectores", 380.0, 392.0, 10.0, 12.0),
+        ];
+        let (n, huecos, reanclados) =
+            anclar_a_parrafo(&mut bloques, (57.0, 57.0, 57.0, 57.0), 595.0, None);
+        assert_eq!(n, 2, "forma + cuadro convertidos");
+        assert_eq!(huecos, 2, "un hueco por racha");
+        assert_eq!(reanclados, 0, "sin fondos, nada que re-anclar");
+        assert_eq!(bloques.len(), 5, "forma + 2 huecos + cuadro + párrafo");
+        // La forma: dx desde el margen (184-57=127), dy=0 (su racha).
+        if let Bloque::Forma { x_pt, y_pt, .. } = &bloques[0].0 {
+            assert!((*x_pt - 127.0).abs() < 0.1, "dx={}", x_pt);
+            assert!((*y_pt - 0.0).abs() < 0.1, "dy={}", y_pt);
+        } else {
+            panic!("se esperaba Forma, hay {:?}", bloques[0].0);
+        }
+        // Hueco de la forma hasta el cuadro: 280-100-1=179.
+        assert!(
+            matches!(&bloques[1].0, Bloque::Espaciador { alto_pt } if (*alto_pt - 179.0).abs() < 0.1),
+            "hueco forma: {:?}",
+            bloques[1].0
+        );
+        // El cuadro: su propia racha, dy=0 (no el doble), dx=128-57=71.
+        if let Bloque::CuadroTexto { x_pt, y_pt, .. } = &bloques[2].0 {
+            assert!((*x_pt - 71.0).abs() < 0.1, "dx={}", x_pt);
+            assert!((*y_pt - 0.0).abs() < 0.1, "dy={}", y_pt);
+        } else {
+            panic!("se esperaba CuadroTexto, hay {:?}", bloques[2].0);
+        }
+        // Hueco del cuadro hasta el párrafo: 380-280-1=99.
+        assert!(
+            matches!(&bloques[3].0, Bloque::Espaciador { alto_pt } if (*alto_pt - 99.0).abs() < 0.1),
+            "hueco cuadro: {:?}",
+            bloques[3].0
+        );
+        assert!(matches!(&bloques[4].0, Bloque::Parrafo { .. }));
     }
 
     fn fondo_anclado(x: f32, y: f32, ancho: f32, alto: f32, lista_y: f32) -> (Bloque, f32) {

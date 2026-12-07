@@ -3406,6 +3406,9 @@ pub(crate) fn construir_cuadro(
             // como antes (su texto claro se oscurece en el post-pase
             // si no lleva fondo).
             sobre_foto: false,
+            // (v0.53) Ancla absoluta por defecto; el pase de anclaje
+            // la pasa a párrafo fuera de diapositivas.
+            ancla_parrafo: false,
         },
         claves,
     ))

@@ -809,6 +809,10 @@ pub(crate) fn lineas_a_parrafos(
                             borde: None,
                             relleno: None,
                             sobre_foto: true,
+                            // (v0.53) Ancla absoluta por defecto; el
+                            // pase de anclaje la pasa a párrafo fuera
+                            // de diapositivas.
+                            ancla_parrafo: false,
                         },
                         y0,
                     ));
