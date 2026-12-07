@@ -1,10 +1,10 @@
 # Nwish — motor offline de conversión PDF ⇄ Word, en Rust
 
 
-![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.53](demo/antes-despues.svg)
+![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.54](demo/antes-despues.svg)
 
 
-**Qué muestra la comparación (v0.53, documento de ejemplo de 3 páginas):** el Word trae las 738 palabras (las 738 están en el Word y en el render), las 2 tablas (la de datos, 6 filas × 4 columnas con las 24 celdas exactas, y la de las fotos, sin bordes), las 3 formas nativas (rectángulo azul, elipse verde, línea roja), centradas como en el original, y el texto dentro de su cuadro, sin encimarse con el párrafo, la figura y las dos fotos en su sitio, con su tamaño original. Similitud visual reportada por el motor: 99,2%. Por pulir: el párrafo de introducción de «Imágenes» se parte con un hueco en medio; el convertido pagina en 5 páginas frente a 3 del original; los dos párrafos laterales de las fotos bajan a la p. 4 (ver [EJEMPLO.html](EJEMPLO.html)).
+**Qué muestra la comparación (v0.54, documento de ejemplo de 3 páginas):** el Word trae las 738 palabras (las 738 están en el Word y en el render), las 2 tablas (la de datos, 6 filas × 4 columnas con las 24 celdas exactas, y la de las fotos, sin bordes), las 3 formas nativas (rectángulo azul, elipse verde, línea roja), centradas como en el original, y el texto dentro de su cuadro, sin encimarse con el párrafo, la figura y las dos fotos en su sitio, con su tamaño original. Similitud visual reportada por el motor: 99,2%. Por pulir: el párrafo de introducción de «Imágenes» se parte con un hueco en medio; el convertido pagina en 5 páginas frente a 3 del original; los dos párrafos laterales de las fotos bajan a la p. 4 (ver [EJEMPLO.html](EJEMPLO.html)).
 
 
 Nwish es el motor de conversión de documentos de [Amaranto](https://github.com/Solais22/amaranto):
@@ -15,7 +15,7 @@ servidor y sin ningún SDK rentado**. Todo el código —lectura de PDF y de
 escritura de PDF y de `.docx`— está escrito en Rust en este repositorio.
 
 
-Versión actual: **0.53.0**. Licencia: **Apache License 2.0** (ver `LICENSE`).
+Versión actual: **0.54.0**. Licencia: **Apache License 2.0** (ver `LICENSE`).
 
 
 ## Qué hace
@@ -145,7 +145,7 @@ Los permisos del documento (`/Perms`) se leen pero no se imponen.
 cargo test --release
 ```
 
-La suite tiene **568 pruebas de biblioteca + 11 del binario** (v0.53,
+La suite tiene **579 pruebas de biblioteca + 11 del binario** (v0.54,
 0 fallos). La mayoría son pruebas unitarias autocontenidas; unas pocas
 necesitan archivos de prueba que **no forman parte de este repositorio**
 y se saltan si no están:
@@ -196,7 +196,7 @@ credenciales de ningún servicio.
 
 ## Documentación
 
-- `TESTS.md` — resultados de pruebas anonimizados (v0.53): suite,
+- `TESTS.md` — resultados de pruebas anonimizados (v0.54): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas,
 algoritmos, VERA, color, cifrado, límites).
