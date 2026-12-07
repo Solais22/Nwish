@@ -216,10 +216,11 @@ pub(crate) enum DestinoRegion {
 }
 
 /// Contadores de rechazo de texto_en_columnas (v0.22, diagnóstico):
-/// [pocas líneas (<8), más de 3 racimos, sin exactamente 2 columnas
-/// principales, pocos pares (<6), ratio global < 0.5, columna
-/// principal < 0.4]. Siguen el patrón de CARACTERES_SANEADOS: se
-/// leen con tomar_rechazos_columnas tras convertir.
+/// [pocas líneas (<8), más de 3 racimos, columnas de pie (v0.51:
+/// todas empiezan por «Figura N.»), pocos pares (<6), ratio global
+/// < 0.5, columna principal < 0.4]. Siguen el patrón de
+/// CARACTERES_SANEADOS: se leen con tomar_rechazos_columnas tras
+/// convertir.
 pub(crate) static RECHAZOS_COLUMNAS: [std::sync::atomic::AtomicUsize; 6] = [
     std::sync::atomic::AtomicUsize::new(0),
     std::sync::atomic::AtomicUsize::new(0),
@@ -231,7 +232,8 @@ pub(crate) static RECHAZOS_COLUMNAS: [std::sync::atomic::AtomicUsize; 6] = [
 
 /// Rechazos de texto_en_columnas de la última conversión (y resetea
 /// los contadores). Índices: 0 pocas líneas, 1 sin columna con flujo,
-/// 2 sin uso, 3 pocos pares, 4 ratio bajo, 5 columna con flujo baja.
+/// 2 columnas de pie (todas empiezan por «Figura N.»), 3 pocos pares,
+/// 4 ratio bajo, 5 columna con flujo baja.
 pub fn tomar_rechazos_columnas() -> [usize; 6] {
     let mut out = [0usize; 6];
     for (i, c) in RECHAZOS_COLUMNAS.iter().enumerate() {
@@ -388,6 +390,25 @@ pub(crate) fn texto_en_columnas(
                 por_col[col].push(t);
             }
         }
+    }
+    // (v0.51, W3) Columnas de pies: si TODAS las columnas con flujo
+    // empiezan por un pie de figura o tabla («Figura N. ...»), la
+    // zona no es texto corrido a dos columnas sino la tabla sin
+    // bordes de las figuras: cada columna es el pie y el párrafo de
+    // su imagen, y como texto corrido los pies y párrafos se
+    // entremezclarían renglón a renglón. La región sigue su camino a
+    // tabla. Una sola columna de pie (el pie lateral de una figura
+    // junto al cuerpo) no veta: solo veta que TODAS lo sean.
+    let todas_pie = !con_flujo.is_empty()
+        && con_flujo.iter().all(|&k| {
+            por_col[k]
+                .iter()
+                .find(|t| !t.trim().is_empty())
+                .map(|t| es_inicio_pie(t))
+                .unwrap_or(false)
+        });
+    if todas_pie {
+        return rechazar_columnas(2);
     }
     // Pares que continúan la frase dentro de cada columna, contados
     // solo sobre las columnas con flujo: una leyenda no debe bajar
@@ -5250,5 +5271,128 @@ mod pruebas_wd_v048 {
         assert_eq!(filas[0][0].v_merge, VMerge::Ninguno);
         assert_eq!(filas[1][0].v_merge, VMerge::Ninguno);
         assert_eq!(texto_celda(&filas[0][0]), "SABERES YPENSAMIENTO");
+    }
+
+    // ---- W3 v0.51: tabla sin bordes con fotos ----
+
+    /// Dos fotos lado a lado con su pie y su párrafo debajo (la
+    /// tabla sin bordes del ejemplo): la primera línea trae los dos
+    /// pies en una sola línea ancla y el resto alterna renglones de
+    /// cada columna, con el ratio de continuación alto que antes la
+    /// hacía pasar por texto corrido a dos columnas.
+    fn region_fotos_lado_a_lado() -> (Vec<Linea>, Vec<f32>) {
+        let t = 10.0;
+        let region = vec![
+            linea(
+                vec![
+                    frag("Figura 2. Atardecer en la playa: el", 60.0, 100.0, t, 138.0),
+                    frag("Figura 3. Tronco retorcido en la arena", 265.0, 100.0, t, 210.0),
+                ],
+                100.0,
+                t,
+            ),
+            linea(vec![frag("sol entre las nubes.", 89.0, 114.0, t, 80.0)], 114.0, t),
+            linea(
+                vec![frag("La segunda foto se tomó en horizontal: el", 212.0, 118.0, t, 313.0)],
+                118.0,
+                t,
+            ),
+            linea(
+                vec![frag("La primera foto se tomó en vertical: el", 57.0, 128.0, t, 140.0)],
+                128.0,
+                t,
+            ),
+            linea(
+                vec![frag("tronco retorcido ocupa la izquierda y el", 212.0, 132.0, t, 297.0)],
+                132.0,
+                t,
+            ),
+            linea(
+                vec![frag("tronco en primer plano guía la vista", 57.0, 142.0, t, 138.0)],
+                142.0,
+                t,
+            ),
+            linea(
+                vec![frag("sol bajo se refleja en el mar. El motor", 212.0, 146.0, t, 297.0)],
+                146.0,
+                t,
+            ),
+            linea(
+                vec![frag("hacia el sol, que se asoma entre las nubes.", 57.0, 156.0, t, 140.0)],
+                156.0,
+                t,
+            ),
+            linea(
+                vec![frag("El mar y la arena ocupan la mitad baja", 57.0, 170.0, t, 140.0)],
+                170.0,
+                t,
+            ),
+            linea(vec![frag("de la imagen.", 57.0, 184.0, t, 60.0)], 184.0, t),
+        ];
+        (region, vec![60.0, 265.0])
+    }
+
+    #[test]
+    fn columnas_de_pies_son_tabla_sin_bordes() {
+        // (v0.51, W3) Las dos columnas empiezan por un pie de
+        // figura: no es texto corrido, es la tabla sin bordes de las
+        // fotos. Sin el veto, el ratio de continuación (8/10) la
+        // hacía salir como columnas y los pies se entremezclaban.
+        let (region, columnas) = region_fotos_lado_a_lado();
+        let (anchos, encabezado, filas) =
+            tabla_de(convertir(&region, &columnas, &[], &[]));
+        assert_eq!(anchos.len(), 2, "anchos={:?}", anchos);
+        let enc = encabezado.expect("los dos pies son el encabezado");
+        assert!(texto_celda(&enc[0]).starts_with("Figura 2."));
+        assert!(texto_celda(&enc[1]).starts_with("Figura 3."));
+        assert_eq!(filas.len(), 3, "filas={:?}", filas);
+        assert!(texto_celda(&filas[0][0]).starts_with("sol entre"));
+        assert!(texto_celda(&filas[0][1]).starts_with("La segunda"));
+    }
+
+    #[test]
+    fn columnas_de_prosa_siguen_siendo_columnas() {
+        // (v0.51, W3, control) La misma forma con prosa (sin pies)
+        // sigue siendo texto en columnas: el veto solo dispara
+        // cuando TODAS las columnas empiezan por un pie.
+        let t = 10.0;
+        let region = vec![
+            linea(
+                vec![
+                    frag("El sol se asoma entre las nubes y", 57.0, 100.0, t, 150.0),
+                    frag("la arena guarda el calor del día", 212.0, 100.0, t, 200.0),
+                ],
+                100.0,
+                t,
+            ),
+            linea(vec![frag("tiñe de rojo el horizonte mientras", 57.0, 114.0, t, 160.0)], 114.0, t),
+            linea(vec![frag("y el mar devuelve la luz en", 212.0, 118.0, t, 180.0)], 118.0, t),
+            linea(vec![frag("las olas rompen con suavidad en", 57.0, 128.0, t, 160.0)], 128.0, t),
+            linea(vec![frag("destellos que se pierden en la", 212.0, 132.0, t, 180.0)], 132.0, t),
+            linea(vec![frag("la orilla y el viento mueve", 57.0, 142.0, t, 150.0)], 142.0, t),
+            linea(vec![frag("orilla sin hacer ruido", 212.0, 146.0, t, 140.0)], 146.0, t),
+            linea(vec![frag("las hojas de las palmeras", 57.0, 156.0, t, 150.0)], 156.0, t),
+            linea(vec![frag("que bordean la playa desierta", 57.0, 170.0, t, 160.0)], 170.0, t),
+        ];
+        let config = Config::default();
+        let mut muestras = Vec::new();
+        let degradados: Vec<Degradado> = Vec::new();
+        match region_a_tabla(
+            &region,
+            &[57.0, 212.0],
+            612.0,
+            &[],
+            &[],
+            &[],
+            &degradados,
+            None,
+            &mut muestras,
+            &config,
+        ) {
+            DestinoRegion::Columnas(c) => {
+                assert_eq!(c.len(), 2, "columnas={}", c.len());
+            }
+            _ => panic!("se esperaban Columnas para la prosa a dos columnas"),
+        }
     }
 }

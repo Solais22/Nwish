@@ -506,6 +506,48 @@ fn agrupar_logos_multicolor(
     )
 }
 
+/// Quita de un camino cerrado los vértices que caen sobre el segmento
+/// entre sus dos vecinos (v0.51, W1): un rectángulo o triángulo cuyo
+/// camino empieza en mitad de un lado — como exportan LibreOffice y
+/// Word, que arrancan el camino en el punto medio del lado inferior —
+/// trae una esquina de más sobre la arista y sin esto no se reconoce
+/// como rectángulo ni como triángulo (salía como imagen rasterizada).
+/// La distancia es a la recta prev-next con la proyección entre ambos
+/// (un vértice sobre la prolongación no cuenta). Nunca baja de 3
+/// puntos: un triángulo con sus tres esquinas no se toca.
+fn quitar_puntos_colineales(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut v = pts.to_vec();
+    while v.len() > 3 {
+        let n = v.len();
+        let mut quitado = false;
+        for i in 0..n {
+            let prev = v[(i + n - 1) % n];
+            let p = v[i];
+            let next = v[(i + 1) % n];
+            let dx = next.0 - prev.0;
+            let dy = next.1 - prev.1;
+            let len2 = dx * dx + dy * dy;
+            if len2 < 0.01 {
+                continue;
+            }
+            let t = ((p.0 - prev.0) * dx + (p.1 - prev.1) * dy) / len2;
+            if !(0.0..=1.0).contains(&t) {
+                continue;
+            }
+            let dist = ((p.0 - prev.0) * dy - (p.1 - prev.1) * dx).abs() / len2.sqrt();
+            if dist <= 0.05 {
+                v.remove(i);
+                quitado = true;
+                break;
+            }
+        }
+        if !quitado {
+            break;
+        }
+    }
+    v
+}
+
 pub(crate) fn clasificar_forma(polilineas: &[Vec<(f32, f32)>]) -> Option<FormaNativa> {
     if polilineas.len() != 1 {
         return None;
@@ -524,6 +566,18 @@ pub(crate) fn clasificar_forma(polilineas: &[Vec<(f32, f32)>]) -> Option<FormaNa
     // Cerrado: quitar el punto repetido del final y los duplicados.
     let mut pts: Vec<(f32, f32)> = p[..p.len() - 1].to_vec();
     pts.dedup_by(|a, b| dist_puntos(*a, *b) <= 0.01);
+    // (v0.51, W1) Vértices sobre una arista (camino que empieza en
+    // mitad de un lado): no son esquinas; se ignoran al contar, pero
+    // solo si el resultado es un triángulo o un rectángulo. Un camino
+    // con muchos puntos (una elipse aplanada) no se toca: quitarle
+    // sus puntos casi colineales de la curva podría bajarlo de 16 y
+    // dejar de reconocerlo como elipse.
+    let pts_colineales = quitar_puntos_colineales(&pts);
+    let pts = if pts_colineales.len() == 3 || pts_colineales.len() == 4 {
+        pts_colineales
+    } else {
+        pts
+    };
     match pts.len() {
         3 => {
             let area = ((pts[1].0 - pts[0].0) * (pts[2].1 - pts[0].1)
@@ -550,6 +604,131 @@ pub(crate) fn clasificar_forma(polilineas: &[Vec<(f32, f32)>]) -> Option<FormaNa
                 None
             }
         }
+    }
+}
+
+/// Puntos de una polilínea sin los duplicados consecutivos (un
+/// segmento de longitud cero, como el `l` final de un camino que ya
+/// está en su punto de cierre, deja el mismo punto dos veces).
+fn puntos_sin_duplicados(p: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::with_capacity(p.len());
+    for &q in p {
+        if let Some(&u) = out.last() {
+            if dist_puntos(u, q) <= 0.01 {
+                continue;
+            }
+        }
+        out.push(q);
+    }
+    out
+}
+
+/// ¿Dos dibujos trazan la misma geometría? Misma caja (0.5 pt) y las
+/// mismas polilíneas punto a punto (0.5 pt): el relleno y el trazo de
+/// una forma se pintan sobre el mismo camino, con los mismos números.
+/// Los duplicados consecutivos no cuentan: un camino puede traer un
+/// segmento de longitud cero al cerrar (`l` al punto final) que el
+/// otro no trae.
+fn misma_geometria(a: &DibujoVectorial, b: &DibujoVectorial) -> bool {
+    (a.x - b.x).abs() <= 0.5
+        && (a.y - b.y).abs() <= 0.5
+        && (a.ancho_pt - b.ancho_pt).abs() <= 0.5
+        && (a.alto_pt - b.alto_pt).abs() <= 0.5
+        && a.polilineas.len() == b.polilineas.len()
+        && a.polilineas.iter().zip(b.polilineas.iter()).all(|(pa, pb)| {
+            let pa = puntos_sin_duplicados(pa);
+            let pb = puntos_sin_duplicados(pb);
+            pa.len() == pb.len()
+                && pa
+                    .iter()
+                    .zip(pb.iter())
+                    .all(|(u, v)| (u.0 - v.0).abs() <= 0.5 && (u.1 - v.1).abs() <= 0.5)
+        })
+}
+
+/// ¿Dos dibujos se complementan en pintura? Uno solo relleno y el
+/// otro solo trazo: juntos son una forma con relleno y trazo. Un
+/// dibujo que ya trae ambas cosas no complementa a otro.
+fn pintura_complementaria(a: &DibujoVectorial, b: &DibujoVectorial) -> bool {
+    (a.con_relleno && !a.con_trazo && b.con_trazo && !b.con_relleno)
+        || (b.con_relleno && !b.con_trazo && a.con_trazo && !a.con_relleno)
+}
+
+/// Fusiona la pintura partida de una misma forma (v0.51, W1): hay
+/// exportadores (LibreOffice, Word) que pintan una forma en dos
+/// operaciones sobre el MISMO camino — primero el relleno (`f`) y
+/// luego el trazo (`S`) — y cada operación llega como un dibujo
+/// suelto: la forma salía duplicada (dos elipses, una con relleno y
+/// otra hueca) o partida en dos imágenes (relleno y borde por
+/// separado). Dos dibujos con la misma geometría y pintura
+/// complementaria son UNA sola forma con relleno y trazo. No se
+/// fusiona nada más: dos formas distintas que comparten caja pero no
+/// camino (un rectángulo relleno con otro hueco encima) siguen siendo
+/// dos dibujos. Se corre antes del filtro de consumo, para que el
+/// filtro decida una sola vez, con la pintura completa.
+pub(crate) fn fusionar_pintura_duplicada(dibujos: &mut Vec<DibujoVectorial>) {
+    // Por caja cuantizada (0.5 pt): solo dos dibujos con la misma
+    // caja pueden ser la misma forma pintada dos veces; así el pase
+    // es lineal y no cuadrático en páginas densas.
+    let mut cajas: std::collections::HashMap<(i32, i32, i32, i32), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, d) in dibujos.iter().enumerate() {
+        let clave = (
+            (d.x * 2.0).round() as i32,
+            (d.y * 2.0).round() as i32,
+            (d.ancho_pt * 2.0).round() as i32,
+            (d.alto_pt * 2.0).round() as i32,
+        );
+        cajas.entry(clave).or_default().push(idx);
+    }
+    let mut absorbidos: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for indices in cajas.values() {
+        for (pos, &a) in indices.iter().enumerate() {
+            if absorbidos.contains(&a) {
+                continue;
+            }
+            for &b in &indices[pos + 1..] {
+                if absorbidos.contains(&b) {
+                    continue;
+                }
+                if misma_geometria(&dibujos[a], &dibujos[b])
+                    && pintura_complementaria(&dibujos[a], &dibujos[b])
+                {
+                    let (con_trazo, color_trazo, grosor_pt, con_relleno, color_relleno, orden) = {
+                        let o = &dibujos[b];
+                        (
+                            o.con_trazo,
+                            o.color_trazo,
+                            o.grosor_pt,
+                            o.con_relleno,
+                            o.color_relleno,
+                            o.orden,
+                        )
+                    };
+                    let d = &mut dibujos[a];
+                    if con_trazo {
+                        d.con_trazo = true;
+                        d.color_trazo = color_trazo;
+                        d.grosor_pt = grosor_pt;
+                    }
+                    if con_relleno {
+                        d.con_relleno = true;
+                        d.color_relleno = color_relleno;
+                    }
+                    d.orden = d.orden.min(orden);
+                    absorbidos.insert(b);
+                    break;
+                }
+            }
+        }
+    }
+    if !absorbidos.is_empty() {
+        let mut i = 0;
+        dibujos.retain(|_| {
+            let k = i;
+            i += 1;
+            !absorbidos.contains(&k)
+        });
     }
 }
 
@@ -842,6 +1021,25 @@ pub(crate) fn dibujo_consumido(
             segs.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
             let x_izq = segs.first().unwrap().x0;
             let x_der = segs.last().unwrap().x1;
+            // (v0.51, W1) Dos celdas se separan por un borde vertical:
+            // si ninguna junta entre tramos consecutivos tiene una
+            // regla vertical que cruce esta y, los tramos no son dos
+            // celdas sino una sola arista partida en dos (el camino
+            // de un rectángulo que empieza en mitad de un lado, como
+            // exportan LibreOffice y Word, parte su borde en dos
+            // tramos colineales contiguos). Sin divisor no hay fila:
+            // una línea suelta cerca de esa arista no es su borde.
+            let hay_divisor = segs.windows(2).any(|w| {
+                (w[1].x0 - w[0].x1).abs() <= 2.0
+                    && reglas_v.iter().any(|v| {
+                        (v.x - (w[0].x1 + w[1].x0) / 2.0).abs() <= 2.0
+                            && v.y0 <= y2 + 1.0
+                            && v.y1 >= y2 - 1.0
+                    })
+            });
+            if !hay_divisor {
+                continue;
+            }
             let v_cruza = |x: f32| {
                 reglas_v.iter().any(|v| {
                     (v.x - x).abs() <= 2.0 && v.y0 <= y2 + 1.0 && v.y1 >= y2 - 1.0
@@ -1393,5 +1591,232 @@ mod pruebas_volcado_logos_cosmos {
         let mut n_miembros: Vec<usize> = logos.iter().map(|(_, n)| *n).collect();
         n_miembros.sort_unstable();
         assert_eq!(n_miembros, vec![24, 32], "racimos logo en pp. 1-6: {:?}", logos);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_formas_v051 {
+    use super::*;
+
+    fn dibujo_rect(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        trazo: (u8, u8, u8),
+        grosor: f32,
+        relleno: Option<(u8, u8, u8)>,
+        con_trazo: bool,
+        orden: u32,
+    ) -> DibujoVectorial {
+        DibujoVectorial {
+            x,
+            y,
+            ancho_pt: w,
+            alto_pt: h,
+            color_trazo: trazo,
+            grosor_pt: grosor,
+            con_trazo,
+            color_relleno: relleno,
+            con_relleno: relleno.is_some(),
+            forma: Some(FormaNativa::Rectangulo),
+            polilineas: vec![vec![
+                (w / 2.0, h),
+                (0.0, h),
+                (0.0, 0.0),
+                (w, 0.0),
+                (w, h),
+                (w / 2.0, h),
+            ]],
+            orden,
+            rect_original: None,
+            grupo_multicolor: None,
+        }
+    }
+
+    /// El rectángulo azul de la demo (camino que empieza en mitad del
+    /// lado inferior, como lo exporta LibreOffice) se reconoce como
+    /// rectángulo, no como imagen.
+    #[test]
+    fn rectangulo_camino_desde_mitad_de_lado() {
+        let camino = vec![vec![
+            (113.4, 85.05),
+            (0.0, 85.05),
+            (0.0, 0.0),
+            (226.75, 0.0),
+            (226.75, 85.05),
+            (113.4, 85.05),
+        ]];
+        assert_eq!(clasificar_forma(&camino), Some(FormaNativa::Rectangulo));
+    }
+
+    /// Un triángulo con el camino empezando en mitad de la base sigue
+    /// siendo triángulo.
+    #[test]
+    fn triangulo_camino_desde_mitad_de_lado() {
+        let camino = vec![vec![
+            (50.0, 0.0),
+            (100.0, 0.0),
+            (0.0, 100.0),
+            (0.0, 0.0),
+            (50.0, 0.0),
+        ]];
+        assert_eq!(clasificar_forma(&camino), Some(FormaNativa::Triangulo));
+    }
+
+    /// Un pentágono de verdad (5 esquinas) no se convierte en
+    /// rectángulo ni en triángulo por quitar puntos.
+    #[test]
+    fn pentagono_no_es_rectangulo() {
+        let mut pts: Vec<(f32, f32)> = Vec::new();
+        for k in 0..5 {
+            let a = -std::f32::consts::FRAC_PI_2 + k as f32 * 2.0 * std::f32::consts::PI / 5.0;
+            pts.push((50.0 + 50.0 * a.cos(), 50.0 + 50.0 * a.sin()));
+        }
+        pts.push(pts[0]);
+        assert_eq!(clasificar_forma(&[pts]), None);
+    }
+
+    /// Una elipse (círculo de 64 puntos, r=50 y otro diminuto de
+    /// r=5) sigue siendo elipse: quitar puntos casi colineales no la
+    /// deshace.
+    #[test]
+    fn elipse_no_pierde_puntos() {
+        for r in [50.0f32, 5.0] {
+            let mut pts: Vec<(f32, f32)> = Vec::new();
+            for k in 0..64 {
+                let a = k as f32 * 2.0 * std::f32::consts::PI / 64.0;
+                pts.push((r + r * a.cos(), r + r * a.sin()));
+            }
+            pts.push(pts[0]);
+            assert_eq!(
+                clasificar_forma(&[pts]),
+                Some(FormaNativa::Elipse),
+                "círculo r={r}"
+            );
+        }
+    }
+
+    /// Relleno y trazo del mismo camino se fusionan en una sola forma
+    /// con relleno y trazo (el rectángulo azul de la demo).
+    #[test]
+    fn fusionar_relleno_y_trazo_en_una_forma() {
+        let mut dibujos = vec![
+            dibujo_rect(184.2, 50.95, 226.75, 85.05, (0, 0, 0), 1.0, Some((46, 117, 182)), false, 10),
+            dibujo_rect(184.2, 50.95, 226.75, 85.05, (31, 56, 100), 1.5, None, true, 11),
+        ];
+        fusionar_pintura_duplicada(&mut dibujos);
+        assert_eq!(dibujos.len(), 1);
+        let d = &dibujos[0];
+        assert!(d.con_relleno && d.con_trazo);
+        assert_eq!(d.color_relleno, Some((46, 117, 182)));
+        assert_eq!(d.color_trazo, (31, 56, 100));
+        assert!((d.grosor_pt - 1.5).abs() < 0.01);
+        assert_eq!(d.orden, 10);
+    }
+
+    /// El mismo camino con un punto duplicado al cerrar (segmento de
+    /// longitud cero, como el `l` final de la elipse de la demo) sigue
+    /// siendo la misma geometría y se fusiona.
+    #[test]
+    fn fusionar_con_punto_duplicado_al_cerrar() {
+        let mut dibujos = vec![
+            dibujo_rect(184.2, 50.95, 226.75, 85.05, (0, 0, 0), 1.0, Some((46, 117, 182)), false, 10),
+            dibujo_rect(184.2, 50.95, 226.75, 85.05, (31, 56, 100), 1.5, None, true, 11),
+        ];
+        // El segundo trae el punto de cierre duplicado.
+        dibujos[1].polilineas[0].push((226.75 / 2.0, 85.05));
+        fusionar_pintura_duplicada(&mut dibujos);
+        assert_eq!(dibujos.len(), 1);
+        assert!(dibujos[0].con_relleno && dibujos[0].con_trazo);
+    }
+
+    /// Misma caja pero distinto camino: dos formas distintas, no se
+    /// fusionan.
+    #[test]
+    fn fusionar_no_toca_formas_distintas_misma_caja() {
+        let mut dibujos = vec![
+            dibujo_rect(100.0, 100.0, 50.0, 50.0, (0, 0, 0), 1.0, Some((200, 0, 0)), false, 1),
+            dibujo_rect(100.0, 100.0, 50.0, 50.0, (0, 0, 0), 1.0, None, true, 2),
+        ];
+        // El segundo trae otro camino (triángulo) en la misma caja.
+        dibujos[1].polilineas = vec![vec![(25.0, 50.0), (50.0, 50.0), (0.0, 0.0), (25.0, 50.0)]];
+        dibujos[1].forma = Some(FormaNativa::Triangulo);
+        fusionar_pintura_duplicada(&mut dibujos);
+        assert_eq!(dibujos.len(), 2);
+    }
+
+    fn regla_h(y: f32, x0: f32, x1: f32) -> ReglaHorizontal {
+        ReglaHorizontal { y, x0, x1 }
+    }
+
+    fn regla_v(x: f32, y0: f32, y1: f32) -> ReglaVertical {
+        ReglaVertical { x, y0, y1 }
+    }
+
+    fn linea_roja_demo() -> DibujoVectorial {
+        DibujoVectorial {
+            x: 127.55,
+            y: 237.2,
+            ancho_pt: 340.15,
+            alto_pt: 2.85,
+            color_trazo: (192, 0, 0),
+            grosor_pt: 2.25,
+            con_trazo: true,
+            color_relleno: None,
+            con_relleno: false,
+            forma: Some(FormaNativa::Linea),
+            polilineas: vec![vec![(0.0, 2.85), (340.15, 0.0)]],
+            orden: 26,
+            rect_original: None,
+            grupo_multicolor: None,
+        }
+    }
+
+    /// Geometría de la p. 2 de la demo: rectángulo (borde inferior
+    /// partido en dos tramos) y cuadro de texto (ídem). La línea roja
+    /// NO es borde de tabla: ningún tramo tiene divisor vertical en
+    /// su junta, así que no se consume.
+    #[test]
+    fn linea_suelta_junto_a_arista_partida_no_se_consume() {
+        let d = linea_roja_demo();
+        let reglas_h = vec![
+            regla_h(50.95, 184.2, 410.95),
+            regla_h(136.0, 184.2, 297.6),
+            regla_h(136.0, 297.6, 410.95),
+            regla_h(258.6, 127.5, 467.65),
+            regla_h(329.45, 127.5, 297.6),
+            regla_h(329.45, 297.6, 467.65),
+        ];
+        let reglas_v = vec![
+            regla_v(184.2, 50.95, 136.0),
+            regla_v(410.95, 50.95, 136.0),
+            regla_v(127.5, 258.6, 329.45),
+            regla_v(467.65, 258.6, 329.45),
+        ];
+        let dibujos = vec![d.clone()];
+        assert!(!dibujo_consumido(
+            &d, &reglas_h, &reglas_v, &[], &[], &[], &dibujos, &[], 595.28, 841.89
+        ));
+    }
+
+    /// La misma línea SÍ se consume cuando la fila tiene su divisor
+    /// vertical en la junta (borde real de tabla de 2 celdas).
+    #[test]
+    fn borde_de_fila_de_tabla_con_divisor_si_se_consume() {
+        let d = linea_roja_demo();
+        let reglas_h = vec![
+            regla_h(136.0, 184.2, 297.6),
+            regla_h(136.0, 297.6, 410.95),
+        ];
+        let reglas_v = vec![
+            regla_v(184.2, 50.95, 136.0),
+            regla_v(410.95, 50.95, 136.0),
+            regla_v(297.6, 50.95, 200.0),
+        ];
+        let dibujos = vec![d.clone()];
+        assert!(dibujo_consumido(
+            &d, &reglas_h, &reglas_v, &[], &[], &[], &dibujos, &[], 595.28, 841.89
+        ));
     }
 }

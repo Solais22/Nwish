@@ -3053,6 +3053,54 @@ fn reconstruir_pagina(
                 texto_pendiente.clear();
             }
             let mut j = i;
+            // (v0.51, W3) Columnas de imagen: dos o más imágenes lado
+            // a lado en la misma banda definen las columnas de una
+            // tabla sin bordes, y el texto bajo cada imagen (su pie y
+            // su párrafo) pertenece a la columna de esa imagen aunque
+            // sus renglones no empiecen en una columna conocida de la
+            // página: el pie va centrado bajo su foto y el párrafo
+            // empieza en el borde de la foto, no en el inicio del
+            // pie, así que ni la columna ni el vano los admiten.
+            // Solo valen imágenes que quedan justo encima de la línea
+            // ancla (su borde inferior a 40 pt como mucho por encima
+            // de ella), que solapan en x con un segmento del ancla y
+            // que no se solapan entre sí en x (lado a lado, no una
+            // encima de otra ni una sola imagen ancha): sin esas
+            // guardas, una imagen de fondo o una figura suelta
+            // admitiría el cuerpo que sigue. (bordes_imagen ya trae
+            // solo imágenes de menos del 90% del ancho de página.)
+            let columnas_imagen: Vec<(f32, f32)> = {
+                let segs_ancla =
+                    segmentos_de_linea(&lineas[i], config.hueco_segmento_min_pt);
+                let mut cols: Vec<(f32, f32)> = Vec::new();
+                for &(ix0, ix1, _iy0, iy1) in bordes_imagen {
+                    if iy1 > lineas[i].y || lineas[i].y - iy1 > 40.0 {
+                        continue;
+                    }
+                    let solapa_ancla = segs_ancla.iter().any(|(sx, frags)| {
+                        let sfin = frags
+                            .iter()
+                            .map(|f| f.x + f.ancho)
+                            .fold(0.0f32, f32::max);
+                        ix0 <= sfin && ix1 >= *sx
+                    });
+                    if solapa_ancla {
+                        cols.push((ix0, ix1));
+                    }
+                }
+                cols.sort_by(|a, b| {
+                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                cols.dedup();
+                // Lado a lado: al menos dos imágenes sin solape en x.
+                let lado_a_lado =
+                    cols.len() >= 2 && cols.windows(2).all(|w| w[1].0 >= w[0].1 - 6.0);
+                if lado_a_lado {
+                    cols
+                } else {
+                    Vec::new()
+                }
+            };
             // Huecos entre líneas consecutivas de la región, para saber
             // cuál es el paso normal de sus filas.
             let mut huecos_region: Vec<f32> = Vec::new();
@@ -3126,6 +3174,33 @@ fn reconstruir_pagina(
                                     }) || (lineas[j].x >= smin - 6.0
                                         && lineas[j].x <= smax + 6.0))
                             }
+                        }
+                    }
+                    || {
+                        // (v0.51, W3) Columna de imagen (ver
+                        // columnas_imagen): el renglón vive bajo una
+                        // de las fotos de la tabla si su intervalo
+                        // horizontal cabe dentro del de la foto (12 pt
+                        // de holgura: el texto empieza en el margen
+                        // de la celda y la foto va centrada en ella).
+                        // Un renglón a todo lo ancho no cabe en
+                        // ninguna foto y no entra por aquí.
+                        if columnas_imagen.is_empty() {
+                            false
+                        } else {
+                            let x0 = lineas[j]
+                                .fragmentos
+                                .iter()
+                                .map(|f| f.x)
+                                .fold(f32::INFINITY, f32::min);
+                            let x1 = lineas[j]
+                                .fragmentos
+                                .iter()
+                                .map(|f| f.x + f.ancho)
+                                .fold(0.0f32, f32::max);
+                            columnas_imagen.iter().any(|(ix0, ix1)| {
+                                x0 >= ix0 - 12.0 && x1 <= ix1 + 12.0
+                            })
                         }
                     };
                 if j > i {

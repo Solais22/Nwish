@@ -902,7 +902,7 @@ mod pruebas_smask_terminal {
         dict.set(b"ColorSpace", Object::Name(b"DeviceCMYK".to_vec()));
         dict.set(b"Filter", Object::Name(b"DCTDecode".to_vec()));
         dict.set(b"SMask", Object::Reference(id_smask));
-        let Ok(jpeg) = std::fs::read("../prueba/fixtures-cmyk/fig13-cmyk.jpg") else {
+        let Ok(jpeg) = std::fs::read("fig13-cmyk.jpg") else {
         eprintln!("salto: fixture CMYK no presente");
         return;
     };

@@ -827,9 +827,10 @@ impl ReporteConversion {
         }
         if self.rechazos_columnas.iter().sum::<usize>() > 0 {
             s.push_str(&format!(
-                "Regiones que no fueron texto en columnas (quedaron como tabla): pocas líneas {}, sin columna con flujo {}, pocos pares {}, ratio bajo {}, columna baja {}\n",
+                "Regiones que no fueron texto en columnas (quedaron como tabla): pocas líneas {}, sin columna con flujo {}, pies {}, pocos pares {}, ratio bajo {}, columna baja {}\n",
                 self.rechazos_columnas[0],
                 self.rechazos_columnas[1],
+                self.rechazos_columnas[2],
                 self.rechazos_columnas[3],
                 self.rechazos_columnas[4],
                 self.rechazos_columnas[5]
@@ -1483,6 +1484,7 @@ fn convertir_pdf_a_word_interno(
             ));
         }
     }
+
     // VERA (v0.41): tercer paso — escribe el borrador,
     // lo relee y ajusta anclas, sangrías de párrafo y de tabla contra
     // la geometría del PDF (máximo 2 pasadas). Si algo falla, el

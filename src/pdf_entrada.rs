@@ -16,7 +16,7 @@ pub use crate::pdf_entrada_cifrado::{leer_pdf, leer_pdf_con_contrasena};
 use crate::pdf_entrada_texto::{InfoFuente, cadena_pdf_a_str, fecha_pdf_a_iso};
 use crate::pdf_entrada_texto::{leer_fuente, marcar_negrita_sintetica};
 use crate::pdf_entrada_texto::{EstadoTexto, Token, Tokenizador};
-use crate::pdf_entrada_dibujos::{agrupar_dibujos_densos, clasificar_forma};
+use crate::pdf_entrada_dibujos::{agrupar_dibujos_densos, clasificar_forma, fusionar_pintura_duplicada};
 #[cfg(test)]
 use crate::pdf_entrada_dibujos::dibujo_consumido;
 use crate::pdf_entrada_interprete::Interprete;
@@ -2207,6 +2207,12 @@ pub(crate) fn leer_pagina(
     };
     interprete.ejecutar(&contenido);
 
+    // Pintura partida (v0.51, W1): una forma pintada en dos
+    // operaciones sobre el mismo camino (relleno y trazo por
+    // separado) es una sola forma; se fusiona ANTES del filtro de
+    // consumo para que el filtro decida una sola vez, con la pintura
+    // completa.
+    fusionar_pintura_duplicada(&mut interprete.dibujos);
     // Consumo real (v0.10): aquí las reglas, los rellenos y el texto
     // ya están completos, así que se puede decidir qué dibujos ya
     // quedaron como otra cosa (borde de tabla, subrayado, relleno,
@@ -2751,11 +2757,11 @@ mod pruebas_cmyk_jpeg {
     #[test]
     fn app14_de_las_figuras_es_ycck() {
         // Las dos imágenes de referencia traen APP14 transform=2.
-        let Ok(fig13) = std::fs::read("../prueba/fixtures-cmyk/fig13-cmyk.jpg") else {
+        let Ok(fig13) = std::fs::read("fig13-cmyk.jpg") else {
         eprintln!("salto: fixture CMYK no presente");
         return;
     };
-        let Ok(fig12) = std::fs::read("../prueba/fixtures-cmyk/fig12-cmyk.jpg") else {
+        let Ok(fig12) = std::fs::read("fig12-cmyk.jpg") else {
         eprintln!("salto: fixture CMYK no presente");
         return;
     };
@@ -2786,7 +2792,7 @@ mod pruebas_cmyk_jpeg {
         // Y la foto completa: media cerca del render de Poppler (119,120,116).
         let doc = Document::new();
         let dict = dict_cmyk();
-        let Ok(portada) = std::fs::read("../prueba/fixtures-cmyk/portada-cmyk.jpg") else {
+        let Ok(portada) = std::fs::read("portada-cmyk.jpg") else {
         eprintln!("salto: fixture CMYK no presente");
         return;
     };
@@ -2844,7 +2850,7 @@ mod pruebas_cmyk_jpeg {
         assert!(rgb[1] > 180 && rgb[2] > 150 && rgb[1] > rgb[0], "{rgb:?}");
         let doc = Document::new();
         let dict = dict_cmyk();
-        let Ok(datos) = std::fs::read("../prueba/fixtures-cmyk/img283-cmyk.jpg") else {
+        let Ok(datos) = std::fs::read("img283-cmyk.jpg") else {
         eprintln!("salto: fixture CMYK no presente");
         return;
     };
@@ -2860,7 +2866,7 @@ mod pruebas_cmyk_jpeg {
         // (~198,210,221 en el render de Poppler), NO negro (~1,0,0).
         let doc = Document::new();
         let dict = dict_cmyk();
-        let Ok(fig13) = std::fs::read("../prueba/fixtures-cmyk/fig13-cmyk.jpg") else {
+        let Ok(fig13) = std::fs::read("fig13-cmyk.jpg") else {
         eprintln!("salto: fixture CMYK no presente");
         return;
     };
@@ -2879,7 +2885,7 @@ mod pruebas_cmyk_jpeg {
         // el PDF); en negativo saldría clara (~165,145,136).
         let doc = Document::new();
         let dict = dict_cmyk();
-        let Ok(fig12) = std::fs::read("../prueba/fixtures-cmyk/fig12-cmyk.jpg") else {
+        let Ok(fig12) = std::fs::read("fig12-cmyk.jpg") else {
         eprintln!("salto: fixture CMYK no presente");
         return;
     };
@@ -2914,7 +2920,7 @@ mod pruebas_cmyk_jpeg {
         // (Esto distingue las dos rutas: YCCK con 2, CMYK con 0.)
         let doc = Document::new();
         let dict = dict_cmyk();
-        let Ok(mut fig13) = std::fs::read("../prueba/fixtures-cmyk/fig13-cmyk.jpg") else {
+        let Ok(mut fig13) = std::fs::read("fig13-cmyk.jpg") else {
         eprintln!("salto: fixture CMYK no presente");
         return;
     };
