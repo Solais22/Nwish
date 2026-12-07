@@ -1,6 +1,6 @@
-# TESTS.md — Resultados de pruebas, v0.52 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.53 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.52.0** (2026-12-07), variante pública
+Análisis de pruebas de Nwish **v0.53.0** (2026-12-07), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
@@ -12,7 +12,7 @@ los nombres de archivo del árbol.
 cargo test --release
 ```
 
-**567 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
+**568 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
 árbol público (variante sin OCR y sin la aplicación móvil). Las cifras de palabras
 son el conteo del motor; el `.docx` generado puede contar distinto
 porque Word une corridas sin separador al contar.
@@ -38,20 +38,22 @@ documento de prueba y no forman parte del repositorio).
 | Muestra de 310 PDFs | 92 | 149 | 69 |
 | Colección pequeña de 41 PDFs | 16 | 25 | 0 |
 
-La variante pública v0.52 no se volvió a medir sobre el corpus: en PDFs
+La variante pública v0.53 no se volvió a medir sobre el corpus: en PDFs
 con capa de texto se comporta como la variante con OCR (mismo código,
 sin OCR); las páginas escaneadas salen como imagen, sin texto editable.
-Sin cambios de clase entre v0.51 y v0.52 (medido en la variante con OCR:
-92/149/69 y 16/25/0; los 2 aparentes son timeouts de pared que al
-re-correrse sueltos vuelven a su clase base). La puerta que manda es que
+Sin cambios de clase entre v0.52 y v0.53 (medido en la variante con OCR:
+92/149/69 y 16/25/0 tras re-chequeo sin límite de los 2 timeouts de pared,
+`kateking_presentation_WN23.pdf` y `scanned_pdf.pdf`, que sueltos completan
+con rc=2 y vuelven a AVISOS; la corrida cruda dio 92/147/71 por esos 2
+timeouts bajo carga de compilación en paralelo). La puerta que manda es que
 ninguna corrección mejore un documento y empeore otro: cada arreglo se
 mide en los 4 documentos de control y se rechaza si regresa alguno.
 
-## Documentos de control (v0.52, variante pública)
+## Documentos de control (v0.53, variante pública)
 
 | Documento | Palabras | Tablas | Imágenes | Páginas (LibreOffice) |
 |---|---|---|---|---|
-| Libro de prueba A (230 pp) | 57.139 / 57.522 = **99,33 %** | **33** | 291 / 291 | 264 |
+| Libro de prueba A (230 pp) | 57.139 / 57.522 = **99,33 %** | **33** | 291 / 291 | 265 |
 | Registro de prueba (740 pp) | 155.433 / 155.433 = **100 %** | **741** | 3 / 3 | **740 exactas** |
 | Boleta de prueba (12 pp) | 2.148 (motor) / 2.268 (docx) | **36** | 33 / 33 | 18 |
 | Documento de prueba D | 671 / 694 | 0 | 14 / 14 | 23 |
@@ -76,16 +78,21 @@ PDF protegidos con **AES-256** (revisiones 5 y 6) y RC4 se abren con la
 contraseña. Sin contraseña, o con una incorrecta, la conversión se niega
 con el error **E006** y el código de salida no es 0.
 
-## Límites conocidos (v0.52, variante pública)
+## Límites conocidos (v0.53, variante pública)
 
 - Las páginas escaneadas sin capa de texto salen como imagen, sin
   texto editable: la variante pública no incluye Nwish OCR (pieza
   privada aparte).
-- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.52 restaura
+- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.53 restaura
   los espacios y agrupa los dibujos densos en una sola imagen; las
   pantallas de teléfono de la primera página de ese PDF siguen rotas
   (la regla de celdas se las come antes del agrupamiento: residual
   para la siguiente iteración).
+- En el documento de ejemplo, las formas nativas salen centradas y el
+  cuadro de texto ya no se solapa con el párrafo (v0.53); a cambio, los
+  dos párrafos laterales de las fotos bajan a la p. 4 del convertido (en
+  la v0.52 estaban en la p. 3): la caja ahora reserva su altura real en
+  el flujo en vez de solaparse con el párrafo.
 - Las fotos que van fuera de las celdas de una tabla siguen sin
   colocarse dentro de ella; un segundo párrafo dentro de un cuadro de
   texto puede salir con estilo de título.

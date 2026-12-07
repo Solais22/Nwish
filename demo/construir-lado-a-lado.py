@@ -79,7 +79,7 @@ def dibujar_par(fondo, y0, titulo, img_izq, img_der, etiquetas=True):
     d.rectangle([0, y, W2, y + BAR], fill=AZUL_OSCURO)
     d.rectangle([W2 + GAP, y, total_w, y + BAR], fill=AZUL)
     d.text((24, y + 16), "PDF original", font=f_et, fill="white")
-    d.text((W2 + GAP + 24, y + 16), "Word convertido con Nwish v0.52",
+    d.text((W2 + GAP + 24, y + 16), "Word convertido con Nwish v0.53",
            font=f_et, fill="white")
     fondo.paste(Image.open(io.BytesIO(img_izq)), (0, y + BAR))
     fondo.paste(Image.open(io.BytesIO(img_der)), (W2 + GAP, y + BAR))
@@ -115,7 +115,7 @@ def main():
         partes.append(f'<rect x="0" y="{y}" width="{W2}" height="{BAR}" fill="#1F3864"/>')
         partes.append(f'<rect x="{W2 + GAP}" y="{y}" width="{W2}" height="{BAR}" fill="#2E75B6"/>')
         partes.append(f'<text x="24" y="{y + 41}" font-size="28" font-weight="bold" fill="#FFFFFF">PDF original</text>')
-        partes.append(f'<text x="{W2 + GAP + 24}" y="{y + 41}" font-size="28" font-weight="bold" fill="#FFFFFF">Word convertido con Nwish v0.52</text>')
+        partes.append(f'<text x="{W2 + GAP + 24}" y="{y + 41}" font-size="28" font-weight="bold" fill="#FFFFFF">Word convertido con Nwish v0.53</text>')
         partes.append(f'<image x="0" y="{y + BAR}" width="{W2}" height="{H2}" xlink:href="data:image/jpeg;base64,{b64(preparar(r_orig))}"/>')
         partes.append(f'<image x="{W2 + GAP}" y="{y + BAR}" width="{W2}" height="{H2}" xlink:href="data:image/jpeg;base64,{b64(preparar(r_conv))}"/>')
         y += BAR + H2 + GAP

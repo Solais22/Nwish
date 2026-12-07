@@ -96,20 +96,24 @@ conversi&oacute;n versi&oacute;n a versi&oacute;n.</p>
 <strong>por contenido</strong>, no por n&uacute;mero de p&aacute;gina.</p>
 <div class="nota">
 <strong>Medici&oacute;n v__VERSION__:</strong> 738 palabras en el original,
-737 en el render del convertido por pdftotext (las 738 est&aacute;n en el
-Word; el render pega dos palabras en un salto de l&iacute;nea dentro del
-cuadro de texto: &laquo;sonTexto&raquo;); 2 tablas (la de datos, 6 filas
+738 en el render del convertido por pdftotext (las 738 est&aacute;n en el
+Word y en el render); 2 tablas (la de datos, 6 filas
 &times; 4 columnas, las 24 celdas exactas, y la de las fotos, sin
 bordes); 3 im&aacute;genes (diagrama y las dos fotos, con sus medidas
 originales); 3 formas nativas (rect&aacute;ngulo azul, elipse verde,
-l&iacute;nea roja) y el texto dentro de su cuadro; similitud visual
+l&iacute;nea roja), centradas como en el original, y el texto dentro de
+su cuadro, sin encimarse con el p&aacute;rrafo; similitud visual
 media 99,2% seg&uacute;n el reporte del motor. Aciertos: el pie de la
 Figura 1 sale completo; las dos fotos quedan en su sitio, una al lado
 de la otra, con su tama&ntilde;o original, y sus pies ya no se
-entremezclan. Defectos honestos a la vista: (1) el p&aacute;rrafo de
-introducci&oacute;n de &laquo;Im&aacute;genes&raquo; se parte con un
+entremezclan; las formas salen centradas y el cuadro de texto ya no se
+solapa con el p&aacute;rrafo (v0.53). Defectos honestos a la vista: (1) el
+p&aacute;rrafo de introducci&oacute;n de &laquo;Im&aacute;genes&raquo; se parte con un
 hueco en medio; (2) el convertido pagina en 5 p&aacute;ginas frente a 3
-del original (las formas ancladas empujan el contenido). Todo se
+del original (las formas ancladas reservan su hueco en el flujo);
+(3) los dos p&aacute;rrafos laterales de las fotos bajan a la p. 4 (en la
+v0.52 estaban en la p. 3 con solo la cola en la p. 4): es el coste de
+reservar la altura real de la caja en vez de solaparla. Todo se
 arregla en el c&oacute;digo del motor, no retocando el documento.
 </div>
 <div class="pagina">
