@@ -200,6 +200,7 @@ credenciales de ningún servicio.
   corpus de regresión y documentos de control con etiquetas genéricas.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas,
 algoritmos, VERA, color, cifrado, límites).
+- `demo/diagrama-flujo.html` — diagrama de flujo animado del motor (leer → extraer → reconstruir → escribir → verificar → Word), con sus ramas.
 - `examples/` — sondas de texto para inspeccionar PDFs durante el
   desarrollo (`cargo run --example inspeccionar -- archivo.pdf`).
 

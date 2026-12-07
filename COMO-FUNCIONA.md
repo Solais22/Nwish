@@ -8,6 +8,11 @@ escrito para quien abre el repositorio y quiere entender el motor sin leer
 
 > **Versión del documento:** v0.49.0 (2026-12-06). Cuando el motor cambia, este
 > documento se actualiza con él.
+>
+> **Diagrama de flujo animado:** [demo/diagrama-flujo.html](demo/diagrama-flujo.html) —
+> el recorrido completo del motor (leer → extraer → reconstruir → escribir →
+> verificar → Word), con sus ramas (cifrado, escaneado, CMYK). La tarjeta de
+> datos del diagrama es de la v0.39; el flujo sigue vigente.
 
 ---
 
