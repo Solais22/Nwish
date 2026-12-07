@@ -1,5 +1,9 @@
 # Nwish — motor offline de conversión PDF ⇄ Word, en Rust
 
+![Antes y después: arriba el PDF original, abajo el Word convertido con Nwish v0.49](demo/antes-despues.svg)
+
+Conversión v0.49 del documento de ejemplo: 501 de 502 palabras, tabla y figura completas. Detalle por pulir: el pie de la figura se corta al final de la página 1 (ver [EJEMPLO.html](EJEMPLO.html)).
+
 Nwish es el motor de conversión de documentos de [Amaranto](https://github.com/Solais22/amaranto):
 convierte PDF a Word (`.docx`) y Word (`.docx`) a PDF, **sin internet, sin
 servidor y sin ningún SDK rentado**. Todo el código —lectura de PDF y de
