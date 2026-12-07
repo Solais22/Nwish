@@ -132,7 +132,7 @@ Los permisos del documento (`/Perms`) se leen pero no se imponen.
 cargo test --release
 ```
 
-La suite tiene **534 pruebas de biblioteca + 11 del binario** (v0.50,
+La suite tiene **545 pruebas de biblioteca + 11 del binario** (v0.51,
 0 fallos). La mayoría son pruebas unitarias autocontenidas; unas pocas
 necesitan archivos de prueba que **no forman parte de este repositorio**
 y se saltan si no están:
@@ -178,7 +178,7 @@ credenciales de ningún servicio.
 
 ## Documentación
 
-- `TESTS.md` — resultados de pruebas anonimizados (v0.50): suite,
+- `TESTS.md` — resultados de pruebas anonimizados (v0.51): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas, algoritmos, VERA, color, cifrado, límites).
 - `examples/` — sondas de texto para inspeccionar PDFs durante el
