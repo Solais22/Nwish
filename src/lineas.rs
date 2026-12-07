@@ -152,6 +152,9 @@ pub(crate) fn colapsar_espacios(texto: &str) -> String {
 impl Linea {
     /// Texto completo de la línea (fragmentos unidos con espacios por huecos).
     pub(crate) fn corridas(&self, config: &Config) -> Vec<Corrida> {
+        // (v0.52, W1) El tracking de la línea se resta del hueco
+        // antes de decidir si es un espacio (ver seguimiento_linea).
+        let seguimiento = seguimiento_linea(&self.fragmentos);
         let mut corridas: Vec<Corrida> = Vec::new();
         for (k, frag) in self.fragmentos.iter().enumerate() {
             // Referencia a nota al pie: no emite texto, solo el marcador.
@@ -196,7 +199,9 @@ impl Linea {
             // ("cambios   producidos", "EVOLUCIÓN  CONVERGENTE") se
             // colapsan a uno. La sangría intencional no pasa por aquí
             // (va como indent del párrafo), así que no se pierde nada.
-            let n_espacios = if hueco > config.espacio_factor * frag.tamano { 1 } else { 0 };
+            // (v0.52, W1) El hueco se mide sin el tracking de la
+            // línea: un hueco de tracking no es un espacio de palabra.
+            let n_espacios = if hueco > seguimiento + config.espacio_factor * frag.tamano { 1 } else { 0 };
             let espacio = n_espacios >= 1;
             let segmentos = segmentos_url(&frag.texto, frag.enlace.as_deref());
             for (i_seg, (texto_seg, enlace_seg)) in segmentos.iter().enumerate() {
@@ -244,6 +249,14 @@ impl Linea {
                     .map(|c| c.texto.ends_with(char::is_whitespace))
                     .unwrap_or(false);
                 let espacio_seg = espacio_seg && !ya_hay_espacio;
+                // (v0.52, W1) Dos espacios seguidos son uno solo: si
+                // la corrida ya termina en blanco o el hueco ya
+                // aporta el espacio, el segmento de solo blancos no
+                // añade nada (sin esto, el doble espacio de un
+                // justificado letra a letra salía doble).
+                if texto_seg.trim().is_empty() && (ya_hay_espacio || espacio_seg) {
+                    continue;
+                }
                 // (v0.32) Colapsa los espacios múltiples del fragmento
                 // y quita su espacio inicial cuando el texto anterior
                 // ya termina en espacio o se añade el espacio de unión:
@@ -605,10 +618,47 @@ pub(crate) fn hueco_entre(prev: &Fragmento, frag: &Fragmento) -> f32 {
     }
 }
 
+/// Seguimiento (tracking) de una línea (v0.52, W1): el menor hueco
+/// entre fragmentos consecutivos, cuando la línea trae glifos de
+/// espacio. Algunos productores (Skia/Chromium) dibujan el texto
+/// letra a letra con un tracking constante sumado a cada avance (en
+/// este PDF, +3,0 unidades en la cabecera) y ponen los espacios como
+/// glifos: sin corregir, el hueco de tracking (2,25 pt a 8,25 pt)
+/// supera el umbral de palabra (0,1×) y cada letra salía separada
+/// ("A M A R A N T O"). El tracking es el menor hueco de la línea
+/// (los huecos entre letras son tracking puro; los de palabra llevan
+/// además el glifo de espacio). Solo se aplica si la línea trae un
+/// glifo de espacio: sin él, los huecos SON los espacios de palabra
+/// (regla v0.32) y el mínimo sería un espacio real. Se devuelve
+/// recortado a ≥ 0 (un hueco negativo es solape, no tracking).
+pub(crate) fn seguimiento_linea(fragmentos: &[Fragmento]) -> f32 {
+    let trae_espacio_glifo = fragmentos
+        .iter()
+        .any(|f| !f.texto.is_empty() && f.texto.trim().is_empty());
+    if !trae_espacio_glifo {
+        return 0.0;
+    }
+    let mut min = f32::INFINITY;
+    for par in fragmentos.windows(2) {
+        let h = hueco_entre(&par[0], &par[1]);
+        if h < min {
+            min = h;
+        }
+    }
+    if min.is_finite() {
+        min.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 pub(crate) fn agrupar_lineas(fragmentos: &[Fragmento], alto_pagina: f32) -> Vec<Linea> {
     let mut frags: Vec<Fragmento> = fragmentos.to_vec();
     // Quita fragmentos vacíos y líneas de pie (número de página, por si acaso).
-    frags.retain(|f| !f.texto.trim().is_empty() || f.nota_pie.is_some());
+    // (v0.52, W1) El fragmento de solo espacios es un espacio de
+    // palabra (viene del intérprete): se conserva; solo se quitan
+    // los fragmentos sin texto.
+    frags.retain(|f| !f.texto.is_empty() || f.nota_pie.is_some());
     // Orden de lectura por estructura (v0.14): si al menos la mitad de
     // los fragmentos trae orden de estructura, se ordenan por él (el
     // orden lógico del documento, no el orden en que el PDF dibujó el
@@ -1434,13 +1484,22 @@ pub(crate) fn racimos(mut valores: Vec<f32>, tolerancia: f32) -> Vec<f32> {
 /// "SELECCIÓNNATURAL"; con 0.05× se volvían a partir palabras,
 /// como "(Evolución Convergente)".)
 pub(crate) fn texto_linea(linea: &Linea, config: &Config) -> String {
+    // (v0.52, W1) Igual que en corridas: el tracking se resta del hueco.
+    let seguimiento = seguimiento_linea(&linea.fragmentos);
     let mut s = String::new();
     for (k, frag) in linea.fragmentos.iter().enumerate() {
         if k > 0 {
             let prev = &linea.fragmentos[k - 1];
-            if hueco_entre(prev, frag) > config.espacio_factor * frag.tamano {
+            if hueco_entre(prev, frag)
+                > seguimiento + config.espacio_factor * frag.tamano
+                && !s.ends_with(char::is_whitespace)
+            {
                 s.push(' ');
             }
+        }
+        // (v0.52, W1) Dos espacios de glifo seguidos son uno solo.
+        if frag.texto.trim().is_empty() && s.ends_with(char::is_whitespace) {
+            continue;
         }
         s.push_str(&frag.texto);
     }
@@ -1491,6 +1550,110 @@ mod pruebas_lineas {
         let lineas = agrupar_lineas(&frags, 792.0);
         assert_eq!(lineas.len(), 1);
         assert_eq!(texto_linea(&lineas[0], &Config::default()), "Hola mundo");
+    }
+
+    fn texto_corridas(linea: &Linea) -> String {
+        linea
+            .corridas(&Config::default())
+            .iter()
+            .map(|c| c.texto.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn corridas_conserva_espacio_de_glifo() {
+        // (v0.52, W1) Un fragmento de solo espacios (glifo de espacio
+        // dibujado como su propio Tj) es el espacio entre las
+        // palabras: el hueco al glifo (0,5 pt) no llega al umbral
+        // (0,1 × 12 pt), así que sin el fragmento saldría "Quéle".
+        let linea = Linea {
+            fragmentos: vec![
+                fragmento("Qué", 10.0, 100.0, 12.0, 20.0),
+                fragmento(" ", 30.5, 100.0, 12.0, 3.0),
+                fragmento("le", 34.0, 100.0, 12.0, 10.0),
+            ],
+            x: 10.0,
+            y: 100.0,
+            tamano: 12.0,
+            capitular: None,
+        };
+        assert_eq!(texto_corridas(&linea), "Qué le");
+    }
+
+    #[test]
+    fn corridas_colapsa_dos_espacios_de_glifo() {
+        // (v0.52, W1) Dos glifos de espacio seguidos son un solo
+        // espacio, como ya hacía colapsar_espacios dentro de un
+        // fragmento.
+        let linea = Linea {
+            fragmentos: vec![
+                fragmento("Qué", 10.0, 100.0, 12.0, 20.0),
+                fragmento(" ", 30.5, 100.0, 12.0, 3.0),
+                fragmento(" ", 33.5, 100.0, 12.0, 3.0),
+                fragmento("le", 37.0, 100.0, 12.0, 10.0),
+            ],
+            x: 10.0,
+            y: 100.0,
+            tamano: 12.0,
+            capitular: None,
+        };
+        assert_eq!(texto_corridas(&linea), "Qué le");
+    }
+
+    #[test]
+    fn corridas_no_parte_letras_con_tracking() {
+        // (v0.52, W1) Cabecera con tracking (Skia/Chromium): cada
+        // hueco entre letras mide 2,25 pt a 8,25 pt, por encima del
+        // umbral (0,1×), pero es tracking, no un espacio: el menor
+        // hueco de la línea es el tracking y se resta. El espacio
+        // entre palabras lo aporta el glifo de espacio.
+        let linea = Linea {
+            fragmentos: vec![
+                fragmento("A", 10.0, 100.0, 8.25, 5.0),
+                fragmento("B", 17.25, 100.0, 8.25, 5.0),
+                fragmento(" ", 24.5, 100.0, 8.25, 2.3),
+                fragmento("C", 29.05, 100.0, 8.25, 5.0),
+                fragmento("D", 36.3, 100.0, 8.25, 5.0),
+            ],
+            x: 10.0,
+            y: 100.0,
+            tamano: 8.25,
+            capitular: None,
+        };
+        assert_eq!(texto_corridas(&linea), "AB CD");
+    }
+
+    #[test]
+    fn seguimiento_solo_con_espacio_de_glifo() {
+        // (v0.52, W1) Sin glifo de espacio, los huecos SON los
+        // espacios (regla v0.32): el tracking es 0 y "Hola mundo"
+        // sigue partiéndose por el hueco.
+        let linea = Linea {
+            fragmentos: vec![
+                fragmento("Hola", 10.0, 100.0, 12.0, 20.0),
+                fragmento("mundo", 45.0, 100.0, 12.0, 30.0),
+            ],
+            x: 10.0,
+            y: 100.0,
+            tamano: 12.0,
+            capitular: None,
+        };
+        assert_eq!(seguimiento_linea(&linea.fragmentos), 0.0);
+        assert_eq!(texto_corridas(&linea), "Hola mundo");
+    }
+
+    #[test]
+    fn agrupar_lineas_conserva_espacio_de_glifo() {
+        // (v0.52, W1) El fragmento de solo espacios sobrevive a la
+        // agrupación en líneas: sin él, la línea salía "AB".
+        let frags = vec![
+            fragmento("A", 10.0, 100.0, 12.0, 8.0),
+            fragmento(" ", 18.5, 100.0, 12.0, 3.0),
+            fragmento("B", 22.0, 100.0, 12.0, 8.0),
+        ];
+        let lineas = agrupar_lineas(&frags, 792.0);
+        assert_eq!(lineas.len(), 1);
+        assert_eq!(texto_linea(&lineas[0], &Config::default()), "A B");
     }
 
     #[test]

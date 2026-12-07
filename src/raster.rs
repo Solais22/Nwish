@@ -458,7 +458,7 @@ mod pruebas_logos_reales {
     use super::*;
 
     fn leer_cosmos() -> Option<crate::pdf_entrada_formularios::PdfLeido> {
-        let ruta = crate::ruta_pdf_prueba()?;
+        let ruta = crate::ruta_cosmos_prueba()?;
         let bytes = std::fs::read(&ruta).ok()?;
         crate::pdf_entrada_cifrado::leer_pdf(&bytes).ok()
     }
@@ -476,7 +476,7 @@ mod pruebas_logos_reales {
     #[test]
     fn racimo_corona_sobrevive_a_partir_imposicion() {
         let Some(pdf) = leer_cosmos() else {
-            eprintln!("salto: NWISH_PDF_PRUEBA no apunta a un PDF válido");
+            eprintln!("salto: NWISH_COSMOS_PDF no apunta a un Cosmos válido");
             return;
         };
         let paneles = crate::reconstruccion_paginas::paginas_expandidas(&pdf.paginas, &Config::default());
@@ -518,7 +518,7 @@ mod pruebas_logos_reales {
     #[test]
     fn todos_los_racimos_logo_rasterizan() {
         let Some(pdf) = leer_cosmos() else {
-            eprintln!("salto: NWISH_PDF_PRUEBA no apunta a un PDF válido");
+            eprintln!("salto: NWISH_COSMOS_PDF no apunta a un Cosmos válido");
             return;
         };
         let mut total = 0usize;

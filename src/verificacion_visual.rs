@@ -599,7 +599,7 @@ pub fn verificar_visual(
             // descuentan: el conteo puede pasarse en una unidad en
             // esas páginas.) El «fondo» es el del escritor (ver
             // `imagenes_pdf_cuentan`): una imagen que el escritor
-            // manda al encabezado (el "Membrete" del documento de prueba, el
+            // manda al encabezado (el "Membrete" del simposio, el
             // logo repetido) no se cuenta aquí — su presencia la
             // verifica el conteo global de medios (verificacion.rs),
             // no la puntuación por página.

@@ -261,6 +261,11 @@ pub struct ReporteConversion {
     /// se escribió.
     pub palabras_pdf: usize,
     pub palabras_docx: usize,
+    /// Densidad de espacios de la verificación (D3, v0.52): espacios
+    /// por cada 100 caracteres, en el PDF (líneas reconstruidas) y en
+    /// el Word (w:t releído). Se imprime en la línea de verificación.
+    pub densidad_espacios_pdf: f32,
+    pub densidad_espacios_docx: f32,
     pub tablas_docx: usize,
     /// Verificación visual por página (v0.35): similitud media
     /// (0..100) entre el .docx escrito y el PDF original, página por
@@ -864,12 +869,14 @@ impl ReporteConversion {
         // para que se vea que la comprobación corrió; los desajustes
         // van además como avisos.
         s.push_str(&format!(
-            "Verificación (doble pasada): {} palabras en el PDF, {} en el Word; {} tablas en el Word; {} imágenes en el Word ({} esperadas)\n",
+            "Verificación (doble pasada): {} palabras en el PDF, {} en el Word; {} tablas en el Word; {} imágenes en el Word ({} esperadas); densidad de espacios {:.1}/100 en el PDF, {:.1}/100 en el Word\n",
             self.palabras_pdf,
             self.palabras_docx,
             self.tablas_docx,
             self.medios_docx,
-            self.medios_esperados
+            self.medios_esperados,
+            self.densidad_espacios_pdf,
+            self.densidad_espacios_docx
         ));
         // Verificación visual por página (v0.35): similitud media y
         // las peores páginas (<85) con su desglose. Sin guiones al
@@ -1547,6 +1554,10 @@ fn convertir_pdf_a_word_interno(
         );
         reporte.palabras_pdf = ver.palabras_pdf;
         reporte.palabras_docx = ver.palabras_docx;
+        reporte.densidad_espacios_pdf =
+            crate::verificacion::densidad_espacios_100(ver.caracteres_pdf, ver.espacios_pdf);
+        reporte.densidad_espacios_docx =
+            crate::verificacion::densidad_espacios_100(ver.caracteres_docx, ver.espacios_docx);
         reporte.tablas_docx = ver.tablas_docx;
         reporte.medios_docx = ver.medios_docx;
         reporte.medios_esperados = ver.medios_esperados;
@@ -1566,6 +1577,23 @@ fn convertir_pdf_a_word_interno(
             reporte.avisos.push(format!(
                 "Verificación (doble pasada): el Word trae {} palabras más que el PDF ({} frente a {} esperadas): puede haber contenido duplicado o inventado.",
                 sobran, ver.palabras_docx, esperadas
+            ));
+        }
+        // Pegado de palabras (D3, v0.52): la densidad de espacios del
+        // Word colapsó. El conteo por palabras no ve este defecto
+        // porque las palabras pegadas cuentan como una sola en ambos
+        // lados, así que el aviso compara la densidad con lo normal
+        // en texto (7-14 por cada 100 caracteres, medido en los 4
+        // documentos de control) e incluye la del PDF, que también
+        // sale pegada porque se calcula con la misma regla de huecos.
+        if crate::verificacion::pegado_palabras(&ver) {
+            reporte.avisos.push(format!(
+                "Verificación (doble pasada): el Word trae solo {:.1} espacios por cada 100 caracteres ({:.1} en el PDF; lo normal en texto es 7-14): las palabras pueden estar pegadas. El conteo por palabras no ve este defecto porque las palabras pegadas cuentan como una sola en ambos lados ({} palabras en el PDF, {} en el Word, con {} caracteres en el Word).",
+                reporte.densidad_espacios_docx,
+                reporte.densidad_espacios_pdf,
+                ver.palabras_pdf,
+                ver.palabras_docx,
+                ver.caracteres_docx
             ));
         }
         if ver.tablas_docx != ver.tablas_esperadas {

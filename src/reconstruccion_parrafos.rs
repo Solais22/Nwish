@@ -1288,7 +1288,7 @@ fn info_derecha(l: &Linea) -> InfoDerecha {
 
 /// ¿La línea `l` es la continuación de un rótulo alineado a la
 /// derecha (v0.45, WC)? Dos renglones de una misma etiqueta envuelta
-/// («REGISTRO ACTUALIZADO» / «AL 31/05/23» del registro de prueba): el segundo
+/// («PADRÓN ACTUALIZADO» / «AL 31/05/23» del padrón): el segundo
 /// renglón no llega por sí solo al borde derecho del área, así que
 /// `sangria_derecha` no lo alinea; hereda la alineación del primero.
 /// Mismo tamaño (±1 pt), misma negrita, baselines a ≤1.6× el tamaño,
@@ -2133,7 +2133,7 @@ pub(crate) fn sangria_derecha(
     // una sola línea corta que termina a ≤12 pt del borde derecho del
     // área de texto y empieza bien a la derecha de su borde izquierdo
     // (las firmas al final de un prólogo: "ANTXÓN ALBERDI" termina a
-    // 2.4 pt del borde derecho; «REGISTRO ACTUALIZADO» del registro de prueba a
+    // 2.4 pt del borde derecho; «PADRÓN ACTUALIZADO» del padrón a
     // 8.1 pt) va alineada a la derecha, con sangría = borde derecho
     // del área - x1. La triple condición excluye el cuerpo: una línea
     // justificada es más ancha que la mitad del área y la última
@@ -2585,7 +2585,7 @@ pub(crate) fn parrafo_de_lineas(
     // centro del ÁREA DE TEXTO (su centro a menos de 3 pt). Es ahí
     // donde Word/LO centra realmente un párrafo con jc=center sin
     // sangría, no en el centro de la página: con márgenes asimétricos
-    // el centro del área no es el de la página (el registro de prueba: área
+    // el centro del área no es el de la página (el padrón: área
     // [36.5, 770.6], centro 403.55; página 396) y juzgar contra la
     // página dejaba los roles del cierre («SECRETARIA DE...», centro
     // 390,55) como «centrados» cuando se renderizan a 403,75, 13 pt
@@ -2622,7 +2622,7 @@ pub(crate) fn parrafo_de_lineas(
     let ancho_max = centros.iter().map(|c| c.1).fold(0.0f32, f32::max);
     // (v0.45, WC) Centrado sobre el CENTRO DEL ÁREA DE TEXTO: con
     // márgenes asimétricos el centro del área no es el de la página
-    // (el registro de prueba: área [36.5, 770.6], centro 403.55; página 396) y
+    // (el padrón: área [36.5, 770.6], centro 403.55; página 396) y
     // los títulos («PADRÓN OFICIAL», «CIUDAD UNIVERSITARIA...») y
     // el tercer bloque de firmas salían a la izquierda sin jc.
     // Solo líneas cuyo centro medio está a ≤30 pt del centro del
@@ -4022,7 +4022,7 @@ mod tests {
 
     #[test]
     fn rotulo_derecha_envuelto_hereda_la_alineacion() {
-        // Registro de prueba: «REGISTRO ACTUALIZADO» / «AL 31/05/23» son dos
+        // Padrón: «PADRÓN ACTUALIZADO» / «AL 31/05/23» son dos
         // renglones de la misma etiqueta. El primero se alinea a la
         // derecha por el borde del área (termina a 8.5 pt); el
         // segundo termina a 32.9 pt y por sí solo no se alinearía:
@@ -4030,7 +4030,7 @@ mod tests {
         // (área derecha 771.0 − x1 738.1 = 32.9 pt). Entre los dos
         // va «PADRÓN OFICIAL» (centrado, otro tamaño): no cancela
         // la herencia.
-        let l1 = linea_frag("REGISTRO ACTUALIZADO", 659.8, 180.6, 10.4, 102.7, true);
+        let l1 = linea_frag("PADRÓN ACTUALIZADO", 659.8, 180.6, 10.4, 102.7, true);
         let l2 = linea_frag("PADRÓN OFICIAL", 363.6, 190.4, 12.0, 132.8, true);
         let l3 = linea_frag("AL 31/05/23", 684.4, 194.6, 10.4, 53.7, true);
         let mut estado = EstadoListas {
@@ -4350,7 +4350,7 @@ mod tests {
         }
     }
 
-    /// Geometría del registro de prueba para los tests de centrado: página
+    /// Geometría del padrón para los tests de centrado: página
     /// Tabloid 792 pt, centro 396; márgenes (72, 21, 72, 36.5) →
     /// área [36.5, 771.0], centro 403.75.
     fn parrafo_centrado(lineas: &[Linea]) -> Bloque {
@@ -4407,7 +4407,7 @@ mod tests {
         // Firma izquierda del cierre: centro 212.15, a 4.1 pt del
         // centro de la mitad izquierda (216.25). Se centra en esa
         // mitad (sangría derecha = área derecha − centro de página).
-        let l = linea_frag("LIC. ANA MARÍA PÉREZ LÓPEZ", 86.2, 602.2, 13.0, 251.9, true);
+        let l = linea_frag("LIC. MARÍA DE LOURDES ZEA ROSALES", 86.2, 602.2, 13.0, 251.9, true);
         let b = parrafo_centrado(&[l]);
         let (centrado, izq, der, derecha) = es_centrado(&b);
         assert!(centrado, "la firma va centrada en su mitad");
@@ -4476,7 +4476,7 @@ mod tests {
         let linea = Linea {
             fragmentos: vec![
                 frag_linea(
-                    "LIC. ANA MARÍA PÉREZ LÓPEZ",
+                    "LIC. MARÍA DE LOURDES ZEA ROSALES",
                     86.2,
                     602.0,
                     13.0,
@@ -4484,7 +4484,7 @@ mod tests {
                     true,
                 ),
                 frag_linea(
-                    "JUAN CARLOS HERNÁNDEZ GÓMEZ",
+                    "GUSTAVO ALFONSO RODRÍGUEZ MARTÍNEZ",
                     438.0,
                     602.0,
                     13.0,
@@ -4504,13 +4504,13 @@ mod tests {
         assert!(der.is_none(), "sin sangría derecha");
     }
 
-    /// Geometría del cierre del registro de prueba (dos firmas lado a lado)
+    /// Geometría del cierre del padrón (dos firmas lado a lado)
     /// para los tests del bloque compacto de dos columnas.
-    fn cierre_registro() -> (Linea, Linea) {
+    fn cierre_padron() -> (Linea, Linea) {
         let nombre = Linea {
             fragmentos: vec![
                 frag_linea(
-                    "LIC. ANA MARÍA PÉREZ LÓPEZ",
+                    "LIC. MARÍA DE LOURDES ZEA ROSALES",
                     86.2,
                     602.2,
                     13.0,
@@ -4518,7 +4518,7 @@ mod tests {
                     true,
                 ),
                 frag_linea(
-                    "JUAN CARLOS HERNÁNDEZ GÓMEZ",
+                    "GUSTAVO ALFONSO RODRÍGUEZ MARTÍNEZ",
                     438.0,
                     602.2,
                     13.0,
@@ -4559,13 +4559,13 @@ mod tests {
     }
 
     #[test]
-    fn cierre_registro_dos_renglones_es_bloque_dos_columnas() {
-        // (v0.48, W5) El cierre del registro de prueba: dos renglones, dos
+    fn cierre_padron_dos_renglones_es_bloque_dos_columnas() {
+        // (v0.48, W5) El cierre del padrón: dos renglones, dos
         // firmas lado a lado, sin hueco para firmar (un solo hueco
         // de 18,8 pt) y sin regla entre ellos. Antes se rechazaba
         // por el hueco irregular y salía como un párrafo centrado
         // con las dos firmas pegadas en una sola línea.
-        let (nombre, cargo) = cierre_registro();
+        let (nombre, cargo) = cierre_padron();
         let b = bloque_dos_columnas(&[nombre, cargo], 792.0, &Config::default(), &[]);
         let tabla = b.expect("el cierre es un bloque de dos columnas");
         match tabla {
@@ -4622,10 +4622,10 @@ mod tests {
 
     #[test]
     fn cierre_con_regla_entre_renglones_no_es_bloque_dos_columnas() {
-        // El mismo cierre del registro de prueba pero con una regla horizontal
+        // El mismo cierre del padrón pero con una regla horizontal
         // cruzando el canal entre los dos renglones: es una tabla
         // real con separador de filas, no un bloque de firmas.
-        let (nombre, cargo) = cierre_registro();
+        let (nombre, cargo) = cierre_padron();
         let reglas = vec![crate::pdf_entrada::ReglaHorizontal {
             y: 611.0,
             x0: 36.6,
@@ -4678,13 +4678,13 @@ mod tests {
     }
 
     #[test]
-    fn cierre_registro_en_parrafos_es_bloque_dos_columnas() {
+    fn cierre_padron_en_parrafos_es_bloque_dos_columnas() {
         // (v0.48, W5) El cierre llega por el flujo de párrafos, no
         // por una región de tabla: los dos renglones de firmas
         // flanqueados por líneas de un solo segmento deben salir
         // como un bloque de dos columnas sin bordes entre dos
         // párrafos, no como dos párrafos centrados pegados.
-        let (nombre, cargo) = cierre_registro();
+        let (nombre, cargo) = cierre_padron();
         let lineas = vec![
             linea_frag("POR EL DEPARTAMENTO DE PADRÓN", 250.0, 560.0, 13.0, 290.0, true),
             nombre,
@@ -4713,12 +4713,12 @@ mod tests {
                 assert_eq!(filas.len(), 1, "una fila");
                 assert_eq!(filas[0].len(), 2, "dos celdas");
                 assert!(
-                    texto_celda(&filas[0][0]).contains("PÉREZ LÓPEZ"),
+                    texto_celda(&filas[0][0]).contains("ZEA ROSALES"),
                     "izquierda: {}",
                     texto_celda(&filas[0][0])
                 );
                 assert!(
-                    texto_celda(&filas[0][1]).contains("HERNÁNDEZ GÓMEZ"),
+                    texto_celda(&filas[0][1]).contains("RODRÍGUEZ MARTÍNEZ"),
                     "derecha: {}",
                     texto_celda(&filas[0][1])
                 );
@@ -4805,10 +4805,10 @@ mod tests {
 
     #[test]
     fn etiqueta_derecha_por_borde_de_area() {
-        // «REGISTRO ACTUALIZADO»: termina a 8.5 pt del borde derecho
+        // «PADRÓN ACTUALIZADO»: termina a 8.5 pt del borde derecho
         // del área (771.0 − 762.5): con la tolerancia de 6 pt no se
         // alineaba a la derecha; con 12 pt sí, con sangría exacta.
-        let l = linea_frag("REGISTRO ACTUALIZADO", 659.8, 180.6, 10.4, 102.7, true);
+        let l = linea_frag("PADRÓN ACTUALIZADO", 659.8, 180.6, 10.4, 102.7, true);
         let b = parrafo_centrado(&[l]);
         let (centrado, _, der, derecha) = es_centrado(&b);
         assert!(!centrado, "no es centrado");

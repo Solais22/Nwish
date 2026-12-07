@@ -20,6 +20,24 @@ pub struct Verificacion {
     pub palabras_pdf: usize,
     /// Palabras del Word escrito (w:t de document.xml + footnotes.xml).
     pub palabras_docx: usize,
+    /// Caracteres del texto del PDF (líneas reconstruidas, ver
+    /// lineas_texto_pagina) y espacios entre ellos. La densidad de
+    /// espacios del PDF NO sirve de referencia sana: se calcula con la
+    /// misma regla de huecos que pega las palabras, así que cuando el
+    /// extractor las pega, el PDF también sale pegado (D3, v0.52).
+    pub caracteres_pdf: usize,
+    /// Espacios del texto del PDF (líneas reconstruidas).
+    pub espacios_pdf: usize,
+    /// Caracteres del texto del Word escrito (w:t).
+    pub caracteres_docx: usize,
+    /// Espacios del texto del Word escrito (w:t).
+    pub espacios_docx: usize,
+    /// Letras (is_alphabetic) del texto del Word escrito.
+    pub letras_docx: usize,
+    /// Letras CJK (ideogramas, hiragana, katakana, hangul) del texto
+    /// del Word: en esos sistemas las palabras no se separan con
+    /// espacios, así que una densidad baja es normal y no es pegado.
+    pub letras_cjk_docx: usize,
     /// Marcadores de lista quitados del texto: Word los numera solo
     /// (numbering.xml), así que no están en w:t ni deben contarse como
     /// faltantes. Es el nº de ítems de lista de la reconstrucción.
@@ -37,6 +55,18 @@ pub struct Verificacion {
     pub medios_escritos: usize,
 }
 
+/// ¿Es un carácter CJK (ideogramas, hiragana, katakana, hangul)?
+/// En esos sistemas de escritura las palabras no se separan con
+/// espacios: una densidad de espacios baja es normal, no pegado (D3).
+fn es_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{3400}'..='\u{4DBF}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{3040}'..='\u{309F}'
+        | '\u{30A0}'..='\u{30FF}'
+        | '\u{AC00}'..='\u{D7AF}')
+}
+
 /// Cuenta las palabras (w:t) y las tablas (<w:tbl>) de un XML de Word.
 /// Las palabras se cuentan por PÁRRAFO, uniendo antes todas sus
 /// corridas (w:t): un superíndice va en su propia corrida ("Shih" +
@@ -46,13 +76,43 @@ pub struct Verificacion {
 /// superíndices (2501.05722v1) y la verificación avisaba en falso.
 /// El acumulador se vacía en cada <w:p> para no pegar la última
 /// palabra de una celda con la primera de la siguiente.
-fn contar_xml(xml: &str, palabras: &mut usize, tablas: &mut usize) {
+/// Además de palabras y tablas, acumula caracteres, espacios,
+/// letras y letras CJK del texto (w:t) — la densidad de espacios del
+/// Word es la que delata el pegado de palabras (D3, v0.52): contar
+/// solo palabras no lo ve. Se cuenta sobre el párrafo unido, como las
+/// palabras: los saltos de párrafo no son caracteres ni espacios.
+fn contar_xml(
+    xml: &str,
+    palabras: &mut usize,
+    tablas: &mut usize,
+    caracteres: &mut usize,
+    espacios: &mut usize,
+    letras: &mut usize,
+    letras_cjk: &mut usize,
+) {
     let mut lector = Reader::from_str(xml);
     lector.config_mut().trim_text(false);
     let mut en_t = false;
     let mut parrafo = String::new();
-    let contar_parrafo = |parrafo: &mut String, palabras: &mut usize| {
+    let contar_parrafo = |parrafo: &mut String,
+                          palabras: &mut usize,
+                          caracteres: &mut usize,
+                          espacios: &mut usize,
+                          letras: &mut usize,
+                          letras_cjk: &mut usize| {
         *palabras += parrafo.split_whitespace().count();
+        *caracteres += parrafo.chars().count();
+        for c in parrafo.chars() {
+            if c == ' ' {
+                *espacios += 1;
+            }
+            if c.is_alphabetic() {
+                *letras += 1;
+                if es_cjk(c) {
+                    *letras_cjk += 1;
+                }
+            }
+        }
         parrafo.clear();
     };
     loop {
@@ -63,7 +123,7 @@ fn contar_xml(xml: &str, palabras: &mut usize, tablas: &mut usize) {
                 } else if e.name().as_ref() == b"w:tbl" {
                     *tablas += 1;
                 } else if e.name().as_ref() == b"w:p" {
-                    contar_parrafo(&mut parrafo, palabras);
+                    contar_parrafo(&mut parrafo, palabras, caracteres, espacios, letras, letras_cjk);
                 }
             }
             Ok(Event::Text(e)) => {
@@ -77,14 +137,14 @@ fn contar_xml(xml: &str, palabras: &mut usize, tablas: &mut usize) {
                 if e.name().as_ref() == b"w:t" {
                     en_t = false;
                 } else if e.name().as_ref() == b"w:p" {
-                    contar_parrafo(&mut parrafo, palabras);
+                    contar_parrafo(&mut parrafo, palabras, caracteres, espacios, letras, letras_cjk);
                 }
             }
             Ok(Event::Eof) => break,
             _ => {}
         }
     }
-    contar_parrafo(&mut parrafo, palabras);
+    contar_parrafo(&mut parrafo, palabras, caracteres, espacios, letras, letras_cjk);
 }
 
 /// Textos de las líneas de una página del PDF, unidos como los cuenta
@@ -197,15 +257,64 @@ pub(crate) fn lineas_texto_pagina(p: &PaginaExtraida, config: &Config) -> Vec<St
 /// Palabras del PDF, contadas como las cuenta el Word (ver
 /// lineas_texto_pagina). Sin la simulación de pies y guiones, un
 /// programa a dos columnas marcaba ~150 palabras de más y la
-/// verificación avisaba en falso.
-fn palabras_pdf(pdf: &PdfLeido, config: &Config) -> usize {
+/// verificación avisaba en falso. Devuelve también caracteres y
+/// espacios del mismo texto, para la densidad de espacios (D3).
+fn palabras_pdf(pdf: &PdfLeido, config: &Config) -> (usize, usize, usize) {
     let mut palabras: Vec<String> = Vec::new();
+    let mut caracteres = 0usize;
+    let mut espacios = 0usize;
     for p in &pdf.paginas {
         for texto in lineas_texto_pagina(p, config) {
+            caracteres += texto.chars().count();
+            espacios += texto.chars().filter(|&c| c == ' ').count();
             palabras.extend(texto.split_whitespace().map(|w| w.to_string()));
         }
     }
-    palabras.len()
+    (palabras.len(), caracteres, espacios)
+}
+
+/// Densidad de espacios: espacios por cada 100 caracteres. Texto
+/// latino sano: 7-17 (padrón 7,1; Cosmos 13,7; evolución 12,5;
+/// medido con pdftotext en los 4 controles, v0.52). Un Word con las
+/// palabras pegadas cae a ~1,5.
+pub fn densidad_espacios_100(caracteres: usize, espacios: usize) -> f32 {
+    if caracteres == 0 {
+        return 0.0;
+    }
+    espacios as f32 * 100.0 / caracteres as f32
+}
+
+/// ¿El Word trae las palabras pegadas? (D3, v0.52)
+/// Regla general: si el texto del Word tiene una densidad de espacios
+/// patológicamente baja para texto latino, las palabras están pegadas.
+/// El conteo por palabras no ve este defecto: las palabras pegadas
+/// cuentan como una sola en ambos lados (PDF 1381 frente a Word 1420
+/// con 6183 palabras reales en el PDF nuevo), y la densidad del PDF
+/// tampoco sirve de referencia: se calcula con la misma regla de
+/// huecos que las pega, así que el PDF también sale pegado (1,6/100
+/// en ambos lados). Por eso la referencia es la densidad normal del
+/// texto latino, no el PDF. No dispara si el texto es corto (la
+/// densidad no es significativa), si es mayoritariamente CJK (sin
+/// espacios entre palabras por sistema) o si casi no tiene letras
+/// (tablas numéricas, códigos: no hay palabras que pegar).
+pub fn pegado_palabras(v: &Verificacion) -> bool {
+    // Texto suficiente para que la densidad sea significativa.
+    if v.caracteres_docx < 2000 {
+        return false;
+    }
+    // Mayoría CJK: la densidad baja es normal en ese sistema.
+    if v.letras_cjk_docx * 5 >= v.caracteres_docx {
+        return false;
+    }
+    // Casi sin letras: no hay palabras que pegar.
+    let sin_espacios = v.caracteres_docx.saturating_sub(v.espacios_docx);
+    if sin_espacios == 0 || v.letras_docx * 5 < sin_espacios * 2 {
+        return false;
+    }
+    // Densidad patológicamente baja para texto latino (< 5/100; el
+    // control más denso en tablas, el padrón, trae 7,1/100, y un Word
+    // con las palabras pegadas trae ~1,6/100).
+    v.espacios_docx * 100 < 5 * v.caracteres_docx
 }
 
 /// Palabras de UNA página del PDF, contadas como las cuenta el Word
@@ -233,7 +342,10 @@ pub fn verificar(
     config: &Config,
 ) -> Verificacion {
     let mut v = Verificacion::default();
-    v.palabras_pdf = palabras_pdf(pdf, config);
+    let (palabras, caracteres, espacios) = palabras_pdf(pdf, config);
+    v.palabras_pdf = palabras;
+    v.caracteres_pdf = caracteres;
+    v.espacios_pdf = espacios;
     v.marcadores_lista = listas;
     v.tablas_esperadas = tablas;
     // Imágenes distintas del PDF (mismo XObject en varias páginas
@@ -266,10 +378,113 @@ pub fn verificar(
                 if std::io::Read::read_to_string(&mut entrada, &mut texto).is_ok() {
                     // footnotes.xml no trae tablas; contar_xml solo
                     // suma las que encuentra.
-                    contar_xml(&texto, &mut v.palabras_docx, &mut v.tablas_docx);
+                    contar_xml(
+                        &texto,
+                        &mut v.palabras_docx,
+                        &mut v.tablas_docx,
+                        &mut v.caracteres_docx,
+                        &mut v.espacios_docx,
+                        &mut v.letras_docx,
+                        &mut v.letras_cjk_docx,
+                    );
                 }
             }
         }
     }
     v
+}
+
+#[cfg(test)]
+mod pruebas_pegado_palabras {
+    use super::*;
+
+    fn verificacion(
+        caracteres_docx: usize,
+        espacios_docx: usize,
+        letras_docx: usize,
+        letras_cjk_docx: usize,
+    ) -> Verificacion {
+        Verificacion {
+            caracteres_docx,
+            espacios_docx,
+            letras_docx,
+            letras_cjk_docx,
+            ..Verificacion::default()
+        }
+    }
+
+    #[test]
+    fn densidad_espacios_100_mide_bien() {
+        // El Word del PDF nuevo (v0.51): 512 espacios en 31.856 caracteres.
+        assert!((densidad_espacios_100(31856, 512) - 1.61).abs() < 0.01);
+        assert!((densidad_espacios_100(347803, 47683) - 13.71).abs() < 0.01);
+        assert_eq!(densidad_espacios_100(0, 0), 0.0);
+    }
+
+    #[test]
+    fn pegado_dispara_con_densidad_colapsada() {
+        // Como el PDF nuevo: mucho texto latino, casi sin espacios.
+        let v = verificacion(31856, 512, 30000, 0);
+        assert!(pegado_palabras(&v));
+    }
+
+    #[test]
+    fn pegado_no_dispara_texto_sano() {
+        // Como el Cosmos: 13,7 espacios por cada 100 caracteres.
+        let v = verificacion(300000, 41100, 240000, 0);
+        assert!(!pegado_palabras(&v));
+    }
+
+    #[test]
+    fn pegado_no_dispara_tabla_densa_sana() {
+        // Como el padrón: 7,1 espacios por cada 100 caracteres, el
+        // control sano con la densidad más baja. Margen hasta el
+        // umbral (5/100) sin falsas alarmas.
+        let v = verificacion(900000, 63900, 600000, 0);
+        assert!(!pegado_palabras(&v));
+    }
+
+    #[test]
+    fn pegado_no_dispara_texto_corto() {
+        // Pocas palabras: la densidad no es significativa.
+        let v = verificacion(500, 5, 450, 0);
+        assert!(!pegado_palabras(&v));
+    }
+
+    #[test]
+    fn pegado_no_dispara_texto_cjk() {
+        // Texto chino/japonés: sin espacios entre palabras por sistema.
+        let v = verificacion(20000, 100, 18000, 18000);
+        assert!(!pegado_palabras(&v));
+    }
+
+    #[test]
+    fn pegado_no_dispara_tabla_numerica() {
+        // Casi sin letras: no hay palabras que pegar.
+        let v = verificacion(5000, 100, 200, 0);
+        assert!(!pegado_palabras(&v));
+    }
+
+    #[test]
+    fn contar_xml_cuenta_caracteres_espacios_y_letras() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hola mundo</w:t></w:r><w:r><w:t>otra</w:t></w:r></w:p><w:p><w:r><w:t>你好</w:t></w:r></w:p></w:body></w:document>"#;
+        let (mut palabras, mut tablas) = (0, 0);
+        let (mut caracteres, mut espacios, mut letras, mut cjk) = (0, 0, 0, 0);
+        contar_xml(
+            xml,
+            &mut palabras,
+            &mut tablas,
+            &mut caracteres,
+            &mut espacios,
+            &mut letras,
+            &mut cjk,
+        );
+        // "Hola mundootra" (las corridas se unen) + "你好": 3 palabras,
+        // 16 caracteres, 1 espacio, 15 letras (13 latinas + 2 CJK).
+        assert_eq!(palabras, 3);
+        assert_eq!(caracteres, 16);
+        assert_eq!(espacios, 1);
+        assert_eq!(letras, 15);
+        assert_eq!(cjk, 2);
+    }
 }

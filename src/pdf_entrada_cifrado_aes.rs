@@ -508,7 +508,7 @@ mod tests {
     // nuestra coincide, el 2.B y el 2.A son correctos.
     #[test]
     fn alg2b_clave_archivo_fixture_r6() {
-        let bytes = crate::fixtures_aes256::AES256_USUARIO_PROPIETARIO;
+        let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-usuario-propietario.pdf");
         let doc = Document::load_mem(bytes).expect("carga del fixture R=6");
         let d = doc.get_encrypted().expect("diccionario /Encrypt");
         let u = d.get(b"U").unwrap().as_str().unwrap().to_vec();
@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn alg2a_clave_archivo_fixture_r5() {
-        let bytes = crate::fixtures_aes256::AES256_R5;
+        let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-r5.pdf");
         let doc = Document::load_mem(bytes).expect("carga del fixture R=5");
         let d = doc.get_encrypted().expect("diccionario /Encrypt");
         let u = d.get(b"U").unwrap().as_str().unwrap().to_vec();
@@ -632,7 +632,7 @@ mod tests {
 
     #[test]
     fn conversion_aes256_r6_usuario_y_propietario() {
-        let bytes = crate::fixtures_aes256::AES256_USUARIO_PROPIETARIO;
+        let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-usuario-propietario.pdf");
         let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, Some("usuario44"))
             .expect("conversión con la contraseña de usuario");
         afirma_contenido_base(&docx, &rep, true);
@@ -643,7 +643,7 @@ mod tests {
 
     #[test]
     fn conversion_aes256_r5() {
-        let bytes = crate::fixtures_aes256::AES256_R5;
+        let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-r5.pdf");
         let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, Some("usuario44"))
             .expect("conversión R=5 con la contraseña de usuario");
         afirma_contenido_base(&docx, &rep, true);
@@ -653,7 +653,7 @@ mod tests {
     fn conversion_aes256_solo_propietario() {
         // Usuario vacío: se abre sin dar contraseña ("" está entre
         // los candidatos conocidos).
-        let bytes = crate::fixtures_aes256::AES256_SOLO_PROPIETARIO;
+        let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-solo-propietario.pdf");
         let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, None)
             .expect("conversión solo-propietario sin contraseña");
         afirma_contenido_base(&docx, &rep, true);
@@ -665,7 +665,7 @@ mod tests {
 
     #[test]
     fn conversion_aes256_solo_usuario() {
-        let bytes = crate::fixtures_aes256::AES256_SOLO_USUARIO;
+        let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-solo-usuario.pdf");
         let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, Some("usuario44"))
             .expect("conversión solo-usuario");
         afirma_contenido_base(&docx, &rep, true);
@@ -676,11 +676,11 @@ mod tests {
         for (nombre, bytes) in [
             (
                 "rc4-128",
-                crate::fixtures_aes256::RC4_128.as_slice(),
+                include_bytes!("../prueba/fixtures-aes256/rc4-128.pdf").as_slice(),
             ),
             (
                 "rc4-40",
-                crate::fixtures_aes256::RC4_40.as_slice(),
+                include_bytes!("../prueba/fixtures-aes256/rc4-40.pdf").as_slice(),
             ),
         ] {
             let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, Some("usuario44"))
@@ -693,7 +693,7 @@ mod tests {
 
     #[test]
     fn conversion_sin_contrasena_e006() {
-        let bytes = crate::fixtures_aes256::AES256_USUARIO_PROPIETARIO;
+        let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-usuario-propietario.pdf");
         let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, None)
             .expect("la conversión sin contraseña devuelve un Word vacío, no un error");
         assert!(rep.cifrado_sin_contrasena);
@@ -708,7 +708,7 @@ mod tests {
 
     #[test]
     fn conversion_contrasena_incorrecta_e006() {
-        let bytes = crate::fixtures_aes256::AES256_USUARIO_PROPIETARIO;
+        let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-usuario-propietario.pdf");
         let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, Some("incorrecta"))
             .expect("la conversión con contraseña incorrecta devuelve un Word vacío");
         assert!(rep.cifrado_sin_contrasena);
@@ -723,7 +723,7 @@ mod tests {
 
     #[test]
     fn conversion_base_sin_cifrar() {
-        let bytes = crate::fixtures_aes256::BASE;
+        let bytes = include_bytes!("../prueba/fixtures-aes256/base.pdf");
         let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, None)
             .expect("conversión del base sin cifrar");
         assert!(!rep.cifrado);
@@ -740,7 +740,7 @@ mod tests {
         // tras abrir, su contenido debe ser el XMP original, no
         // basura por haber intentado descifrarlo.
         let bytes =
-            crate::fixtures_aes256::AES256_CLEARTEXT_METADATA;
+            include_bytes!("../prueba/fixtures-aes256/aes256-cleartext-metadata.pdf");
         let mut doc = Document::load_mem(bytes).expect("carga del fixture");
         descifrar_documento_aes(&mut doc, "usuario44")
             .expect("apertura del fixture cleartext-metadata");
@@ -768,7 +768,7 @@ mod tests {
     fn perms_se_leen_del_fixture_r6() {
         // /Perms se descifra (AES-256-ECB) y se lee P; qpdf escribió
         // P=-4 (todos los permisos) en los fixtures.
-        let bytes = crate::fixtures_aes256::AES256_USUARIO_PROPIETARIO;
+        let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-usuario-propietario.pdf");
         let mut doc = Document::load_mem(bytes).expect("carga del fixture R=6");
         let permisos = descifrar_documento_aes(&mut doc, "usuario44")
             .expect("apertura del fixture R=6");

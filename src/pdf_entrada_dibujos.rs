@@ -126,8 +126,28 @@ pub(crate) fn encaja_elipse(p: &[(f32, f32)]) -> bool {
 /// racimo guarda a sus miembros y el rasterizador pinta cada uno con
 /// su propio color y grosor. Un logo ya formado en la fase 1 no se
 /// vuelve a agrupar: la fase 2 trabaja sobre la salida de la fase 1.
+/// Fase 3 (v0.52, W2): los dibujos compuestos multicolor — un mockup
+/// de teléfono, un diagrama con piezas de muchos colores — que la fase
+/// 1 parte por clave de pintura y la fase 2 rechaza por grandes (su
+/// caja unión supera 150 pt) o por llevar texto dentro (los rótulos
+/// del mockup). Se agrupa por proximidad IGNORANDO la pintura, pero
+/// solo racimos DENSOS: 12 o más piezas de CUALQUIER forma (incluidas
+/// las nativas: el marco de un mockup es un Rectangulo y sus barras
+/// de texto falso son Triangulos; una forma nativa suelta sigue
+/// siendo forma de Word porque a su alrededor no se forma ningún
+/// racimo — el demo de formas, con 4 piezas, no se toca), hueco entre
+/// cajas <= 20 pt, caja unión de lados <= 500 pt, y cobertura >= 0,5
+/// (la suma de las áreas de las cajas de las piezas cubre al menos la
+/// mitad de la caja unión: un mockup es una zona casi opaca; un
+/// diagrama disperso no llega a 0,3). Sin guarda de texto dentro: los
+/// rótulos del mockup siguen siendo texto (no forman parte de la
+/// imagen; el rasterizador solo pinta las piezas). Los racimos
+/// multicolor ya formados en la fase 2 no se absorben (absorberlos
+/// los pintaría de un solo color); un racimo monocromo de la fase 1
+/// sí puede entrar como pieza: es de una sola pintura y el
+/// rasterizador lo pinta con ella. Ver agrupar_compuestos_multicolor.
 /// Devuelve (dibujos efectivos, nº de dibujos agrupados, nº de
-/// racimos), sumando ambas fases. No pierde contenido: cada trazo del
+/// racimos), sumando las tres fases. No pierde contenido: cada trazo del
 /// racimo se rasteriza en la imagen única, en su misma posición y con
 /// su mismo color.
 pub fn agrupar_dibujos_densos(
@@ -136,11 +156,14 @@ pub fn agrupar_dibujos_densos(
     config: &Config,
 ) -> (Vec<DibujoVectorial>, usize, usize) {
     let (intermedia, agrupados_1, racimos_1) = agrupar_densos_monocromo(dibujos, config);
-    let (salida, agrupados_2, racimos_2) = agrupar_logos_multicolor(&intermedia, fragmentos);
+    let (intermedia, agrupados_2, racimos_2) =
+        agrupar_logos_multicolor(&intermedia, fragmentos);
+    let (salida, agrupados_3, racimos_3) =
+        agrupar_compuestos_multicolor(&intermedia, config);
     (
         salida,
-        agrupados_1 + agrupados_2,
-        racimos_1 + racimos_2,
+        agrupados_1 + agrupados_2 + agrupados_3,
+        racimos_1 + racimos_2 + racimos_3,
     )
 }
 
@@ -506,6 +529,227 @@ fn agrupar_logos_multicolor(
     )
 }
 
+/// Fase 3 de agrupar_dibujos_densos: agrupa las piezas de un dibujo
+/// compuesto multicolor en una sola imagen (v0.52, W2). Solo la llama
+/// agrupar_dibujos_densos, sobre la salida de la fase 2.
+///
+/// La fase 1 solo agrupa trazos con la MISMA pintura y la fase 2 solo
+/// racimos pequeños (caja unión <= 150 pt) y sin texto dentro: un
+/// mockup de teléfono —decenas de piezas de muchos colores en una
+/// caja de ~125x265 pt, con sus rótulos dentro— no cumple ninguna de
+/// las dos y cada pieza salía como una imagen suelta en el flujo (el
+/// PDF nuevo: 1.057 dibujos rasterizados, 1.063 imágenes, 60 páginas
+/// en LibreOffice para 14 de PDF; las pantallas, rotas). Este pase
+/// agrupa SIN mirar la pintura, pero solo racimos DENSOS:
+/// - piezas de cualquier forma (un Rectangulo, una Elipse, una Línea
+///   o un Triangulo clasificado también es pieza de un compuesto: el
+///   marco de un mockup es un Rectangulo y sus barras de texto falso
+///   son Triangulos; si no entraran, el mockup quedaría partido entre
+///   la imagen del racimo y sus formas sueltas en línea. Una forma
+///   nativa suelta sigue siendo forma de Word: solo se rasteriza la
+///   que cae dentro de un racimo denso, y el demo de formas (4 piezas)
+///   no forma racimo) ni racimos multicolor ya formados en la fase 2
+///   (grupo_multicolor: absorber un logo lo pintaría de un solo
+///   color). Un racimo monocromo de la fase 1 sí entra como pieza: es
+///   de una sola pintura y el rasterizador lo pinta con ella; sus
+///   polilíneas ya son locales de su caja y el desplazamiento las
+///   sitúa bien.
+/// - piezas de lados <= 400 pt: el marco de un mockup (~125x265 pt)
+///   entra; un panel de página completa (595x842 pt) no;
+/// - hueco entre cajas <= 20 pt (mismo umbral que la fase 1: dentro
+///   de un mockup las piezas se tocan o se solapan; tres teléfonos
+///   seguidos, a ~12 pt entre sí, forman un racimo por fila);
+/// - 12 o más piezas: un mockup trae de 16 a 27 por teléfono;
+/// - caja unión de lados <= 500 pt: tres teléfonos seguidos miden
+///   ~400x265 pt; una página entera encadenada no cabe;
+/// - cobertura >= 0,5: la suma de las áreas de las cajas de las
+///   piezas cubre al menos la mitad de la caja unión. Un mockup es
+///   una zona casi opaca (medido 0,89-1,33: las cajas se solapan y la
+///   suma supera el área unión); un diagrama disperso no llega a 0,3
+///   (medido 0,03-0,30 en el PDF nuevo) y no se agrupa. Sin esta
+///   guarda, el pase encadenaría figuras sueltas de una página.
+/// Sin guarda de texto dentro (a diferencia de la fase 2): los
+/// rótulos del mockup son fragmentos de texto y siguen emitiéndose
+/// como texto; la imagen solo contiene las piezas vectoriales, con
+/// fondo transparente donde no pintan. El racimo sale como UN
+/// DibujoVectorial forma=None con sus miembros en `grupo_multicolor`:
+/// el rasterizador pinta cada uno con su propio color y grosor.
+/// Devuelve (dibujos efectivos, nº de dibujos agrupados, nº de
+/// racimos), como los demás pases.
+fn agrupar_compuestos_multicolor(
+    dibujos: &[DibujoVectorial],
+    config: &Config,
+) -> (Vec<DibujoVectorial>, usize, usize) {
+    const MIN_PIEZAS_COMPUESTO: usize = 12;
+    const MAX_LADO_PIEZA_PT: f32 = 400.0;
+    const MAX_LADO_REGION_PT: f32 = 500.0;
+    const COBERTURA_MIN: f32 = 0.5;
+    // Un trazo de más de 20 pt no es pieza de un mockup (sus trazos
+    // son de ~1 pt): es un ancho de línea en unidades de usuario sin
+    // escalar (una diapositiva de 960×540 pt lo trae a 12700). Si se
+    // absorbiera en el compuesto, el rasterizador recorrería el
+    // lienzo entero por segmento (el disco de unión tiene ese radio)
+    // y la conversión pasaría de ~28 s a ~44 s de CPU (kateking,
+    // corpus KillerPDF, medido dos veces con ambos binarios). Esas
+    // piezas quedan como las dejaba v0.51 (formas nativas o imágenes
+    // sueltas pequeñas, de lienzo pequeño y coste despreciable).
+    const MAX_GROSOR_PIEZA_PT: f32 = 20.0;
+    // Candidatos: piezas sueltas de cualquier forma (incluidas las
+    // nativas: el marco y las barras de un mockup lo son) que no sean
+    // un racimo multicolor ya formado en la fase 2.
+    let candidatos: Vec<usize> = dibujos
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            d.grupo_multicolor.is_none()
+                && d.ancho_pt <= MAX_LADO_PIEZA_PT
+                && d.alto_pt <= MAX_LADO_PIEZA_PT
+                && d.grosor_pt <= MAX_GROSOR_PIEZA_PT
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let n = candidatos.len();
+    if n < MIN_PIEZAS_COMPUESTO {
+        return (dibujos.to_vec(), 0, 0);
+    }
+    // Union-find por barrido en x (misma estructura que los pases
+    // anteriores, pero sin clave de pintura: el compuesto es
+    // multicolor por definición).
+    let mut padre: Vec<usize> = (0..n).collect();
+    fn raiz(padre: &mut Vec<usize>, mut i: usize) -> usize {
+        while padre[i] != i {
+            padre[i] = padre[padre[i]];
+            i = padre[i];
+        }
+        i
+    }
+    let mut orden: Vec<usize> = (0..n).collect();
+    orden.sort_by(|&a, &b| {
+        dibujos[candidatos[a]]
+            .x
+            .partial_cmp(&dibujos[candidatos[b]].x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let hueco = |a: &DibujoVectorial, b: &DibujoVectorial| -> (f32, f32) {
+        let gx = (a.x.max(b.x) - (a.x + a.ancho_pt).min(b.x + b.ancho_pt)).max(0.0);
+        let gy = (a.y.max(b.y) - (a.y + a.alto_pt).min(b.y + b.alto_pt)).max(0.0);
+        (gx, gy)
+    };
+    for ii in 0..n {
+        let i = orden[ii];
+        let di = &dibujos[candidatos[i]];
+        let fin_x = di.x + di.ancho_pt + config.dibujos_umbral_pt;
+        for jj in ii + 1..n {
+            let j = orden[jj];
+            let dj = &dibujos[candidatos[j]];
+            if dj.x > fin_x {
+                break;
+            }
+            let (gx, gy) = hueco(di, dj);
+            if gx <= config.dibujos_umbral_pt && gy <= config.dibujos_umbral_pt {
+                let (ri, rj) = (raiz(&mut padre, i), raiz(&mut padre, j));
+                if ri != rj {
+                    padre[rj] = ri;
+                }
+            }
+        }
+    }
+    // Racimos por raíz, en orden de dibujo mínimo (para no alterar
+    // el orden de apilado de la página).
+    let mut grupos: std::collections::HashMap<usize, Vec<usize>> =
+        std::collections::HashMap::new();
+    for i in 0..n {
+        let r = raiz(&mut padre, i);
+        grupos.entry(r).or_default().push(candidatos[i]);
+    }
+    let mut grupos_ord: Vec<Vec<usize>> = grupos.into_values().collect();
+    grupos_ord.sort_by_key(|g| g.iter().map(|&i| dibujos[i].orden).min().unwrap_or(0));
+    // Salida ordenada por orden mínimo (como los pases anteriores):
+    // cada racimo válido es un dibujo; lo demás pasa tal cual.
+    let mut salida_ord: Vec<(u32, DibujoVectorial)> = Vec::new();
+    let mut en_racimo = vec![false; dibujos.len()];
+    let mut agrupados = 0usize;
+    let mut racimos = 0usize;
+    for g in grupos_ord {
+        if g.len() < MIN_PIEZAS_COMPUESTO {
+            continue;
+        }
+        let x0 = g.iter().map(|&i| dibujos[i].x).fold(f32::INFINITY, f32::min);
+        let y0 = g.iter().map(|&i| dibujos[i].y).fold(f32::INFINITY, f32::min);
+        let x1 = g
+            .iter()
+            .map(|&i| dibujos[i].x + dibujos[i].ancho_pt)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let y1 = g
+            .iter()
+            .map(|&i| dibujos[i].y + dibujos[i].alto_pt)
+            .fold(f32::NEG_INFINITY, f32::max);
+        if x1 - x0 > MAX_LADO_REGION_PT || y1 - y0 > MAX_LADO_REGION_PT {
+            continue;
+        }
+        // Cobertura: un compuesto es una zona casi opaca; un
+        // diagrama disperso, no. Las cajas se solapan (marco,
+        // pantalla, botones), así que la suma puede superar el área
+        // unión: eso también es densidad.
+        let area_union = (x1 - x0) * (y1 - y0);
+        let area_piezas: f32 = g
+            .iter()
+            .map(|&i| dibujos[i].ancho_pt * dibujos[i].alto_pt)
+            .sum();
+        if area_union <= 0.0 || area_piezas / area_union < COBERTURA_MIN {
+            continue;
+        }
+        let primero = &dibujos[g[0]];
+        let mut polilineas: Vec<Vec<(f32, f32)>> = Vec::new();
+        for &i in &g {
+            let d = &dibujos[i];
+            for poli in &d.polilineas {
+                polilineas.push(
+                    poli.iter()
+                        .map(|(x, y)| (d.x + x - x0, d.y + y - y0))
+                        .collect(),
+                );
+            }
+        }
+        let orden_min = g.iter().map(|&i| dibujos[i].orden).min().unwrap_or(0);
+        for &i in &g {
+            en_racimo[i] = true;
+        }
+        salida_ord.push((
+            orden_min,
+            DibujoVectorial {
+                x: x0,
+                y: y0,
+                ancho_pt: x1 - x0,
+                alto_pt: y1 - y0,
+                color_trazo: primero.color_trazo,
+                grosor_pt: primero.grosor_pt,
+                con_trazo: primero.con_trazo,
+                color_relleno: primero.color_relleno,
+                con_relleno: primero.con_relleno,
+                forma: None,
+                polilineas,
+                orden: orden_min,
+                rect_original: None,
+                grupo_multicolor: Some(g.iter().map(|&i| dibujos[i].clone()).collect()),
+            },
+        ));
+        agrupados += g.len();
+        racimos += 1;
+    }
+    for (i, d) in dibujos.iter().enumerate() {
+        if !en_racimo[i] {
+            salida_ord.push((d.orden, d.clone()));
+        }
+    }
+    salida_ord.sort_by_key(|(o, _)| *o);
+    (
+        salida_ord.into_iter().map(|(_, d)| d).collect(),
+        agrupados,
+        racimos,
+    )
+}
+
 /// Quita de un camino cerrado los vértices que caen sobre el segmento
 /// entre sus dos vecinos (v0.51, W1): un rectángulo o triángulo cuyo
 /// camino empieza en mitad de un lado — como exportan LibreOffice y
@@ -735,7 +979,7 @@ pub(crate) fn fusionar_pintura_duplicada(dibujos: &mut Vec<DibujoVectorial>) {
 /// True si hay un borde horizontal de tabla a la altura `y` a la
 /// altura de `xc`: la regla cruza xc, o uno de sus extremos queda a
 /// menos de 40 pt de xc. Lo segundo cubre la columna extrema de
-/// una tabla (p. ej. la columna "#" del documento de prueba, cuyo borde
+/// una tabla (p. ej. la columna "#" del simposio, cuyo borde
 /// izquierdo está en x=72 mientras la fila empieza en x=96.6): el
 /// borde vertical de esa columna termina exactamente a la altura
 /// del borde superior/inferior de la tabla, aunque la regla no lo
@@ -1250,16 +1494,29 @@ mod pruebas_logos {
     fn logo_con_texto_dentro_no_agrupa() {
         let dibujos = corona_juguete();
         // «MINISTERIO» fuera (a la derecha) no bloquea; un fragmento
-        // con el centro DENTRO de la caja unión sí.
+        // con el centro DENTRO de la caja unión sí bloquea la FASE 2
+        // (un logo no lleva rótulo dentro).
         let fuera = fragmento(190.0, 258.0, 7.2, 38.0, "MINISTERIO");
         let (salida, agrupados, racimos) = agrupar_dibujos_densos(&dibujos, &[fuera], &Config::default());
         assert_eq!((agrupados, racimos), (24, 1));
         assert_eq!(salida.len(), 1);
         let dentro = fragmento(150.0, 258.0, 7.2, 20.0, "CSIC");
-        let (salida, agrupados, racimos) = agrupar_dibujos_densos(&dibujos, &[dentro], &Config::default());
-        assert_eq!((agrupados, racimos), (0, 0));
-        assert_eq!(salida.len(), dibujos.len());
-        assert!(salida.iter().all(|d| d.grupo_multicolor.is_none()));
+        // La fase 2 sola sigue rechazándolo: el invariante de logo
+        // no cambia.
+        let (_, agrupados_2, racimos_2) =
+            agrupar_logos_multicolor(&dibujos, std::slice::from_ref(&dentro));
+        assert_eq!((agrupados_2, racimos_2), (0, 0));
+        // (v0.52, W2, fase 3) Pero el pipeline completo SÍ lo agrupa:
+        // la corona con su rótulo dentro es un compuesto denso (24
+        // piezas, cobertura > 1) y la fase 3 no tiene guarda de texto
+        // dentro — el rótulo sigue siendo texto, no forma parte de la
+        // imagen — así que el resultado es la misma imagen única que
+        // daría la fase 2 sin texto dentro.
+        let (salida, agrupados, racimos) =
+            agrupar_dibujos_densos(&dibujos, std::slice::from_ref(&dentro), &Config::default());
+        assert_eq!((agrupados, racimos), (24, 1));
+        assert_eq!(salida.len(), 1);
+        assert!(salida.iter().all(|d| d.grupo_multicolor.is_some()));
     }
 
     #[test]
@@ -1304,7 +1561,7 @@ mod pruebas_logos {
     #[test]
     fn logo_rectangulos_quedan_fuera() {
         // 12 rectángulos diminutos juntos: son bordes/marcos, no
-        // trazos de logo, y no forman racimo.
+        // trazos de logo, y la FASE 2 no los agrupa como logo.
         let mut dibujos = Vec::new();
         for k in 0..12 {
             dibujos.push(dibujo(
@@ -1319,9 +1576,17 @@ mod pruebas_logos {
                 k as u32,
             ));
         }
+        let (_, agrupados_2, racimos_2) = agrupar_logos_multicolor(&dibujos, &[]);
+        assert_eq!((agrupados_2, racimos_2), (0, 0));
+        // (v0.52, W2, fase 3) El pipeline completo SÍ los agrupa:
+        // 12 rectángulos diminutos apiñados (cobertura 0,65) son un
+        // compuesto denso — una fila de chips o botones — y como una
+        // sola imagen se ven igual que sueltos; lo que la fase 2
+        // protege es que no se confundan con un logo, no que nunca se
+        // agrupen.
         let (salida, agrupados, racimos) = agrupar_dibujos_densos(&dibujos, &[], &Config::default());
-        assert_eq!((agrupados, racimos), (0, 0));
-        assert_eq!(salida.len(), 12);
+        assert_eq!((agrupados, racimos), (12, 1));
+        assert_eq!(salida.len(), 1);
     }
 
     #[test]
@@ -1449,6 +1714,265 @@ mod pruebas_logos {
         );
         assert!(consumida, "el tachado del mismo color se consume");
     }
+
+    /// Mockup de juguete (v0.52, W2, fase 3): un teléfono de 110x250
+    /// pt en (100, 100) — cuerpo oscuro, pantalla blanca, 6 barras y
+    /// 12 iconos diminutos — en 5 claves de pintura (para que la fase
+    /// 1 no lo agrupe: como mucho 4 por clave) y con un rótulo dentro
+    /// (para que la fase 2 lo rechace: unión > 150 pt y texto dentro).
+    /// La cobertura es ~0,83 (el cuerpo cubre casi toda la unión).
+    fn mockup_juguete() -> Vec<DibujoVectorial> {
+        let colores = [
+            (20, 16, 17),
+            (255, 255, 255),
+            (237, 224, 228),
+            (123, 30, 58),
+            (42, 32, 36),
+        ];
+        let mut v = vec![
+            dibujo(100.0, 100.0, 110.0, 250.0, (0, 0, 0), Some(colores[0]), false, None, 1),
+            dibujo(105.0, 110.0, 100.0, 200.0, (0, 0, 0), Some(colores[1]), false, None, 2),
+        ];
+        let mut orden = 3u32;
+        for k in 0..6 {
+            let c = colores[2 + (k % 3) as usize];
+            v.push(dibujo(
+                110.0,
+                120.0 + k as f32 * 30.0,
+                90.0,
+                8.0,
+                (0, 0, 0),
+                Some(c),
+                false,
+                None,
+                orden,
+            ));
+            orden += 1;
+        }
+        for k in 0..12 {
+            let c = colores[(k % 5) as usize];
+            v.push(dibujo(
+                110.0 + (k % 4) as f32 * 24.0,
+                320.0 + (k / 4) as f32 * 8.0,
+                5.0,
+                5.0,
+                (0, 0, 0),
+                Some(c),
+                false,
+                None,
+                orden,
+            ));
+            orden += 1;
+        }
+        v
+    }
+
+    #[test]
+    fn compuesto_mockup_agrupa_en_una_imagen() {
+        let mut dibujos = mockup_juguete();
+        // Un rectángulo nativo dentro del teléfono (su barra inferior)
+        // se absorbe en el racimo: es pieza del mockup, no una forma
+        // suelta. Una pieza suelta lejos no se absorbe.
+        dibujos.push(dibujo(
+            105.0,
+            335.0,
+            100.0,
+            10.0,
+            (0, 0, 0),
+            Some((255, 255, 255)),
+            false,
+            Some(FormaNativa::Rectangulo),
+            100,
+        ));
+        dibujos.push(dibujo(400.0, 400.0, 3.0, 3.0, (0, 0, 0), Some((20, 16, 17)), false, None, 101));
+        // Un rótulo dentro del teléfono no bloquea la fase 3 (a
+        // diferencia de la fase 2): el texto sigue siendo texto.
+        let rotulo = fragmento(150.0, 200.0, 10.0, 40.0, "Ensayo");
+        let (salida, agrupados, racimos) =
+            agrupar_dibujos_densos(&dibujos, &[rotulo], &Config::default());
+        assert_eq!((agrupados, racimos), (21, 1));
+        assert_eq!(salida.len(), 2);
+        let mockup = salida
+            .iter()
+            .find(|d| d.grupo_multicolor.is_some())
+            .expect("falta el racimo mockup");
+        assert_eq!(mockup.forma, None);
+        assert_eq!(mockup.grupo_multicolor.as_ref().unwrap().len(), 21);
+        assert!((mockup.x - 100.0).abs() < 0.01);
+        assert!((mockup.y - 100.0).abs() < 0.01);
+        assert!((mockup.ancho_pt - 110.0).abs() < 0.01);
+        assert!((mockup.alto_pt - 250.0).abs() < 0.01);
+        // Cada pieza conserva su pintura: hay 5 rellenos distintos.
+        let mut rellenos: Vec<Option<(u8, u8, u8)>> = mockup
+            .grupo_multicolor
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|d| d.color_relleno)
+            .collect();
+        rellenos.sort();
+        rellenos.dedup();
+        assert_eq!(rellenos.len(), 5);
+        // La barra inferior (Rectangulo nativo) es miembro del
+        // racimo, no una forma suelta: sin ella el mockup quedaría
+        // partido entre la imagen y la forma en línea.
+        assert!(mockup
+            .grupo_multicolor
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|d| d.forma == Some(FormaNativa::Rectangulo)));
+        assert!(!salida.iter().any(|d| d.forma == Some(FormaNativa::Rectangulo)));
+    }
+
+    #[test]
+    fn compuesto_grosor_absurdo_queda_fuera() {
+        // Una pieza con grosor 12700 pt (ancho de línea en unidades
+        // de usuario sin escalar, diapositiva kateking del corpus)
+        // no se absorbe en el compuesto: al rasterizar, el trazador
+        // recorrería el lienzo entero por segmento y la conversión se
+        // dispararía de ~28 s a ~44 s de CPU. El resto del mockup
+        // agrupa igual y la pieza gorda queda suelta como en v0.51.
+        let mut dibujos = mockup_juguete();
+        dibujos[0].grosor_pt = 12700.0;
+        dibujos.push(dibujo(
+            105.0,
+            335.0,
+            100.0,
+            10.0,
+            (0, 0, 0),
+            Some((255, 255, 255)),
+            false,
+            Some(FormaNativa::Rectangulo),
+            100,
+        ));
+        let (salida, agrupados, racimos) =
+            agrupar_dibujos_densos(&dibujos, &[], &Config::default());
+        assert_eq!((agrupados, racimos), (20, 1));
+        assert_eq!(salida.len(), 2);
+        let mockup = salida
+            .iter()
+            .find(|d| d.grupo_multicolor.is_some())
+            .expect("falta el racimo mockup");
+        assert_eq!(mockup.grupo_multicolor.as_ref().unwrap().len(), 20);
+        let suelta = salida
+            .iter()
+            .find(|d| d.grupo_multicolor.is_none())
+            .expect("falta la pieza de grosor absurdo");
+        assert!((suelta.grosor_pt - 12700.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn compuesto_disperso_no_agrupa() {
+        // 16 piezas diminutas en rejilla con hueco 17 pt (encadenan
+        // con el umbral 20) pero cobertura 0,036: un diagrama
+        // disperso, no un compuesto.
+        let mut dibujos = Vec::new();
+        for k in 0..16 {
+            let c = match k % 4 {
+                0 => Some((20, 16, 17)),
+                1 => Some((123, 30, 58)),
+                2 => Some((42, 32, 36)),
+                _ => None,
+            };
+            dibujos.push(dibujo(
+                100.0 + (k % 4) as f32 * 20.0,
+                100.0 + (k / 4) as f32 * 20.0,
+                3.0,
+                3.0,
+                (0, 0, 0),
+                c,
+                k % 4 == 3,
+                None,
+                k as u32,
+            ));
+        }
+        let (salida, agrupados, racimos) = agrupar_dibujos_densos(&dibujos, &[], &Config::default());
+        assert_eq!((agrupados, racimos), (0, 0));
+        assert_eq!(salida.len(), 16);
+    }
+
+    #[test]
+    fn compuesto_pocas_piezas_no_agrupa() {
+        // 11 piezas densas en un bloque de 90x60 pt: por debajo del
+        // mínimo de 12, ni la fase 2 (que también pide 12) las toca.
+        let dibujos: Vec<DibujoVectorial> = mockup_juguete().into_iter().take(11).collect();
+        let (salida, agrupados, racimos) = agrupar_dibujos_densos(&dibujos, &[], &Config::default());
+        assert_eq!((agrupados, racimos), (0, 0));
+        assert_eq!(salida.len(), 11);
+    }
+
+    #[test]
+    fn compuesto_region_grande_no_agrupa() {
+        // 20 piezas de 20x20 pt en fila con hueco 10 pt, en 5 claves
+        // (la fase 1 no las agrupa): la unión mide 590 pt de ancho,
+        // más que el tope de región (500), aunque la cobertura es
+        // alta (0,68).
+        let mut dibujos = Vec::new();
+        for k in 0..20 {
+            let c = match k % 5 {
+                0 => Some((20, 16, 17)),
+                1 => Some((123, 30, 58)),
+                2 => Some((42, 32, 36)),
+                3 => Some((237, 224, 228)),
+                _ => Some((255, 255, 255)),
+            };
+            dibujos.push(dibujo(
+                10.0 + k as f32 * 30.0,
+                100.0,
+                20.0,
+                20.0,
+                (0, 0, 0),
+                c,
+                false,
+                None,
+                k as u32,
+            ));
+        }
+        let (salida, agrupados, racimos) = agrupar_dibujos_densos(&dibujos, &[], &Config::default());
+        assert_eq!((agrupados, racimos), (0, 0));
+        assert_eq!(salida.len(), 20);
+    }
+
+    #[test]
+    fn compuesto_pieza_grande_queda_fuera() {
+        // 12 piezas densas y una pieza de 450x100 pt encima: las 12
+        // forman el compuesto y la grande queda suelta.
+        let mut dibujos: Vec<DibujoVectorial> = mockup_juguete().into_iter().take(12).collect();
+        dibujos.push(dibujo(100.0, 100.0, 450.0, 100.0, (0, 0, 0), Some((20, 16, 17)), false, None, 50));
+        let (salida, agrupados, racimos) = agrupar_dibujos_densos(&dibujos, &[], &Config::default());
+        assert_eq!((agrupados, racimos), (12, 1));
+        assert_eq!(salida.len(), 2);
+        assert!(salida.iter().any(|d| d.ancho_pt == 450.0 && d.grupo_multicolor.is_none()));
+    }
+
+    #[test]
+    fn compuesto_racimo_multicolor_no_se_absorbe() {
+        // Un logo ya formado (grupo_multicolor) solapado con 12
+        // piezas densas: la fase 3 agrupa las 12 y deja el logo
+        // intacto, sin repintarlo de un solo color.
+        let mut dibujos: Vec<DibujoVectorial> = mockup_juguete().into_iter().take(12).collect();
+        let mut logo = dibujo(105.0, 105.0, 40.0, 20.0, (0, 0, 0), Some((47, 51, 60)), false, None, 60);
+        logo.grupo_multicolor = Some(vec![
+            dibujo(105.0, 105.0, 20.0, 20.0, (0, 0, 0), Some((47, 51, 60)), false, None, 61),
+            dibujo(125.0, 105.0, 20.0, 20.0, (0, 0, 0), Some((187, 149, 10)), false, None, 62),
+        ]);
+        dibujos.push(logo);
+        let (salida, agrupados, racimos) =
+            agrupar_compuestos_multicolor(&dibujos, &Config::default());
+        assert_eq!((agrupados, racimos), (12, 1));
+        assert_eq!(salida.len(), 2);
+        let logo = salida
+            .iter()
+            .find(|d| {
+                d.grupo_multicolor
+                    .as_ref()
+                    .map(|m| m.len() == 2)
+                    .unwrap_or(false)
+            })
+            .expect("falta el logo intacto");
+        assert!((logo.x - 105.0).abs() < 0.01 && (logo.ancho_pt - 40.0).abs() < 0.01);
+    }
 }
 
 #[cfg(test)]
@@ -1477,8 +2001,8 @@ mod pruebas_volcado_logos_cosmos {
     /// como un solo dibujo (sus piezas no se guardan) y se marca.
     #[test]
     fn volcado_trazos_diminutos_pp1_6() {
-        let Some(ruta) = crate::ruta_pdf_prueba() else {
-            eprintln!("salto: NWISH_PDF_PRUEBA no apunta a un PDF válido");
+        let Some(ruta) = crate::ruta_cosmos_prueba() else {
+            eprintln!("salto: NWISH_COSMOS_PDF no apunta a un Cosmos válido");
             return;
         };
         let bytes = std::fs::read(&ruta).unwrap();

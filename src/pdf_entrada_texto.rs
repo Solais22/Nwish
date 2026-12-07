@@ -931,11 +931,59 @@ pub(crate) fn resolver_fuente<'a>(
     None
 }
 
+/// Nombre y peso de una fuente desde su /FontDescriptor (v0.52, W1):
+/// (nombre, /FontWeight). El nombre sale de /FontName si lo trae
+/// ("AAAAAA+Inter-Bold") y si no de /FontFamily ("Inter"). Los
+/// productores que omiten /BaseFont (Type 3 de Skia/Chromium) dejan
+/// ahí la familia; sin este respaldo la fuente salía sin nombre.
+fn nombre_desde_descriptor(
+    doc: &Document,
+    dict: &lopdf::Dictionary,
+) -> Option<(String, Option<f32>)> {
+    let leer_de = |d: &lopdf::Dictionary| -> Option<(String, Option<f32>)> {
+        let obj_fd = dict_get(d, b"FontDescriptor")?;
+        let res = resolver(doc, obj_fd)?;
+        let dfd = res.as_dict().ok()?;
+        let nombre = dict_get(dfd, b"FontName")
+            .map(nombre_a_str)
+            .filter(|n| !n.is_empty())
+            .or_else(|| {
+                dict_get(dfd, b"FontFamily")
+                    .map(cadena_pdf_a_str)
+                    .filter(|n| !n.is_empty())
+            })?;
+        let peso = dict_get(dfd, b"FontWeight").and_then(|v| v.as_float().ok());
+        Some((nombre, peso))
+    };
+    if let Some(n) = leer_de(dict) {
+        return Some(n);
+    }
+    // Descendiente CIDFont (Type0).
+    let obj_desc = dict_get(dict, b"DescendantFonts")?;
+    let resuelto = resolver(doc, obj_desc)?;
+    let arr = resuelto.as_array().ok()?;
+    let primero = resolver(doc, arr.first()?)?;
+    let d2 = primero.as_dict().ok()?;
+    leer_de(d2)
+}
+
 pub(crate) fn leer_fuente(doc: &Document, obj_fuente: &Object) -> Option<InfoFuente> {
     let dict = resolver(doc, obj_fuente)?.as_dict().ok()?;
     let subtipo = dict_get(dict, b"Subtype").map(nombre_a_str).unwrap_or_default();
-    let base = dict_get(dict, b"BaseFont").map(nombre_a_str).unwrap_or_default();
-    let negrita = base.contains("Bold");
+    let mut base = dict_get(dict, b"BaseFont").map(nombre_a_str).unwrap_or_default();
+    // (v0.52, W1) Sin /BaseFont (Type 3 de Skia/Chromium): la familia
+    // y el peso viven en el /FontDescriptor (/FontName con peso,
+    // /FontFamily, /FontWeight). Sin esto la familia salía vacía y el
+    // texto heredaba la fuente principal del documento (monoespaciada
+    // en este PDF, en vez de Inter Bold).
+    let mut peso_descriptor: Option<f32> = None;
+    if base.is_empty() {
+        if let Some((nombre, peso)) = nombre_desde_descriptor(doc, dict) {
+            base = nombre;
+            peso_descriptor = peso;
+        }
+    }
+    let negrita = base.contains("Bold") || peso_descriptor.map_or(false, |p| p >= 700.0);
     let cursiva = base.contains("Italic") || base.contains("Oblique");
     let es_cid = subtipo == "Type0";
 
@@ -1073,6 +1121,27 @@ pub(crate) fn leer_fuente(doc: &Document, obj_fuente: &Object) -> Option<InfoFue
                         }
                     }
                 }
+            }
+        }
+        // (v0.52, W1) FontMatrix: los /Widths van en unidades del
+        // espacio de glifo, no en milésimas de em. Para Type 3 la
+        // matriz suele ser 1/2048 (Skia/Chromium): sin escalar, cada
+        // avance salía 2,048× el real, el hueco entre fragmentos
+        // salía negativo en todas partes y la regla de espacios por
+        // hueco no disparaba ni una vez. El factor es la escala
+        // horizontal de la matriz × 1000 (1,0 con la matriz por
+        // defecto [0.001 0 0 0.001 0 0] y sin /FontMatrix, así que las
+        // fuentes normales no cambian).
+        let factor_matriz = dict_get(dict, b"FontMatrix")
+            .and_then(|o| resolver(doc, o))
+            .and_then(|o| o.as_array().ok())
+            .and_then(|a| a.first()?.as_float().ok())
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f * 1000.0)
+            .unwrap_or(1.0);
+        if (factor_matriz - 1.0).abs() > 1e-6 {
+            for w in info.anchos.values_mut() {
+                *w *= factor_matriz;
             }
         }
         // Sin /Widths (o con /Widths incompleto): los 14 tipos estándar de
@@ -1811,8 +1880,8 @@ mod pruebas_mapeo_fuentes {
     }
 
     #[test]
-    fn fuentes_del_registro_pasan_tal_cual() {
-        // El registro de prueba (v0.45, WB): el PDF trae Calibri y Consolas
+    fn fuentes_del_padron_pasan_tal_cual() {
+        // Padrón STUNAM (v0.45, WB): el PDF trae Calibri y Consolas
         // incrustadas (BCDEEE+Calibri, BCDFEE+Consolas). Ninguna está
         // en la tabla de gemelas: se escriben tal cual, sin mapeo ni
         // cadena de respaldo. Que el informe diga «Fuente principal:

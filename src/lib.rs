@@ -44,9 +44,6 @@ pub mod pdf_entrada_imagenes;
 pub mod pdf_entrada_interprete;
 mod anchos_base;
 
-#[cfg(test)]
-mod fixtures_aes256;
-
 use std::error::Error;
 use std::path::Path;
 
@@ -77,13 +74,13 @@ pub fn convertir_archivo(
     Ok((n, avisos))
 }
 
-/// Ruta del PDF de prueba para los tests que lo necesitan (v0.46).
-/// Variable de entorno `NWISH_PDF_PRUEBA`; si no está puesta o el archivo no
+/// Ruta del PDF de prueba del Cosmos para los tests que lo necesitan (v0.46).
+/// Variable de entorno `NWISH_COSMOS_PDF`; si no está puesta o el archivo no
 /// existe, el test que la use se salta en vez de fallar: el repositorio es
 /// reproducible sin ese archivo, que no forma parte del repo.
 #[cfg(test)]
-pub(crate) fn ruta_pdf_prueba() -> Option<std::path::PathBuf> {
-    let ruta = std::env::var("NWISH_PDF_PRUEBA").ok()?;
+pub(crate) fn ruta_cosmos_prueba() -> Option<std::path::PathBuf> {
+    let ruta = std::env::var("NWISH_COSMOS_PDF").ok()?;
     let ruta = std::path::PathBuf::from(ruta);
     if ruta.is_file() {
         Some(ruta)

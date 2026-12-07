@@ -15,7 +15,7 @@
 //!
 //! Requiere en el PATH: `soffice` (LibreOffice), `pdftoppm`,
 //! `pdftotext` y `pdfinfo` (poppler-utils). El trabajo temporal
-//! (el PDF del Word, ~40 MB en el registro de prueba) vive en el directorio
+//! (el PDF del Word, ~40 MB en el padrón) vive en el directorio
 //! temporal del sistema (`TMPDIR` o /tmp): si /tmp está lleno,
 //! corre con `TMPDIR=~/workspace/... vera-ojos ...`.
 //!

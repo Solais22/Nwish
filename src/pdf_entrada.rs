@@ -2311,7 +2311,7 @@ pub(crate) fn leer_pagina(
 
     // (v0.43, punto 5) Validar el CropBox contra la masa de
     // contenido: un CropBox de Illustrator puede ser un artefacto de
-    // la mesa de trabajo, no la zona visible (la boleta de prueba
+    // la mesa de trabajo, no la zona visible (la boleta de primaria
     // trae CropBox [0 0 612 473] y el 47% de sus palabras queda fuera
     // de él: el título, el membrete y la mitad de las celdas). Si más
     // de un cuarto de los fragmentos cae enteramente fuera, el
@@ -2755,18 +2755,12 @@ mod pruebas_cmyk_jpeg {
     }
 
     #[test]
-    fn app14_de_las_figuras_es_ycck() {
+    fn app14_de_las_figuras_del_cosmos_es_ycck() {
         // Las dos imágenes de referencia traen APP14 transform=2.
-        let Ok(fig13) = std::fs::read("fig13-cmyk.jpg") else {
-        eprintln!("salto: fixture CMYK no presente");
-        return;
-    };
-        let Ok(fig12) = std::fs::read("fig12-cmyk.jpg") else {
-        eprintln!("salto: fixture CMYK no presente");
-        return;
-    };
-        assert_eq!(transform_app14(&fig13), Some(2));
-        assert_eq!(transform_app14(&fig12), Some(2));
+        let fig13 = include_bytes!("../prueba/fixtures-cmyk/fig13-cmyk.jpg");
+        let fig12 = include_bytes!("../prueba/fixtures-cmyk/fig12-cmyk.jpg");
+        assert_eq!(transform_app14(fig13), Some(2));
+        assert_eq!(transform_app14(fig12), Some(2));
     }
 
     #[test]
@@ -2792,12 +2786,9 @@ mod pruebas_cmyk_jpeg {
         // Y la foto completa: media cerca del render de Poppler (119,120,116).
         let doc = Document::new();
         let dict = dict_cmyk();
-        let Ok(portada) = std::fs::read("portada-cmyk.jpg") else {
-        eprintln!("salto: fixture CMYK no presente");
-        return;
-    };
+        let portada = include_bytes!("../prueba/fixtures-cmyk/portada-cmyk.jpg");
         let rgb_jpeg =
-            convertir_jpeg_cmyk_a_rgb(&doc, &dict, &portada, 0).expect("debe convertir");
+            convertir_jpeg_cmyk_a_rgb(&doc, &dict, portada, 0).expect("debe convertir");
         let (r, g, b) = media_rgb(&rgb_jpeg);
         assert!((r as i32 - 119).abs() <= 25, "r={r}");
         assert!((g as i32 - 120).abs() <= 25, "g={g}");
@@ -2814,26 +2805,18 @@ mod pruebas_cmyk_jpeg {
         // (GT 68,74,33 y 62,67,29), no rosada (v0.37: 91,49,68).
         let doc = Document::new();
         let dict = dict_cmyk();
-        let Ok(venus1) = std::fs::read("../prueba/fixtures-cmyk/venus1-cmyk.jpg") else {
-        eprintln!("salto: fixture CMYK no presente");
-        return;
-    };
-        let Ok(venus2) = std::fs::read("../prueba/fixtures-cmyk/venus2-cmyk.jpg") else {
-        eprintln!("salto: fixture CMYK no presente");
-        return;
-    };
         for (datos, gt) in [
             (
-                venus1.as_slice(),
+                include_bytes!("../prueba/fixtures-cmyk/venus1-cmyk.jpg").as_slice(),
                 (68u32, 74, 33),
             ),
             (
-                venus2.as_slice(),
+                include_bytes!("../prueba/fixtures-cmyk/venus2-cmyk.jpg").as_slice(),
                 (62u32, 67, 29),
             ),
         ] {
             let rgb_jpeg =
-                convertir_jpeg_cmyk_a_rgb(&doc, &dict, &datos, 0).expect("debe convertir");
+                convertir_jpeg_cmyk_a_rgb(&doc, &dict, datos, 0).expect("debe convertir");
             let (r, g, b) = media_rgb(&rgb_jpeg);
             assert!(g >= r.saturating_sub(15) && g > b, "({r},{g},{b})");
             assert!((r as i32 - gt.0 as i32).abs() <= 25, "r={r}");
@@ -2850,12 +2833,9 @@ mod pruebas_cmyk_jpeg {
         assert!(rgb[1] > 180 && rgb[2] > 150 && rgb[1] > rgb[0], "{rgb:?}");
         let doc = Document::new();
         let dict = dict_cmyk();
-        let Ok(datos) = std::fs::read("img283-cmyk.jpg") else {
-        eprintln!("salto: fixture CMYK no presente");
-        return;
-    };
+        let datos = include_bytes!("../prueba/fixtures-cmyk/img283-cmyk.jpg");
         let rgb_jpeg =
-            convertir_jpeg_cmyk_a_rgb(&doc, &dict, &datos, 0).expect("debe convertir");
+            convertir_jpeg_cmyk_a_rgb(&doc, &dict, datos, 0).expect("debe convertir");
         let (r, g, b) = media_rgb(&rgb_jpeg);
         assert!(g > 120 && g > r, "({r},{g},{b})");
     }
@@ -2866,12 +2846,9 @@ mod pruebas_cmyk_jpeg {
         // (~198,210,221 en el render de Poppler), NO negro (~1,0,0).
         let doc = Document::new();
         let dict = dict_cmyk();
-        let Ok(fig13) = std::fs::read("fig13-cmyk.jpg") else {
-        eprintln!("salto: fixture CMYK no presente");
-        return;
-    };
+        let fig13 = include_bytes!("../prueba/fixtures-cmyk/fig13-cmyk.jpg");
         let rgb_jpeg =
-            convertir_jpeg_cmyk_a_rgb(&doc, &dict, &fig13, 0).expect("debe convertir");
+            convertir_jpeg_cmyk_a_rgb(&doc, &dict, fig13, 0).expect("debe convertir");
         assert_eq!(&rgb_jpeg[..2], &[0xFF, 0xD8]);
         let (r, g, b) = media_rgb(&rgb_jpeg);
         assert!((r as i32 - 198).abs() <= 20, "r={r}");
@@ -2885,12 +2862,9 @@ mod pruebas_cmyk_jpeg {
         // el PDF); en negativo saldría clara (~165,145,136).
         let doc = Document::new();
         let dict = dict_cmyk();
-        let Ok(fig12) = std::fs::read("fig12-cmyk.jpg") else {
-        eprintln!("salto: fixture CMYK no presente");
-        return;
-    };
+        let fig12 = include_bytes!("../prueba/fixtures-cmyk/fig12-cmyk.jpg");
         let rgb_jpeg =
-            convertir_jpeg_cmyk_a_rgb(&doc, &dict, &fig12, 0).expect("debe convertir");
+            convertir_jpeg_cmyk_a_rgb(&doc, &dict, fig12, 0).expect("debe convertir");
         let (r, g, b) = media_rgb(&rgb_jpeg);
         assert!((r as i32 - 24).abs() <= 20, "r={r}");
         assert!((g as i32 - 27).abs() <= 20, "g={g}");
@@ -2920,10 +2894,7 @@ mod pruebas_cmyk_jpeg {
         // (Esto distingue las dos rutas: YCCK con 2, CMYK con 0.)
         let doc = Document::new();
         let dict = dict_cmyk();
-        let Ok(mut fig13) = std::fs::read("fig13-cmyk.jpg") else {
-        eprintln!("salto: fixture CMYK no presente");
-        return;
-    };
+        let mut fig13 = include_bytes!("../prueba/fixtures-cmyk/fig13-cmyk.jpg").to_vec();
         let pos = fig13
             .windows(5)
             .position(|w| w == b"Adobe")
@@ -3704,9 +3675,9 @@ mod pruebas_cropbox {
     /// visible (descarte correcto) de una imagen visible perdida por
     /// el recorte (pérdida real).
     #[test]
-    fn sonda_imagenes_descartadas_por_cropbox() {
-        let Some(ruta) = crate::ruta_pdf_prueba() else {
-            eprintln!("salto: NWISH_PDF_PRUEBA no apunta a un PDF válido");
+    fn sonda_imagenes_descartadas_por_cropbox_cosmos() {
+        let Some(ruta) = crate::ruta_cosmos_prueba() else {
+            eprintln!("salto: NWISH_COSMOS_PDF no apunta a un Cosmos válido");
             return;
         };
         let bytes = std::fs::read(&ruta).unwrap();
@@ -3875,7 +3846,7 @@ mod pruebas_tamano_tf {
     //! que sale en el .docx es el del operador Tf multiplicado por la
     //! escala de la matriz de texto (CTM ∘ Tm), nunca una medición
     //! derivada del alto de línea o del glifo. Caso que lo motivó: el
-    //! el registro de prueba se dibuja en espacio Letter escalado a Tabloid
+    //! padrón STUNAM se dibuja en espacio Letter escalado a Tabloid
     //! con `1.29411769 0 0 1.29411769 0 199.05884 cm`, así que un
     //! `/F2 11.04 Tf` (Calibri, columna NÚMERO) sale a 14.29 pt y un
     //! `/F3 12 Tf` (Consolas, NOMBRE y EXPEDIENTE) a 15.53 pt; el
@@ -3889,11 +3860,20 @@ mod pruebas_tamano_tf {
     /// /Widths: las métricas salen de la tabla AFM) y el contenido
     /// dado. Xref calculada: los desplazamientos se miden al escribir.
     fn pdf_minimo(contenido: &str) -> Vec<u8> {
+        pdf_minimo_con_fuente(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            contenido,
+        )
+    }
+
+    /// Como `pdf_minimo` pero con el diccionario de fuente dado (v0.52,
+    /// W1): para probar fuentes Type 3 con /FontMatrix y descriptor.
+    fn pdf_minimo_con_fuente(fuente: &str, contenido: &str) -> Vec<u8> {
         let objetos: Vec<String> = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_string(),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+            fuente.to_string(),
             format!(
                 "<< /Length {} >>\nstream\n{}\nendstream",
                 contenido.len(),
@@ -3929,7 +3909,7 @@ mod pruebas_tamano_tf {
 
     #[test]
     fn tamano_tf_por_escala_cm() {
-        // Patrón del registro de prueba: `cm` con escala 1.29411769 (Letter a
+        // Patrón del padrón: `cm` con escala 1.29411769 (Letter a
         // Tabloid) envolviendo el texto; Tf 11.04 -> 14.29 pt.
         let frags = fragmentos_de(
             "q 1.29411769 0 0 1.29411769 0 199.05884 cm BT /F1 11.04 Tf 1 0 0 1 100 300 Tm (NUMERO) Tj ET Q",
@@ -3978,6 +3958,65 @@ mod pruebas_tamano_tf {
             (frags[0].tamano - 30.0).abs() < 0.01,
             "tamano={}",
             frags[0].tamano
+        );
+    }
+
+    #[test]
+    fn espacio_solo_como_tj_se_conserva() {
+        // (v0.52, W1) Un glifo de espacio dibujado como su propio Tj
+        // es un espacio de palabra: el fragmento se conserva y no se
+        // descarta como vacío. Sin esto, "A B" salía "AB".
+        let frags = fragmentos_de(
+            "BT /F1 12 Tf 1 0 0 1 100 600 Tm (A) Tj 12 0 Td ( ) Tj 6 0 Td (B) Tj ET",
+        );
+        assert_eq!(frags.len(), 3, "{frags:?}");
+        assert_eq!(frags[0].texto, "A");
+        assert_eq!(frags[1].texto, " ");
+        assert_eq!(frags[2].texto, "B");
+    }
+
+    #[test]
+    fn type3_fontmatrix_y_descriptor() {
+        // (v0.52, W1) Fuente Type 3 de Skia/Chromium: /Widths en
+        // 2048avos de em (/FontMatrix 1/2048) y sin /BaseFont, con la
+        // familia y el peso en el /FontDescriptor. La Q (ancho 1591)
+        // a 40 pt avanza 31,07 pt, no 63,64; la familia es Inter y
+        // es negrita (FontWeight 700); el espacio es un fragmento.
+        let mut anchos = vec![0u32; 256];
+        anchos[65] = 1591; // A
+        anchos[66] = 1200; // B
+        anchos[32] = 500; // espacio
+        let anchos_s = anchos
+            .iter()
+            .map(|w| w.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fuente = format!(
+            "<< /Type /Font /Subtype /Type3 /FontMatrix [0.00048828125 0 0 -0.00048828125 0 0] \
+             /FirstChar 0 /LastChar 255 /Widths [{}] \
+             /FontDescriptor << /FontFamily (Inter) /FontName /AAAAAA+Inter-Bold /FontWeight 700 >> \
+             /Encoding /WinAnsiEncoding >>",
+            anchos_s
+        );
+        let pdf = leer_pdf(&pdf_minimo_con_fuente(
+            &fuente,
+            "BT /F1 40 Tf 1 0 0 1 100 600 Tm (A) Tj 30.57 0 Td ( ) Tj 8.97 0 Td (B) Tj ET",
+        ))
+        .expect("el PDF mínimo debe leerse");
+        let frags = &pdf.paginas[0].fragmentos;
+        assert_eq!(frags.len(), 3, "{frags:?}");
+        assert_eq!(frags[0].fuente, "Inter");
+        assert!(frags[0].negrita, "{:?}", frags[0]);
+        assert!(
+            (frags[0].ancho - 31.07).abs() < 0.05,
+            "ancho A={}",
+            frags[0].ancho
+        );
+        assert_eq!(frags[1].texto, " ");
+        assert!(
+            (frags[1].ancho - 9.77).abs() < 0.05,
+            "ancho espacio={}",
+            frags[1].ancho
         );
     }
 }

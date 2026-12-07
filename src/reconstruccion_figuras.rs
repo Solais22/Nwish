@@ -2260,7 +2260,7 @@ pub(crate) fn medir_margenes(
 /// que `medir_margenes`) del primer fragmento de cuerpo por debajo
 /// del borde pintado, sin folios; el tope de la sección es el mínimo
 /// de esos primeros contenidos sobre sus páginas (el título del
-/// registro empieza a ~171 pt con el membrete hasta 163 pt). Solo
+/// padrón empieza a ~171 pt con el membrete hasta 163 pt). Solo
 /// fondos de encabezado: los que empiezan en o por encima del
 /// margen superior actual y terminan bien por encima de la mitad de
 /// la página (un fondo a página completa no es un membrete: no
@@ -2859,7 +2859,7 @@ mod pruebas_topes_membrete {
 
     #[test]
     fn membrete_empuja_el_margen_hasta_el_primer_contenido() {
-        // Registro de prueba: membrete pintado y 29.1–163.0 pt; el título
+        // Padrón: membrete pintado y 29.1–163.0 pt; el título
         // empieza a 190.4 pt de baseline (y − 0.9×12 = 179.6 pt de
         // parte alta). El tope es el primer contenido bajo el fondo,
         // no el margen global de 72 pt.

@@ -438,7 +438,7 @@ fn ajustar_pagina_capitulo(
     // dentro de su sección de columnas. (v0.45, WC) Un párrafo
     // centrado no lleva esta sangría: estrechar su caja por la
     // izquierda desplaza su centro renderizado (el título centrado
-    // del registro de prueba salía con sangría fija en vez de centrado).
+    // del padrón salía con sangría fija en vez de centrado).
     for (idx, (b, _)) in bloques.iter_mut().enumerate() {
         if let Bloque::Parrafo {
             sangria_izquierda_pt,
@@ -2723,7 +2723,7 @@ fn reconstruir_pagina(
     // Una fila de tabla tiene sus celdas a distintas alturas (la celda
     // de la hora va centrada en vertical) y con el orden del árbol la y
     // sube y baja entre líneas seguidas: el escaneo de regiones se
-    // rompía y el documento de prueba pasaba de 4 tablas a 11. Si el grupo trae
+    // rompía y el simposio pasaba de 4 tablas a 11. Si el grupo trae
     // líneas de tabla (2+ segmentos, sin marcador de lista) y la y no
     // es monótona, se ordena por y; si no hay tablas, o la y ya es
     // monótona, se respeta el orden de estructura. En diapositivas no
@@ -3109,7 +3109,7 @@ fn reconstruir_pagina(
                 // en una columna conocida (no solo el inicio de línea).
                 // (v0.47, WD) O si empieza dentro del vano horizontal
                 // de las líneas ancla de la región: en la boleta, las
-                // filas de observaciones y de notas son de un
+                // filas de observaciones y de calificaciones son de un
                 // solo segmento y su columna no existe en las columnas
                 // de página (en unas páginas el marcador de periodo
                 // comparte base con el campo y crea la columna, en
@@ -3253,7 +3253,7 @@ fn reconstruir_pagina(
                     // segmento no se aplican ahí. Sin esto, la
                     // región se partía entre el encabezado y los
                     // datos (la boleta: el encabezado de
-                    // notas, con renglones a 2,8-5,3 pt,
+                    // calificaciones, con renglones a 2,8-5,3 pt,
                     // y los datos a 7,8-17 pt, y el hueco entre
                     // ambos superaba el paso del encabezado). Y el
                     // lado que continúa tiene que ser una divisoria
@@ -3274,7 +3274,7 @@ fn reconstruir_pagina(
                     // compartido. Sin este corte, al dejar de robar
                     // la rejilla el cuadro, la región tragaba la
                     // tabla siguiente (la boleta: entre el final de
-                    // notas y el encabezado de observaciones
+                    // calificaciones y el encabezado de observaciones
                     // hay dos bordes, y entre la última fila de
                     // observaciones y Autoridad, otros dos). Y dos
                     // niveles solo separan dos tablas si el de arriba
@@ -3360,7 +3360,7 @@ fn reconstruir_pagina(
                         // región tragaba el bloque superior junto con
                         // la tabla (la boleta: el encabezado
                         // SISTEMA/NOMBRE entraba en la tabla de
-                        // notas). No corta en una divisoria
+                        // calificaciones). No corta en una divisoria
                         // interior: ahí los lados de arriba TERMINAN
                         // y los de abajo empiezan. Y el marco tiene
                         // que ser de una tabla de 2+ columnas: al
@@ -3386,8 +3386,8 @@ fn reconstruir_pagina(
                         // la tabla, no su borde superior (la boleta:
                         // el borde superior de la casilla FOLIO, a
                         // la misma altura que la fila 3er de
-                        // notas, con los lados de
-                        // notas cruzando el hueco; y el
+                        // calificaciones, con los lados de
+                        // calificaciones cruzando el hueco; y el
                         // borde inferior de la fila 3er, con los
                         // mismos lados cruzándolo). El vano del
                         // nivel no basta para decidirlo: el nivel
@@ -6120,7 +6120,7 @@ pub fn reconstruir(
     // Después de párrafo antes de una tabla (v0.7): `despues_de` restó
     // 1.0 pt fijo por el margen superior de celda, pero el relleno
     // medido de la tabla es otro (0 pt en el reporte de
-    // notas, ~3.6 pt en el documento de prueba). Se corrige con el
+    // calificaciones, ~3.6 pt en el simposio). Se corrige con el
     // relleno medido: después = medido + 1.0 - relleno/2. Solo para
     // párrafos normales: en los títulos la fórmula ya es correcta
     // (el título del reporte da 8.0 en los dos PDF y la corrección lo
@@ -7663,7 +7663,7 @@ mod pruebas_pagina_capitulo {
         // es el borde exterior de su tabla: no forma cuadro y su
         // dibujo queda marcado como usado para que no se emita
         // además como forma flotante (la boleta: el borde de
-        // notas y el de observaciones salían como «Forma
+        // calificaciones y el de observaciones salían como «Forma
         // 3» y «Forma 7/77» sobre sus tablas). El texto sigue en
         // el cuerpo: la tabla se construye por regiones.
         let mut pagina = pagina_capitulo(vec![]);
@@ -8313,7 +8313,7 @@ mod pruebas_marco_imagen {
 
     #[test]
     fn sello_pequeno_a_la_altura_del_titulo_se_ancla() {
-        // (v0.43, punto D) Boleta de prueba: el círculo guinda del
+        // (v0.43, punto D) Boleta de primaria: el círculo guinda del
         // logotipo (28 pt, sin texto dentro) arranca a la altura de
         // la primera línea de texto (su borde superior está 0.8 pt
         // por encima de ella, no 8 pt): va anclado en su posición
@@ -9997,7 +9997,7 @@ mod pruebas_w4_duplicado_y_palido {
     fn cuadro_banda_campos_duplica_celda() {
         // (v0.48, W4-1) Geometría real de la boleta p.1: el cuadro
         // «CAMPOS FORMATIVOS / CIENTÍFICO / 2do / 3er / PROMEDIO /
-        // FINAL» duplica las celdas de la tabla de notas.
+        // FINAL» duplica las celdas de la tabla de calificaciones.
         let bloques = vec![(
             tabla_con(vec![
                 celda("CAMPOS FORMATIVOS", Some("DBCA86")),

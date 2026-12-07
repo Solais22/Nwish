@@ -3,16 +3,16 @@
 //! VERA (v0.41, `vera.rs`) compara geometría DECLARADA: lo que el
 //! motor escribió en el .docx contra lo que el PDF dice. Eso no caza
 //! defectos que solo existen en el render: el chequeo visual del
-//! motor decía 100,0% en el registro de prueba y no veía el título solapado sobre
+//! motor decía 100,0% en el padrón y no veía el título solapado sobre
 //! el membrete, la banda más oscura ni los nombres partidos en dos
-//! renglones (comparación registro v0.43, 2026-12-05). Este módulo mira
+//! renglones (comparación padrón v0.43, 2026-12-05). Este módulo mira
 //! la IMAGEN: renderiza el .docx con LibreOffice y el PDF original
 //! con pdftoppm (eso lo hace el binario `vera-ojos`, no este módulo)
 //! y compara los píxeles, por página y por zona, para decir DÓNDE
 //! está el desajuste.
 //!
 //! Diseño (general, para cualquier PDF; nada aquí sabe qué es el
-//! registro):
+//! padrón):
 //! - Comparación por zonas: la página se parte en una rejilla
 //!   (filas × columnas) y cada zona da su diferencia media y su
 //!   fracción de píxeles que difieren. Un solo número global
@@ -47,7 +47,7 @@
 //!   v0.46 la zona solo avisa si difieren el GRIS y la TINTA: el
 //!   gris solo contaba como defecto un fondo desplazado en vertical
 //!   (la cabecera de la tabla 29 pt más abajo en el Word del
-//!   registro: gris ~20% con la tinta en 4,4%, el membrete
+//!   padrón: gris ~20% con la tinta en 4,4%, el membrete
 //!   pixel-idéntico), mientras que un defecto real crea o quita
 //!   tinta. La rejilla de la página 1 no llevaba esta segunda
 //!   condición: en el cuerpo la tinta fina hace que su XOR sea tan
@@ -57,7 +57,7 @@
 //!   GLOBAL, no por zona: un único desplazamiento vertical para
 //!   toda la página (el que minimiza la diferencia de la página
 //!   entera) explica las zonas que son un desplazamiento
-//!   sistemático (el membrete del registro de prueba 42 pt más abajo, la
+//!   sistemático (el membrete del padrón 42 pt más abajo, la
 //!   evolución 16 pt más arriba) sin callar el desorden local: el
 //!   ajuste global no lo arrastra una cabecera descolocada, como
 //!   hacía la búsqueda de dy por zona (v0.47).
@@ -92,14 +92,14 @@
 //!   render y la orquestación viven en `src/bin/vera_ojos.rs`, para
 //!   no tocar el flujo de conversión.
 //!
-//! Umbrales (calibrados con el registro de prueba v0.43, 2026-12-05, corrida
+//! Umbrales (calibrados con el padrón v0.43, 2026-12-05, corrida
 //! real de `vera-ojos` sobre las 9 páginas muestreadas; ver los
 //! tests y el informe de la entrega):
 //! - Zona superior: difiere 45,8% (p. 1), 22,7% (p. 2, desbordo),
 //!   35,4–36,5% (pp. 107–740); 0,0% en el control PDF-PDF.
 //!   Umbral de aviso: > 15% de gris Y > 8% de tinta (v0.47, doble
 //!   condición; antes 10%: el techo benigno es 6,0% y el defecto
-//!   más bajo 11,3%). Registro v0.45: gris 19,8–20,2% con tinta 4,4% en
+//!   más bajo 11,3%). Padrón v0.45: gris 19,8–20,2% con tinta 4,4% en
 //!   las páginas normales (no avisa) y gris 35,3% con tinta 15,3%
 //!   en la p. 1 (avisa: el membrete va 42 pt más abajo).
 //! - Negro nuevo: 16,5% (p. 1), 16,7–17,4% (pp. 107–740),
@@ -147,7 +147,7 @@ impl ImagenGris {
     /// 709 (< 60, «negro») y 76 en 601 (tono medio). Todos los
     /// umbrales (tinta 60–200, negro < 60, tinta oscura < 128) se
     /// calibraron con PIL/601; medir en 709 los desplaza (misma
-    /// página 1 del registro de prueba: tinta 3,1% en 709 frente a 0,6% en
+    /// página 1 del padrón: tinta 3,1% en 709 frente a 0,6% en
     /// 601, negro nuevo 3,8% frente a 2,0%) y los avisos dejan de
     /// corresponder a la calibración.
     pub fn desde_bytes(bytes: &[u8]) -> Result<ImagenGris, String> {
@@ -214,7 +214,7 @@ pub struct Banda {
 }
 
 /// Fracción superior de la página donde se busca la banda (el
-/// membrete vive arriba). 0,12 = 12% superior: la banda del registro de prueba
+/// membrete vive arriba). 0,12 = 12% superior: la banda del padrón
 /// está en el 5,5–8,6% y la fila de encabezado de la tabla (gris 191)
 /// empieza en el 16%: con un 20% el detector se quedaba con el
 /// encabezado de la tabla en vez de con la banda.
@@ -225,7 +225,7 @@ pub const BANDA_FRACCION_ALTO: f32 = 0.12;
 pub const BANDA_MIN_ANCHO_FRACCION: f32 = 0.10;
 pub const BANDA_MIN_ALTO_FRACCION: f32 = 0.01;
 /// Gris «medio»: ni blanco de papel ni tinta negra. La banda del
-/// registro es 142; el negro del logo es ~75 y el texto ~0.
+/// padrón es 142; el negro del logo es ~75 y el texto ~0.
 pub const GRIS_MEDIO_MIN: u8 = 90;
 pub const GRIS_MEDIO_MAX: u8 = 220;
 /// Tolerancia al agrupar píxeles alrededor del gris modal.
@@ -236,7 +236,7 @@ pub const BANDA_TOLERANCIA_GRIS: i32 = 12;
 /// envolvente. Devuelve None si no hay un gris medio dominante
 /// (página sin banda: no es un error, solo no hay nada que medir).
 ///
-/// El gris de una banda JPEG no es un solo valor (la del registro de prueba se
+/// El gris de una banda JPEG no es un solo valor (la del padrón se
 /// reparte en 122–155 por el JPEG): el centro se elige por la masa
 /// de la ventana ±12 con más píxeles, deshaciendo el empate con el
 /// valor individual más frecuente (sin desempate, una banda plana
@@ -245,11 +245,11 @@ pub const BANDA_TOLERANCIA_GRIS: i32 = 12;
 /// el 10% de la fila (columna) más densa, para que unos píxeles
 /// sueltos del logo no estiren la caja. El gris de la banda es la
 /// mediana de los grises medios dentro de la caja (141 en el
-/// registro, no el centro de la ventana).
+/// padrón, no el centro de la ventana).
 ///
 /// `gris_min` es el gris medio más oscuro que cuenta como banda
 /// (90 en el lado PDF; 40 en el lado Word, para cazar también una
-/// banda oscurecida: la del registro de prueba baja a 73 cuando se oscurece).
+/// banda oscurecida: la del padrón baja a 73 cuando se oscurece).
 pub fn detectar_banda(img: &ImagenGris) -> Option<Banda> {
     detectar_banda_gris_min(img, GRIS_MEDIO_MIN)
 }
@@ -403,7 +403,7 @@ pub fn gris_mediano_en(img: &ImagenGris, x0: u32, y0: u32, x1: u32, y1: u32) -> 
 }
 
 /// Diferencia de gris de la banda entre los dos renders que avisa.
-/// Calibrado: registro 141 (PDF) frente a 136–137 (Word) en este
+/// Calibrado: padrón 141 (PDF) frente a 136–137 (Word) en este
 /// render de LibreOffice (el 73 de la comparación v0.43 no se
 /// reproduce aquí: ver el informe de la entrega).
 pub const UMBRAL_BANDA_GRIS: i32 = 25;
@@ -424,7 +424,7 @@ pub const ZONA_SUPERIOR_FRACCION: f32 = 0.25;
 /// 36,2% (p. 138), 35,6% (p. 517); 0,0% en el control PDF-PDF.
 /// En v0.46 es solo LA MITAD de la condición: la zona también tiene
 /// que diferir en tinta (ver UMBRAL_TINTA_ZONA_SUPERIOR). Sin la
-/// segunda condición, el registro de prueba v0.45 daba ~20% en TODAS las páginas
+/// segunda condición, el padrón v0.45 daba ~20% en TODAS las páginas
 /// por un desplazamiento vertical benigno (la cabecera de la tabla
 /// 29 pt más abajo en el Word; el membrete es pixel-idéntico).
 pub const UMBRAL_ZONA_SUPERIOR: f32 = 0.15;
@@ -434,15 +434,15 @@ pub const UMBRAL_ZONA_SUPERIOR: f32 = 0.15;
 /// zona superior (v0.46): un contenido desplazado en vertical
 /// conserva su tinta y solo mueve su fondo gris; un defecto real
 /// (título encima, fondo vuelto negro, membrete ausente) crea o
-/// quita tinta. Calibrado: registro v0.45, 4,4% en las páginas
+/// quita tinta. Calibrado: padrón v0.45, 4,4% en las páginas
 /// normales (cabecera 29 pt más abajo, sin defecto) y 15,3% en la
 /// p. 1 (membrete 42 pt más abajo + cabecera 78 pt más abajo, un
-/// desplazamiento real que sigue avisando); el registro de prueba v0.43 trae
+/// desplazamiento real que sigue avisando); el padrón v0.43 trae
 /// 14,7–17,7% solo de negro nuevo (tinta que aparece), así que
 /// queda por encima con margen.
 /// Umbral v0.47: 8% (antes 10%): el techo benigno medido en TODAS
-/// las páginas de los 4 documentos es 6,0% (la boleta pp. 9–12, con
-/// gris 19,5% > 15%) y el defecto más bajo es 11,3% (registro v0.43
+/// las páginas de los 4 documentos es 6,0% (primaria pp. 9–12, con
+/// gris 19,5% > 15%) y el defecto más bajo es 11,3% (padrón v0.43
 /// p. 2, re-medido 2026-12-06); el 8% queda centrado en el hueco
 /// [6,0 … 11,3] con 2,0 pt de margen por abajo y 3,3 por arriba.
 /// A 10% el margen del defecto era solo 1,3 pt y los renders
@@ -468,10 +468,10 @@ pub const UMBRAL_TINTA_ZONA_SUPERIOR: f32 = 0.08;
 /// igual que la figura. Lo que sí separa es la SOLIDEZ: un fondo
 /// o una figura nuevos son un bloque macizo y las letras, trazos
 /// finos que la erosión borra. Calibrado (fracción de zona
-/// sólida): defecto real 9,6–12,9% (registro v0.43, fondo del
+/// sólida): defecto real 9,6–12,9% (padrón v0.43, fondo del
 /// membrete vuelto negro, pp. 1/107/212); figuras desplazadas
 /// 3,2% (Cosmos p. 34), 3,5% (p. 2), 4,7% (p. 67); benigno máx.
-/// 0,59% (el documento D p. 6, todas las páginas), 0,0% en la boleta.
+/// 0,59% (evolución p. 6, todas las páginas), 0,0% en primaria.
 /// Umbral: > 1% (márgenes 0,41 / 2,16 en el hueco [0,59 … 3,16]).
 pub const UMBRAL_NEGRO_NUEVO_SOLIDO: f32 = 0.01;
 /// Fracción de los píxeles de tono medio del membrete (gris 60–200
@@ -654,7 +654,7 @@ pub const MIN_MUESTRAS_TINTA_FILA: u32 = 4;
 /// Altura mínima de una banda de tinta para contarla como renglón
 /// (px): una regla horizontal o un subrayado dejan bandas de 1–2 px
 /// que partían el hueco entre renglones y se contaban como dobles
-/// en el PDF (2 falsos por página en el registro de prueba). Un renglón de
+/// en el PDF (2 falsos por página en el padrón). Un renglón de
 /// texto mide ≥8 px incluso a 72 ppp (6 pt).
 pub const ALTURA_MINIMA_BANDA: u32 = 4;
 
@@ -696,14 +696,14 @@ pub fn bandas_tinta(img: &ImagenGris, y0: u32, y1: u32) -> Vec<(u32, u32)> {
 /// debajo). 0,25 = se analiza desde el 25% de la altura.
 pub const CUERPO_DESDE_FRACCION: f32 = 0.25;
 /// Exceso de pasos cortos agregado (sobre las páginas muestreadas)
-/// que avisa. Calibrado: registro PDF 0 en las pp. 1, 2, 100 y 370;
+/// que avisa. Calibrado: padrón PDF 0 en las pp. 1, 2, 100 y 370;
 /// Word 8 (p. 1), 9 (p. 138), 11 (p. 517), 2 (p. 1014, última).
 pub const UMBRAL_EXCESO_DOBLES: usize = 3;
 /// Un paso de inicio a inicio es «corto» (renglón partido) si es
 /// menor que esta fracción del paso modal. Calibrado: el
 /// interlineado dentro de un renglón partido es ~25 px a 100 ppp
 /// y el paso de fila 27–30 px; los pasos normales varían ±1 px
-/// del modal (≥0,93). En el registro de prueba v043 el modal del Word era 30
+/// del modal (≥0,93). En el padrón v043 el modal del Word era 30
 /// (25/30 = 0,83); en el v045 es 28 (25/28 = 0,89), así que el
 /// 0,88 viejo dejaba fuera los partidos del v045 (0 detectados
 /// con 25 pasos de 25 px en 3 páginas). El 0,90 queda entre el
@@ -739,11 +739,11 @@ pub fn medir_renglones(img: &ImagenGris) -> MedidaRenglones {
 /// solo avisa cuando el conteo de renglones por `pdftotext`
 /// (`exceso_lineas`, fracción de más) también supera su umbral
 /// (`UMBRAL_EXCESO_LINEAS`): en prosa el interlineado varía y los
-/// pasos cortos solos son ruido — Cosmos 33 frente a 6 y la boleta
+/// pasos cortos solos son ruido — Cosmos 33 frente a 6 y primaria
 /// 47 frente a 7 con `pdftotext` en −10,7% y −7,0% (cero partidos
 /// reales), y el conteo de pasos oscila 12→33 entre renders del
 /// mismo docx —, mientras que cuando un renglón se parte de verdad
-/// los dos conteos crecen juntos (registro v0.43: 60 pasos cortos
+/// los dos conteos crecen juntos (padrón v0.43: 60 pasos cortos
 /// frente a 0 y +9,5% de renglones por `pdftotext`, re-medido
 /// 2026-12-06). Un defecto repartido y escaso (pocos partidos en
 /// un documento largo) no llegaría al 5% de `pdftotext`, pero el
@@ -817,7 +817,7 @@ pub fn contar_dobles_renglones(bandas: &[(u32, u32)]) -> usize {
     }
     // Comparación en coma flotante a propósito: con el umbral en
     // entero, (28 × 0,90) as u32 = 25 y el paso partido de 25 px
-    // del registro de prueba v045 (25/28 = 0,89) quedaba fuera por el
+    // del padrón v045 (25/28 = 0,89) quedaba fuera por el
     // truncamiento. En flotante, 25 < 25,2 sí cuenta.
     let umbral = paso as f32 * UMBRAL_DOBLE_FRACCION_PASO;
     pasos.iter().filter(|&&p| (p as f32) < umbral).count()
@@ -1008,7 +1008,7 @@ pub fn analizar_pagina(
     // el mismo sitio en el Word: se detecta también en el render del
     // Word (con el gris mínimo en 40, para cazar una banda
     // oscurecida) y se exige que su borde superior coincida a ±10 pt.
-    // Si el Word la trae en otro sitio (p. 1 del registro de prueba: en línea,
+    // Si el Word la trae en otro sitio (p. 1 del padrón: en línea,
     // 42 pt más abajo) o no la trae (p. 2, desbordo: no hay
     // membrete), la comparación por rectángulo no vale y se salta:
     // lo que haya que señalar en esa página lo señalan las medidas
@@ -1103,7 +1103,7 @@ pub fn analizar_pagina(
 
 /// Desplazamiento vertical global máximo que se busca para explicar
 /// las zonas de la rejilla (v0.48): ±90 pt, en píxeles según el dpi
-/// del render. El registro p. 1 lleva el membrete 42 pt (+58 px a
+/// del render. El padrón p. 1 lleva el membrete 42 pt (+58 px a
 /// 100 ppp) más abajo y la evolución p. 1 va 16 pt (−22 px) más
 /// arriba; ±90 pt los cubre con margen sin llegar a una fila entera
 /// de tabla en documentos normales.
@@ -1165,7 +1165,7 @@ pub fn diferencia_con_desplazamiento(
 /// Desplazamiento vertical global (dy en px) que minimiza la
 /// diferencia de gris de TODA la página entre los dos renders.
 /// Un único dy para toda la página: el desorden local no puede
-/// arrastrarlo (en la boleta el mejor dy es 0 aunque la cabecera
+/// arrastrarlo (en primaria el mejor dy es 0 aunque la cabecera
 /// descolocada querría +40), y por eso no calla desorden real como
 /// hacía la búsqueda de dy por zona (v0.47). Devuelve 0 si ningún
 /// desplazamiento mejora la página sin desplazar. El máximo se
@@ -1246,7 +1246,7 @@ pub fn analizar_zonas_pagina1(
     // silencia solo si el dy global de la página la explica en gris
     // Y en tinta (misma doble condición que la zona superior, v0.46):
     // el gris solo puede alinearse por fondos planos con el texto
-    // aún desordenado (la boleta f1: el gris baja y la tinta sube).
+    // aún desordenado (primaria f1: el gris baja y la tinta sube).
     // Solo se busca si hay alguna zona señalada.
     let dy = if zonas
         .iter()
@@ -1308,7 +1308,7 @@ pub fn analizar_zonas_pagina1(
 /// `pdftotext` sobre los dos renders) que avisa. Un nombre partido
 /// en dos renglones suma una línea en el render aunque el .docx
 /// traiga una sola celda: es la señal directa de los partidos.
-/// Calibrado: registro 84.284 renglones en el PDF → 92.262 en el Word
+/// Calibrado: padrón 84.284 renglones en el PDF → 92.262 en el Word
 /// (+9,5%). Un 5% deja fuera el ruido de paginación y de encabezados.
 pub const UMBRAL_EXCESO_LINEAS: f32 = 0.05;
 
@@ -1437,7 +1437,7 @@ mod pruebas_vera_ojos {
 
     #[test]
     fn detectar_banda_encuentra_el_rectangulo_gris() {
-        // Banda gris 142 en el 20% superior, como la del registro de prueba.
+        // Banda gris 142 en el 20% superior, como la del padrón.
         let img = pagina_sintetica(800, 1200, Some((200, 80, 600, 130, 142)), &[]);
         let banda = detectar_banda(&img).expect("debe detectar la banda");
         assert_eq!(banda.gris, 142);
@@ -1465,7 +1465,7 @@ mod pruebas_vera_ojos {
     }
 
     #[test]
-    fn diferencia_banda_caza_la_banda_oscura_del_registro() {
+    fn diferencia_banda_caza_la_banda_oscura_del_padron() {
         let pdf = pagina_sintetica(800, 1200, Some((200, 80, 600, 130, 142)), &[]);
         let docx = pagina_sintetica(800, 1200, Some((200, 80, 600, 130, 73)), &[]);
         let banda = detectar_banda(&pdf).unwrap();
@@ -1547,7 +1547,7 @@ mod pruebas_vera_ojos {
         assert!(diferencia_zona_superior(&pdf, &docx) > UMBRAL_ZONA_SUPERIOR);
         // Y la página entera no señala zona que difiere: fondo
         // desplazado, contenido intacto (la cabecera de la tabla
-        // 29 pt más abajo en el registro de prueba v0.45 daba ~20% de gris con
+        // 29 pt más abajo en el padrón v0.45 daba ~20% de gris con
         // 4,4% de tinta).
         assert!(analizar_pagina(&pdf, &docx, 2, 100.0)
             .iter()
@@ -1578,7 +1578,7 @@ mod pruebas_vera_ojos {
         // (700×4 px, 9,3% de negro nuevo total) no avisan porque la
         // erosión las borra (sólido 0,0%): es la negrita sustituta
         // de evolución (hasta 5,2% total, sólido ≤0,59%), frente al
-        // fondo negro del registro de prueba v0.43 (sólido 9,6–12,9%) y la
+        // fondo negro del padrón v0.43 (sólido 9,6–12,9%) y la
         // figura de Cosmos p. 34 (sólido 3,2%).
         let pdf = pagina_sintetica(800, 1200, None, &[]);
         let mut poco = pdf.clone();
@@ -1694,7 +1694,7 @@ mod pruebas_vera_ojos {
 
     #[test]
     fn dobles_renglones_modal_28_y_paso_25_cuenta_y_pdf_no() {
-        // Geometría real del registro de prueba v045 a 100 ppp (renders
+        // Geometría real del padrón v045 a 100 ppp (renders
         // guardados): el PDF tiene paso modal 27 y pasos 27–28
         // (0 partidos); el Word tiene modal 28 y pasos de 25 px
         // (el interlineado dentro del nombre partido, 25/28 =
@@ -1913,7 +1913,7 @@ mod pruebas_vera_ojos {
 
     #[test]
     fn comparar_lineas_caza_el_exceso_de_renglones_y_no_el_ruido() {
-        // Registro de prueba: ~40 renglones/pág en el PDF, ~50 en el Word.
+        // Padrón: ~40 renglones/pág en el PDF, ~50 en el Word.
         let pdf = vec![40usize; 740];
         let docx = vec![50usize; 740];
         let d = comparar_lineas(&pdf, &docx).expect("el exceso del 25% avisa");

@@ -2882,11 +2882,11 @@ mod pruebas {
     /// el fragmento cuyas palabras distintivas están todas en algún
     /// panel (v0.43, punto 6). Lo conservado se horizontaliza al final
     /// de la portada como párrafos normales: emitirlo no descuadra las
-    /// secuencias (ver secuencias_borrador_modelo_cuadran).
+    /// secuencias (ver secuencias_borrador_modelo_cuadran_cosmos).
     #[test]
-    fn lomo_duplicados_descartados_y_resto_emitido() {
-        let Some(ruta) = crate::ruta_pdf_prueba() else {
-            eprintln!("salto: NWISH_PDF_PRUEBA no apunta a un PDF válido");
+    fn lomo_cosmos_duplicados_descartados_y_resto_emitido() {
+        let Some(ruta) = crate::ruta_cosmos_prueba() else {
+            eprintln!("salto: NWISH_COSMOS_PDF no apunta a un Cosmos válido");
             return;
         };
         let bytes = std::fs::read(&ruta).unwrap();
@@ -2947,9 +2947,9 @@ mod pruebas {
     /// alguna descuadra, imprime la primera divergencia para
     /// diagnosticarla.
     #[test]
-    fn secuencias_borrador_modelo_cuadran() {
-        let Some(ruta) = crate::ruta_pdf_prueba() else {
-            eprintln!("salto: NWISH_PDF_PRUEBA no apunta a un PDF válido");
+    fn secuencias_borrador_modelo_cuadran_cosmos() {
+        let Some(ruta) = crate::ruta_cosmos_prueba() else {
+            eprintln!("salto: NWISH_COSMOS_PDF no apunta a un Cosmos válido");
             return;
         };
         let bytes = std::fs::read(&ruta).unwrap();

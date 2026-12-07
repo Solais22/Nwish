@@ -2141,10 +2141,10 @@ fn xml_celda(
     // (celda.sombreado, detectado en reconstrucción); nunca se inventa
     // un fondo: el azul claro D9E2F3 que se escribía antes en los
     // encabezados no existía en el PDF. En CT_TcPr va DESPUÉS de
-    // tcBorders (v0.43, punto 10); en v0.42 iba antes. (v0.43, registro:
+    // tcBorders (v0.43, punto 10); en v0.42 iba antes. (v0.43, padrón:
     // al moverlo tras tcBorders quedó DENTRO de la rama sin_bordes y
     // las celdas normales — sin_bordes=false — perdieron su sombreado:
-    // el registro de prueba salía sin ningún gris, ni el real del encabezado.)
+    // el padrón salía sin ningún gris, ni el real del encabezado.)
     if let Some(fill) = &celda.sombreado {
         s.push_str(&format!(
             "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{}\"/>",
@@ -2474,7 +2474,7 @@ fn partir_fila_indice(fila: &[Celda], ncols: usize) -> Option<Vec<Celda>> {
 
 /// Ajuste celda↔texto (v0.43, punto 5): una celda cuya palabra más
 /// larga no cabe en su ancho sale con el texto apilado letra por
-/// letra (la boleta de prueba: el título en una celda de 28.3 pt
+/// letra (la boleta de primaria: el título en una celda de 28.3 pt
 /// que necesita ~150 pt de línea y ~57 pt su palabra más larga).
 /// Se mide la palabra más larga de cada celda con el vano medido de
 /// su renglón en el PDF (lineas_x) y un 10% de margen; si no cabe,
@@ -2509,7 +2509,7 @@ fn ajustar_ancho_celdas(
     // familias BÁSICAS (Arial, Consolas, Calibri, Times...), que
     // Word y el teléfono tienen o sustituyen por una métricamente
     // compatible, basta 1.10×: con 1.35× para todas, el encabezado
-    // «EXPEDIENTE» del registro de prueba (98,5 pt en Arial) pedía 133 pt y
+    // «EXPEDIENTE» del padrón (98,5 pt en Arial) pedía 133 pt y
     // robaba 13 pt a la columna de nombres aunque su borde dibujado
     // mide 119,6 pt. Una corrida sintética (sin fuente) es
     // conservadora: 1.35×.
@@ -2749,7 +2749,7 @@ fn xml_tabla(
     // (v0.31) Una tabla más ancha que el área de texto se escala para
     // que quepa dentro de los márgenes (en el original la tabla abarca
     // el ancho útil; sin esto, con márgenes medidos, la tabla de
-    // notas (573 pt) se salía 33 pt del área de 540 pt).
+    // calificaciones (573 pt) se salía 33 pt del área de 540 pt).
     let anchos_pt: Vec<f32> = {
         let total: f32 = anchos_pt.iter().sum();
         if total > ctx.ancho_util_max_pt && total > 0.0 {
@@ -5210,7 +5210,7 @@ mod pruebas {
 
     #[test]
     fn celda_titulo_estrecha_se_ensancha_con_holgura() {
-        // (v0.43, punto 5) La boleta de prueba: título en una celda
+        // (v0.43, punto 5) La boleta de primaria: título en una celda
         // de 28.3 pt (rejilla [28.3, 205.8, 137.4]) que necesita ~57 pt
         // su palabra más larga. La columna se ensancha con holgura de
         // las vecinas, el total no cambia y el layout sigue fixed.

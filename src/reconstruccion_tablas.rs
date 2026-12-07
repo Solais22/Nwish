@@ -713,7 +713,7 @@ fn rango_de_fila(lineas: &[&Linea]) -> (f32, f32) {
 /// (v0.45, R2) Una celda VACÍA hereda el sombreado de su fila cuando
 /// el mismo relleno cubre ≥50% de la celda Y al menos dos celdas con
 /// texto de esa misma fila llevan ese mismo relleno (banda de fila, no
-/// fondo de figura vecina): sin esto, la columna vacía A del registro de prueba
+/// fondo de figura vecina): sin esto, la columna vacía A del padrón
 /// dejaba 740 huecos blancos en el encabezado gris (una celda vacía
 /// por tabla). `candidatos` es el relleno candidato de cada celda de
 /// la fila, en el mismo orden (lo devuelve `asignar` aunque la celda
@@ -993,7 +993,7 @@ pub(crate) fn region_a_tabla(
     // (soporte ≤2 líneas) cuyo intervalo completo [inicio, fin] está
     // CONTENIDO en el intervalo de una columna fuerte es el encabezado
     // de esa columna, no una columna nueva: se fusiona con ella sin
-    // importar la distancia. El «NOMBRE» centrado del registro de prueba, [396,
+    // importar la distancia. El «NOMBRE» centrado del padrón, [396,
     // 465], vive dentro de la columna de nombres [211, 493], a 185 pt
     // de su inicio: ni la fusión por cercanía (28 pt) ni la de solape
     // (60 pt) lo alcanzan, y la columna se partía en dos. Si varias
@@ -1001,11 +1001,11 @@ pub(crate) fn region_a_tabla(
     // estrecho (la más específica); a igualdad, la más cercana en x.
     // Basta el contenido CASI total (≥75% de su ancho) con el centro
     // dentro: el encabezado centrado puede sobresalir unos puntos del
-    // intervalo de los datos de su página (en la última del registro de prueba
+    // intervalo de los datos de su página (en la última del padrón
     // «NOMBRE» termina 6,2 pt más allá del nombre más largo de la
     // página) sin dejar de ser el encabezado de esa columna. (v0.46,
     // R2: el 80% dejaba fuera el único fantasma que quedó, p. 174 del
-    // registro: el nombre más largo termina en 450,2 y el solape del
+    // padrón: el nombre más largo termina en 450,2 y el solape del
     // encabezado es 78,5%; el centro dentro y el guarda 3× siguen
     // discriminando contra columnas vecinas.)
     loop {
@@ -1065,7 +1065,7 @@ pub(crate) fn region_a_tabla(
         for i in 0..usadas.len() {
             // (v0.45) Un racimo FUERTE también se fusiona por solape,
             // pero solo por solape casi total (≥80% de su ancho) y con
-            // centros cercanos: los valores del expediente del registro de prueba
+            // centros cercanos: los valores del expediente del padrón
             // se parten en dos racimos fuertes por su distinta longitud
             // («86 T.E.» frente a «90 C») y la columna se partía en
             // dos. Un solape parcial entre columnas distintas no basta.
@@ -1080,7 +1080,7 @@ pub(crate) fn region_a_tabla(
                 // (v0.46, R1) Dos racimos FUERTES son la misma columna
                 // centrada con valores de distinta longitud cuando sus
                 // intervalos se solapan ≥80% del más estrecho y sus
-                // centros coinciden (≤6 pt): el expediente del registro de prueba
+                // centros coinciden (≤6 pt): el expediente del padrón
                 // se partía en «58»/«58.1» (soportes 17/19, centros
                 // 711,55) y el guarda 3× lo bloqueaba; en p. 727 los
                 // soportes son 7/23 (ratio 3,29) y el guarda lo sigue
@@ -1374,12 +1374,12 @@ pub(crate) fn region_a_tabla(
     // de la tabla (una línea de fondo de página, que la cruza entera,
     // no cuenta) y que solapan en vertical con la regla anterior (una
     // regla de otra tabla vecina, con otro vano, corta la cadena). En
-    // el registro de prueba la regla en 36,6 queda a 104 pt del primer texto y se
+    // el padrón la regla en 36,6 queda a 104 pt del primer texto y se
     // alcanza en dos pasos (141 → 84,6 → 36,6) en vez de quedarse fuera
     // por el tope de 80 pt. Si entre ese borde exterior y el primer
     // texto hay una regla interior que comparte el vano vertical de
     // las demás reglas de la tabla y no corta ningún texto, es el
-    // borde derecho de una columna exterior VACÍA (la A del registro de prueba,
+    // borde derecho de una columna exterior VACÍA (la A del padrón,
     // 48 pt, sin texto en ninguna fila): se inserta un racimo sin
     // texto en esa regla, y la tabla gana la columna vacía (la rejilla
     // queda 48/123/443/119 en vez de 171/443/119). Sin la inserción,
@@ -1437,7 +1437,7 @@ pub(crate) fn region_a_tabla(
     };
     // ¿Comparte esta regla su vano vertical con otra regla de la
     // tabla? Una regla de la rejilla dibujada comparte su vano con
-    // las demás (en el registro de prueba, las 5 reglas del encabezado miden lo
+    // las demás (en el padrón, las 5 reglas del encabezado miden lo
     // mismo); una línea suelta en el margen, no.
     let comparte_vano = |x_regla: f32| -> bool {
         let propios: Vec<(f32, f32)> = reglas_v
@@ -1588,7 +1588,7 @@ pub(crate) fn region_a_tabla(
     // 112,9 y el límite caía en ~113, así que el encabezado se
     // asignaba a la columna vacía, el ancla dejaba de disparar y toda
     // la banda salía como una sola fila: la tabla de la p. 1 del
-    // registro se degradaba a párrafos). Junto a una columna vacía el
+    // padrón se degradaba a párrafos). Junto a una columna vacía el
     // límite va entre su regla y el primer texto real (a la izquierda)
     // o el último texto real (a la derecha), no entre centros:
     // `inicios`/`fines` son de los racimos con texto, sin la vacía.
@@ -1605,7 +1605,7 @@ pub(crate) fn region_a_tabla(
     };
     // (v0.45, R2b) Columna ancla del partido de filas: la primera
     // columna CON texto, no la 0: con una columna exterior vacía (la A
-    // del registro de prueba) ningún segmento cae en la 0 y el ancla nunca
+    // del padrón) ningún segmento cae en la 0 y el ancla nunca
     // disparaba: toda la banda salía como una sola fila y la tabla se
     // degradaba a párrafos. Sin columna vacía el ancla sigue siendo
     // la 0, como antes.
@@ -1683,7 +1683,7 @@ pub(crate) fn region_a_tabla(
                 // columnas son subconjunto estricto de la fila) y trae
                 // un segmento en la columna ancla cuando la fila actual
                 // ya tiene uno: la columna ancla es la primera con
-                // texto (la hora en el programa del documento de prueba, el número
+                // texto (la hora en el programa del simposio, el número
                 // en las tablas del arXiv). Sin el ancla, el título de una
                 // conferencia ("“Dos momentos...") que empieza POR
                 // ENCIMA de su hora ("09:45") se partía en su propia
@@ -1725,11 +1725,11 @@ pub(crate) fn region_a_tabla(
                         && cols_fila.contains(&col_ancla)
                         && fila_con_otras_columnas;
                     if nueva_fila {
-                        // (v0.43, registro) El rango de la fila es el de
+                        // (v0.43, padrón) El rango de la fila es el de
                         // SUS líneas (±6 pt, como en el camino sin
                         // bordes), no el de toda la banda: una banda
                         // con varias filas lógicas (p. ej. la tabla
-                        // del registro de prueba: solo 2 reglas horizontales, la
+                        // del padrón: solo 2 reglas horizontales, la
                         // banda del encabezado, para 38 filas) daba a
                         // todas las filas el rango de la banda y el
                         // sombreado se medía contra el relleno del
@@ -1981,7 +1981,7 @@ pub(crate) fn region_a_tabla(
     // (v0.45, R2c) El borde se busca a partir del fin del texto DE
     // ESTA FILA (`fin_fila`), no del máximo de toda la tabla: con el
     // máximo global el rango [max_fin[a]−4, min_inicio[b]+4] salía
-    // vacío ([489, 400] en el registro de prueba, porque el nombre más largo
+    // vacío ([489, 400] en el padrón, porque el nombre más largo
     // termina en 493 y la columna fantasma empieza en 396) y
     // `por_borde` no disparaba nunca, así que el nombre corto no
     // abarcaba la columna vecina vacía aunque no hubiera ningún borde
@@ -2212,12 +2212,12 @@ pub(crate) fn region_a_tabla(
         // Primero se unen las líneas envueltas de la celda, para que el
         // centrado y el sombreado se midan sobre los párrafos reales.
         unir_lineas_envueltas(celda, cx1 - cx0);
-        // (v0.43, registro) El solape se mide contra la EXTENSIÓN DEL
+        // (v0.43, padrón) El solape se mide contra la EXTENSIÓN DEL
         // TEXTO de la celda (primera baseline − tamaño … última
         // baseline + descendentes), no contra el rango acolchado de
         // la fila (±6 pt): el acolchado diluía el ratio por debajo
         // del 50% aunque el relleno cubriera todo el texto (el
-        // encabezado del registro de prueba: relleno de 19,9 pt sobre un rango de
+        // encabezado del padrón: relleno de 19,9 pt sobre un rango de
         // 27,5 pt → 39% y se perdía su gris real). Sin líneas, el
         // rango es la EXTENSIÓN DEL TEXTO DE LA FILA (la que pasa el
         // llamador): una celda vacía comparte la banda de texto de
@@ -2334,7 +2334,7 @@ pub(crate) fn region_a_tabla(
     if let Some(enc) = encabezado.as_mut() {
         // (v0.45, R2) La celda vacía se mide contra la extensión del
         // texto de su fila, no contra el rango acolchado (ver
-        // `extension_texto_fila`): sin esto el encabezado del registro de prueba
+        // `extension_texto_fila`): sin esto el encabezado del padrón
         // dejaba 740 huecos blancos en la columna vacía.
         let rango = extension_texto_fila(enc).unwrap_or(rangos_fila[0]);
         let mut col = 0usize;
@@ -2348,7 +2348,7 @@ pub(crate) fn region_a_tabla(
     // (v0.45, WC) Encabezado con etiqueta centrada sobre varias
     // columnas: la etiqueta de una columna ancha va centrada sobre
     // la unión de su celda y las vecinas VACÍAS del encabezado (el
-    // «NOMBRE» del registro de prueba va centrado sobre la columna real, pero su
+    // «NOMBRE» del padrón va centrado sobre la columna real, pero su
     // celda es la columna fantasma de 184 pt y en ella no centra;
     // su vecina izquierda del encabezado está vacía). Solo se prueba
     // la unión cuando la etiqueta NO centra en su propia celda (la
@@ -2491,7 +2491,7 @@ pub(crate) fn region_a_tabla(
     // celda se mide contra la celda y una celda de nombre de una
     // columna (~172 pt) dentro de una columna de 184 pt sale
     // simétrica por casualidad y se centra, aunque la columna sea de
-    // izquierda (el registro de prueba: los nombres de una columna salían
+    // izquierda (el padrón: los nombres de una columna salían
     // centrados y los de span a la izquierda). Si la medida es
     // ambigua (todas las líneas idénticas) o la columna no se midió,
     // el centrado por celda se conserva (los números de 5 cifras de
@@ -2576,8 +2576,8 @@ pub(crate) fn region_a_tabla(
     // Fila de título combinada: la línea candidata es el título de la
     // tabla si va justo antes de su primera fila (hueco de al menos 8
     // pt y como mucho 1.6× el paso de fila) y es claramente mayor que
-    // el encabezado (1.3× su tamaño). En el documento de prueba, "Conferencias
-    // magistrales del documento de prueba" (14 pt) va 23.8 pt antes del
+    // el encabezado (1.3× su tamaño). En el simposio, "Conferencias
+    // magistrales del Simposio" (14 pt) va 23.8 pt antes del
     // encabezado (8 pt) con paso de fila ~19.5 pt: se acepta. En
     // cambio, "Duración: 45 minutos…" (8 pt) antes de la tabla de
     // "Mesa de trabajo" no es mayor que su encabezado y se rechaza.
@@ -2977,7 +2977,7 @@ pub(crate) fn bloque_dibujo(
             // de página (sello, logotipo, filete), no contenido del
             // flujo: va anclada en su posición medida. En línea cae
             // al inicio del flujo (arriba a la izquierda) y el texto
-            // del membrete se le encima (boleta de prueba: el
+            // del membrete se le encima (boleta de primaria: el
             // círculo guinda del logotipo, 32 pt, salía arriba a la
             // izquierda tapando el sello). Margen de 8 pt: una viñeta
             // o un marcador de la primera línea no dispara la regla.
@@ -2998,7 +2998,7 @@ pub(crate) fn bloque_dibujo(
             // logotipo), no contenido del flujo: va anclada en su
             // posición medida. En línea cae al inicio del flujo
             // (arriba a la izquierda) y el texto del membrete se le
-            // encima (boleta de prueba: el círculo guinda del
+            // encima (boleta de primaria: el círculo guinda del
             // logotipo, 28 pt, arranca a la altura del título y salía
             // arriba a la izquierda tapando el sello). El tope de
             // 120 pt deja fuera los marcos de figura (anchos) y la
@@ -3632,7 +3632,7 @@ pub(crate) fn detectar_cuadros_texto(
         // tabla dibujada (al menos 2 separadores horizontales y 1
         // vertical interiores), no un cuadro de texto: sus líneas
         // siguen en el cuerpo y la tabla se construye por regiones
-        // (la boleta: la rejilla de notas y la de
+        // (la boleta: la rejilla de calificaciones y la de
         // observaciones se iban a cajas ancladas y sus filas se
         // solapaban con la tabla; una caja de una sola fila, como la
         // de la firma, tiene un solo separador horizontal y sigue
@@ -3641,7 +3641,7 @@ pub(crate) fn detectar_cuadros_texto(
             // (v0.49, W5, C4) El rectángulo encierra una rejilla
             // dibujada: es el borde exterior de su tabla y no se
             // emite además como forma flotante (la boleta: el borde
-            // de notas y el de observaciones salían como
+            // de calificaciones y el de observaciones salían como
             // «Forma 3» y «Forma 7/77» sobre sus tablas, que ya
             // llevan sus propios bordes). Solo con texto dentro y
             // sin ser solo un pie: el borde de una tabla vacía es su
@@ -4178,7 +4178,7 @@ mod pruebas_tablas_v045 {
         }
     }
 
-    /// Región sintética con la forma del registro de prueba (v0.45, R2a/R2b/R2c):
+    /// Región sintética con la forma del padrón (v0.45, R2a/R2b/R2c):
     /// encabezado centrado (NÚMERO/NOMBRE; sin EXPEDIENTE, para que
     /// las filas sin expediente abran fila propia en vez de pegarse
     /// a la anterior por subconjunto de columnas), 2 filas de datos
@@ -4187,8 +4187,8 @@ mod pruebas_tablas_v045 {
     /// pone la exportación de Excel: a 27,2 pt del encabezado, así
     /// que `fusionar_debiles` los une a «NÚMERO», como en el PDF
     /// real). Reglas verticales solo en la banda del encabezado,
-    /// como en el registro de prueba, y relleno gris en esa banda.
-    fn region_registro() -> (Vec<Linea>, Vec<ReglaHorizontal>, Vec<ReglaVertical>, Vec<Relleno>)
+    /// como en el padrón, y relleno gris en esa banda.
+    fn region_padron() -> (Vec<Linea>, Vec<ReglaHorizontal>, Vec<ReglaVertical>, Vec<Relleno>)
     {
         let t = 15.5;
         let mut region = vec![linea(
@@ -4277,8 +4277,8 @@ mod pruebas_tablas_v045 {
         (region, reglas, reglas_v, rellenos)
     }
 
-    fn convertir_registro() -> Bloque {
-        let (region, reglas, reglas_v, rellenos) = region_registro();
+    fn convertir_padron() -> Bloque {
+        let (region, reglas, reglas_v, rellenos) = region_padron();
         let config = Config::default();
         let mut muestras = Vec::new();
         let degradados: Vec<Degradado> = Vec::new();
@@ -4295,7 +4295,7 @@ mod pruebas_tablas_v045 {
             &config,
         ) {
             DestinoRegion::Tabla(b) => b,
-            _ => panic!("se esperaba Tabla para la región del registro de prueba"),
+            _ => panic!("se esperaba Tabla para la región del padrón"),
         }
     }
 
@@ -4330,7 +4330,7 @@ mod pruebas_tablas_v045 {
         // solo por texto OCR (p. ej. el pie de la p. 230 de Cosmos,
         // que salía como tabla falsa 1x4) no da tabla aunque su
         // geometría alinee columnas.
-        let (mut region, reglas, reglas_v, rellenos) = region_registro();
+        let (mut region, reglas, reglas_v, rellenos) = region_padron();
         marcar_ocr(&mut region);
         let config = Config::default();
         let mut muestras = Vec::new();
@@ -4361,7 +4361,7 @@ mod pruebas_tablas_v045 {
         // texto nativo no impide la tabla ni cambia sus filas: los
         // fragmentos OCR se retiran y la detección trabaja solo con
         // el texto nativo.
-        let (mut region, reglas, reglas_v, rellenos) = region_registro();
+        let (mut region, reglas, reglas_v, rellenos) = region_padron();
         let mut linea_ocr = linea(
             vec![
                 frag("basura", 141.0, 900.0, 15.5, 60.0),
@@ -4376,7 +4376,7 @@ mod pruebas_tablas_v045 {
         let config = Config::default();
         let mut muestras = Vec::new();
         let degradados: Vec<Degradado> = Vec::new();
-        let esperado = filas_de(&convertir_registro());
+        let esperado = filas_de(&convertir_padron());
         match region_a_tabla(
             &region,
             &[141.0, 211.0, 707.0],
@@ -4555,11 +4555,11 @@ mod pruebas_tablas_v045 {
     }
 
     #[test]
-    fn registro_rejilla_48_123_443_119() {
+    fn padron_rejilla_48_123_443_119() {
         // R2a (NOMBRE se fusiona con los nombres) + R2b (columna
         // vacía A con borde exterior en 36,6): la rejilla es la real
         // del PDF, no 123/184/246/133.
-        let bloque = convertir_registro();
+        let bloque = convertir_padron();
         match bloque {
             Bloque::Tabla { anchos_pt, .. } => {
                 assert_eq!(anchos_pt.len(), 4, "anchos={:?}", anchos_pt);
@@ -4580,11 +4580,11 @@ mod pruebas_tablas_v045 {
     }
 
     #[test]
-    fn registro_celda_vacia_hereda_gris_del_encabezado() {
+    fn padron_celda_vacia_hereda_gris_del_encabezado() {
         // R2: la celda vacía A del encabezado hereda el BFBFBF de su
         // fila (el relleno la cubre ≥50% y las 3 celdas con texto lo
         // llevan); antes quedaba blanca.
-        let bloque = convertir_registro();
+        let bloque = convertir_padron();
         match bloque {
             Bloque::Tabla { encabezado, .. } => {
                 let enc = encabezado.expect("la tabla lleva encabezado");
@@ -4603,12 +4603,12 @@ mod pruebas_tablas_v045 {
     }
 
     #[test]
-    fn registro_nombre_corto_abarea_expediente_vacio() {
+    fn padron_nombre_corto_abarea_expediente_vacio() {
         // R2c: el nombre corto de las dos primeras filas abarca la
         // columna de expediente, vacía en esas filas y sin borde
         // dibujado que cubra la fila (las reglas solo cubren el
         // encabezado). El encabezado no abarca: su borde sí cubre.
-        let bloque = convertir_registro();
+        let bloque = convertir_padron();
         match bloque {
             Bloque::Tabla { filas, .. } => {
                 assert_eq!(filas.len(), 4, "filas={}", filas.len());
@@ -4628,14 +4628,14 @@ mod pruebas_tablas_v045 {
     }
 
     #[test]
-    fn registro_expediente_58_y_58_1_no_se_parte() {
+    fn padron_expediente_58_y_58_1_no_se_parte() {
         // (v0.46, R1) El expediente centrado con valores de distinta
         // longitud («58» [703, 720,1] ×5 filas y «58.1» [694,5, 728,6]
         // ×6, mismo centro 711,55, soportes comparables) es UNA
         // columna: sin la fusión por solape entre fuertes comparables
         // salían 5 columnas (53,9+66,2).
         let t = 15.5;
-        let (_r, reglas, reglas_v, rellenos) = region_registro();
+        let (_r, reglas, reglas_v, rellenos) = region_padron();
         let mut region = vec![linea(
             vec![
                 frag("NÚMERO", 112.9, 226.3, t, 68.9),
@@ -4687,18 +4687,18 @@ mod pruebas_tablas_v045 {
                 }
                 _ => panic!("se esperaba Tabla"),
             },
-            _ => panic!("se esperaba Tabla para la región del registro de prueba"),
+            _ => panic!("se esperaba Tabla para la región del padrón"),
         }
     }
 
     #[test]
-    fn registro_expediente_143_145_no_se_parte_con_reparto_desigual() {
+    fn padron_expediente_143_145_no_se_parte_con_reparto_desigual() {
         // (v0.46, R1, p. 727) El mismo caso con reparto desigual:
         // «143 PSIQ» [677,4, 745,7] ×7 filas y «145 A» [690,3, 733,0]
         // ×23 (mismo centro 711,55, soportes 7/23): sin la fusión por
         // solape entre fuertes la columna se partía en 41,7+78,3.
         let t = 15.5;
-        let (_r, reglas, reglas_v, rellenos) = region_registro();
+        let (_r, reglas, reglas_v, rellenos) = region_padron();
         let mut region = vec![linea(
             vec![
                 frag("NÚMERO", 112.9, 226.3, t, 68.9),
@@ -4750,19 +4750,19 @@ mod pruebas_tablas_v045 {
                 }
                 _ => panic!("se esperaba Tabla"),
             },
-            _ => panic!("se esperaba Tabla para la región del registro de prueba"),
+            _ => panic!("se esperaba Tabla para la región del padrón"),
         }
     }
 
     #[test]
-    fn registro_fantasma_nombre_corto_se_fusiona() {
+    fn padron_fantasma_nombre_corto_se_fusiona() {
         // (v0.46, R2) El encabezado «NOMBRE» [396,1, 465] con los
         // datos más cortos de lo habitual (el nombre más largo termina
         // en 450,2; solape 78,5%) se fusiona con la columna de nombres:
         // con el 80% quedaba como columna fantasma y la rejilla salía
         // 48/123/184,4/258,9/120.
         let t = 15.5;
-        let (_r, reglas, reglas_v, rellenos) = region_registro();
+        let (_r, reglas, reglas_v, rellenos) = region_padron();
         let mut region = vec![linea(
             vec![
                 frag("NÚMERO", 112.9, 226.3, t, 68.9),
@@ -4804,7 +4804,7 @@ mod pruebas_tablas_v045 {
                 }
                 _ => panic!("se esperaba Tabla"),
             },
-            _ => panic!("se esperaba Tabla para la región del registro de prueba"),
+            _ => panic!("se esperaba Tabla para la región del padrón"),
         }
     }
 

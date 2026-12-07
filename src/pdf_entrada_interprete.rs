@@ -2033,9 +2033,18 @@ impl<'a> Interprete<'a> {
             angulo = 90.0;
             self.estado.ty = ty_v;
         }
+        // (v0.52, W1) Un fragmento de solo espacios es un espacio de
+        // palabra, no un fragmento vacío: los productores letra a
+        // letra (Skia/Chromium) dibujan cada espacio como su propio
+        // Tj, y descartarlo pegaba las palabras. Se conserva como un
+        // solo espacio (colapsar_espacios ya dejó uno); sin texto no
+        // hay fragmento.
         let mut texto = colapsar_espacios(&texto);
-        if texto.trim().is_empty() {
+        if texto.is_empty() {
             return;
+        }
+        if texto.trim().is_empty() {
+            texto = " ".to_string();
         }
         // (v0.45, WC) Recorte al texto visible: la x y el ancho
         // describen lo que se ve, no el relleno de espacios del
@@ -2146,7 +2155,7 @@ impl<'a> Interprete<'a> {
         // llegan; tampoco los huecos del texto justificado ni el
         // hueco entre rótulos de una figura (Fig 46.3 del Cosmos:
         // 32,4 pt entre «galaxias» y «Hoy día»), mientras que un
-        // salto real de columna (cierre del registro de prueba: 53,1 pt y
+        // salto real de columna (cierre del padrón: 53,1 pt y
         // 99,9 pt) supera el suelo.
         let umbral_hueco = umbral_hueco_columna(ancho_espacio, tam_fuente, th);
         let mut partidor = PartidorHuecos::nuevo(umbral_hueco);
@@ -2328,9 +2337,14 @@ impl<'a> Interprete<'a> {
         let piezas = partidor.cerrar(&texto);
         let mut emisiones: Vec<(String, f32, f32)> = Vec::new();
         if vertical || piezas.len() <= 1 {
+            // (v0.52, W1) Igual que en mostrar_texto: el fragmento de
+            // solo espacios es un espacio de palabra y se conserva.
             let mut texto = colapsar_espacios(&texto);
-            if texto.trim().is_empty() {
+            if texto.is_empty() {
                 return;
+            }
+            if texto.trim().is_empty() {
+                texto = " ".to_string();
             }
             // (v0.45, WC) Recorte al texto visible: la x y el ancho
             // describen lo que se ve, no el relleno de espacios del
@@ -2420,7 +2434,7 @@ impl<'a> Interprete<'a> {
 /// dos cuando mide como un salto de columna: al menos 3 anchos de
 /// espacio Y al menos 40 pt en absoluto. El productor (Excel) escribe
 /// cada renglón centrado como un solo array TJ con espacios de relleno
-/// entre los dos valores (el cierre del registro de prueba: 28 espacios entre las
+/// entre los dos valores (el cierre del padrón: 28 espacios entre las
 /// dos firmas); sin partirlo, la línea entera es un solo fragmento,
 /// `segmentos_de_linea` ve un segmento, la línea no es ancla y el
 /// bloque de dos columnas no se dispara nunca. Un espacio de palabra
@@ -2433,7 +2447,7 @@ impl<'a> Interprete<'a> {
 /// horizontal: en vertical el hueco es avance de renglón.
 fn umbral_hueco_columna(ancho_espacio: f32, tam_fuente: f32, th: f32) -> f32 {
     // Suelo absoluto de 40 pt: el menor salto real de columna medido
-    // (cargos del cierre del registro de prueba: 53,1 pt) supera 40 pt, y el mayor
+    // (cargos del cierre del padrón: 53,1 pt) supera 40 pt, y el mayor
     // hueco que no es salto (rótulos Fig 46.3: 32,4 pt) queda debajo.
     (3.0 * ancho_espacio / 1000.0 * tam_fuente * th).max(40.0)
 }
@@ -2490,7 +2504,7 @@ impl PartidorHuecos {
 /// Recorta un fragmento a su texto visible (v0.45, WC).
 ///
 /// Los productores de PDF rellenan los arrays TJ con espacios para
-/// posicionar el texto (el cierre del registro de prueba: 13 espacios antes de
+/// posicionar el texto (el cierre del padrón: 13 espacios antes de
 /// «LIC.» y 28 entre los dos nombres de cada firma). El fragmento
 /// salía con `x` en el inicio del relleno y el texto con los
 /// espacios dentro: dos líneas que comparten Tm (nombres y roles
@@ -2573,8 +2587,8 @@ mod pruebas_partidor_huecos {
 
     /// Regla (v0.49, W1): un hueco interior de espacios que mide como
     /// un salto de columna parte el fragmento en dos. Geometría real
-    /// del cierre del registro de prueba (nombres, y=602,2): «el primer apellido» termina en
-    /// tx=338,1 y «el segundo nombre» empieza en tx=438,0 (hueco 99,9 pt);
+    /// del cierre del padrón (nombres, y=602,2): «ROSALES» termina en
+    /// tx=338,1 y «GUSTAVO» empieza en tx=438,0 (hueco 99,9 pt);
     /// umbral 10,8 pt (3 espacios de Arial 12,9).
     #[test]
     fn hueco_de_columna_parte_en_dos() {
@@ -2583,20 +2597,20 @@ mod pruebas_partidor_huecos {
         texto.push_str("LIC. ");
         p.visible(&texto, 86.2);
         p.tras_visible(110.5);
-        texto.push_str("ANA MARÍA PÉREZ LÓPEZ");
+        texto.push_str("MARÍA DE LOURDES ZEA ROSALES");
         p.visible(&texto, 114.1);
         p.tras_visible(338.1);
         texto.push_str("                            ");
         p.visible(&texto, 438.0);
         p.tras_visible(501.5);
-        texto.push_str("JUAN CARLOS HERNÁNDEZ GÓMEZ");
+        texto.push_str("GUSTAVO ALFONSO RODRÍGUEZ MARTÍNEZ");
         p.tras_visible(718.9);
         let piezas = p.cerrar(&texto);
         assert_eq!(piezas.len(), 2, "piezas={:?}", piezas);
-        assert_eq!(&texto[..piezas[0].0], "LIC. ANA MARÍA PÉREZ LÓPEZ");
+        assert_eq!(&texto[..piezas[0].0], "LIC. MARÍA DE LOURDES ZEA ROSALES");
         assert!((piezas[0].1 - 86.2).abs() < 0.01, "ini izq {:?}", piezas[0]);
         assert!((piezas[0].2 - 338.1).abs() < 0.01, "fin izq {:?}", piezas[0]);
-        assert_eq!(texto[piezas[0].0..piezas[1].0].trim(), "JUAN CARLOS HERNÁNDEZ GÓMEZ");
+        assert_eq!(texto[piezas[0].0..piezas[1].0].trim(), "GUSTAVO ALFONSO RODRÍGUEZ MARTÍNEZ");
         assert!((piezas[1].1 - 438.0).abs() < 0.01, "ini der {:?}", piezas[1]);
         assert!((piezas[1].2 - 718.9).abs() < 0.01, "fin der {:?}", piezas[1]);
     }
@@ -2682,7 +2696,7 @@ mod pruebas_partidor_huecos {
 
     #[test]
     fn hueco_de_cargo_si_parte_con_suelo_40() {
-        // Cargos del cierre del registro de prueba: «ADMINISTRATIVA» termina en
+        // Cargos del cierre del padrón: «ADMINISTRATIVA» termina en
         // tx=379,3 y «SECRETARIO» empieza en tx=432,4 (hueco
         // 53,1 pt). Con el suelo de 40 pt sí se parte: es un salto
         // real de columna.
@@ -2701,7 +2715,7 @@ mod pruebas_partidor_huecos {
 
     #[test]
     fn umbral_hueco_columna_tiene_suelo_40() {
-        // Arial 12,9 (registro): 3 espacios son 10,8 pt < 40 pt, así
+        // Arial 12,9 (padrón): 3 espacios son 10,8 pt < 40 pt, así
         // que manda el suelo. Con fuente grande (60 pt) manda el
         // triple del espacio (59,9 pt).
         assert_eq!(umbral_hueco_columna(278.0, 12.9, 1.0), 40.0);
