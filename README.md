@@ -30,6 +30,19 @@ Versión actual: **0.49.0**. Licencia: **Apache License 2.0** (ver `LICENSE`).
   (binario aparte, `src/bin/vera_ojos.rs`) hace la misma comparación
   **por píxeles**, renderizando ambos documentos.
 
+## Ejemplo visual
+
+[EJEMPLO.html](EJEMPLO.html) muestra, página por página, un documento
+antes y después de la conversión: a la izquierda el PDF original y a la
+derecha el Word que genera Nwish. El documento es un ejemplo original
+de 2 páginas sobre el propio motor (encabezados, tabla, figura, listas),
+generado con el script `demo/generar-ejemplo.py` (la figura con
+`demo/generar-diagrama.py`); la página se regenera con
+`demo/construir-ejemplo-html.py` y **se actualiza con cada versión del
+motor, con el mismo documento original, para que se vea cómo mejora la
+conversión versión a versión**. Las imágenes van incrustadas en el HTML
+porque el repositorio no incluye binarios sueltos.
+
 ## Construir
 
 ```sh
@@ -147,6 +160,7 @@ credenciales de ningún servicio.
 
 - `TESTS.md` — resultados de pruebas anonimizados (v0.49): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
+- `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas, algoritmos, VERA, color, cifrado, límites).
 - `examples/` — sondas de texto para inspeccionar PDFs durante el
   desarrollo (`cargo run --example inspeccionar -- archivo.pdf`).
 
