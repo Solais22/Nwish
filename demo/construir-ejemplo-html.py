@@ -5,12 +5,20 @@ ejemplo visual de Nwish, con las imagenes EMBEBIDAS en base64.
 El push a GitHub por snapshot es solo texto UTF-8, sin binarios: por eso
 las imagenes van dentro del HTML. Mantener el total por debajo de ~3 MB.
 
+El documento original tiene 3 paginas; el Word convertido, renderizado
+con LibreOffice, sale en 5 paginas (las formas ancladas empujan el
+contenido). Los pares se arman POR CONTENIDO, no por numero de pagina:
+- Pagina 1 del original <-> pagina 1 del convertido.
+- Pagina 2 del original (formas y fotos) <-> paginas 3 (formas) y 4
+  (fotos) del convertido.
+- Pagina 3 del original <-> pagina 5 del convertido.
+
 Uso:
     python3 construir-ejemplo-html.py [version]
     (por defecto, version 0.49)
 
-Lee original-1.jpg, original-2.jpg, convertido-1.jpg y convertido-2.jpg
-del mismo directorio y escribe EJEMPLO.html.
+Lee original-1..3.jpg y convertido-1..5.jpg del mismo directorio y
+escribe EJEMPLO.html.
 """
 
 import base64
@@ -23,8 +31,11 @@ VERSION = sys.argv[1] if len(sys.argv) > 1 else "0.49"
 IMAGENES = {
     "orig1": "original-1.jpg",
     "orig2": "original-2.jpg",
+    "orig3": "original-3.jpg",
     "conv1": "convertido-1.jpg",
-    "conv2": "convertido-2.jpg",
+    "conv3": "convertido-3.jpg",
+    "conv4": "convertido-4.jpg",
+    "conv5": "convertido-5.jpg",
 }
 
 
@@ -73,22 +84,32 @@ def main():
 <h1>Nwish — Ejemplo visual: del PDF al Word</h1>
 <p><span class="insignia">v__VERSION__</span></p>
 <p>Este es el documento de ejemplo del repositorio: un PDF original de
-2 p&aacute;ginas, generado con un script (<code>demo/generar-ejemplo.py</code>),
+3 p&aacute;ginas, generado con un script (<code>demo/generar-ejemplo.py</code>),
 convertido con el motor Nwish a Word. Abajo, p&aacute;gina por p&aacute;gina,
 el <strong>antes</strong> (PDF original) y el <strong>despu&eacute;s</strong>
 (Word convertido con Nwish).</p>
 <p><strong>Esta p&aacute;gina se actualiza con cada versi&oacute;n del motor</strong>,
 con el mismo documento original, para que se vea c&oacute;mo mejora la
 conversi&oacute;n versi&oacute;n a versi&oacute;n.</p>
+<p>El Word convertido, renderizado con LibreOffice, sale en 5 p&aacute;ginas
+(las formas ancladas empujan el contenido), asi que los pares se arman
+<strong>por contenido</strong>, no por n&uacute;mero de p&aacute;gina.</p>
 <div class="nota">
-<strong>Medici&oacute;n v__VERSION__:</strong> 502 palabras en el original,
-501 en el render del convertido; 1 tabla (6 filas &times; 4 columnas,
-las 24 celdas exactas); 1 figura (diagrama del flujo); similitud visual
-media 98,8% seg&uacute;n el reporte del motor. Defecto honesto a la vista:
-el pie de la figura (&laquo;Figura 1&hellip;&raquo;) queda cortado al pie de
-la p&aacute;gina 1 en el convertido — el motor lo trat&oacute; como nota al
-pie y lo ancl&oacute; en una caja que se sale de la p&aacute;gina. Se
-arregla en el c&oacute;digo del motor, no retocando el documento.
+<strong>Medici&oacute;n v__VERSION__:</strong> 738 palabras en el original,
+738 en el render del convertido (100%); 1 tabla de datos (6 filas &times;
+4 columnas, las 24 celdas exactas); 3 im&aacute;genes (diagrama y las dos
+fotos, con sus medidas originales); similitud visual media 99,3% seg&uacute;n
+el reporte del motor. Aciertos: el pie de la Figura 1 sale completo; las
+dos fotos quedan en su sitio, una al lado de la otra, con su tama&ntilde;o
+original. Defectos honestos a la vista: (1) la tabla de las fotos se
+degrada a texto y los pies y p&aacute;rrafos de las dos columnas se
+entremezclan l&iacute;nea por l&iacute;nea; (2) las formas salen partidas:
+el rect&aacute;ngulo como dos im&aacute;genes (relleno y borde por separado),
+la elipse duplicada (relleno y borde como dos formas), la l&iacute;nea roja
+se pierde y el texto del cuadro de texto queda fuera de la caja;
+(3) el p&aacute;rrafo de introducci&oacute;n de &laquo;Im&aacute;genes&raquo;
+se parte con un hueco en medio. Todo se arregla en el c&oacute;digo del
+motor, no retocando el documento.
 </div>
 <div class="pagina">
 <h2>P&aacute;gina 1</h2>
@@ -98,28 +119,53 @@ arregla en el c&oacute;digo del motor, no retocando el documento.
 <img src="data:image/jpeg;base64,__ORIG1__" alt="Página 1 del PDF original">
 </figure>
 <figure>
-<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido (Nwish v__VERSION__)</span></figcaption>
+<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido (Nwish v__VERSION__), p&aacute;g. 1</span></figcaption>
 <img src="data:image/jpeg;base64,__CONV1__" alt="Página 1 del Word convertido">
 </figure>
 </div>
 </div>
 <div class="pagina">
-<h2>P&aacute;gina 2</h2>
+<h2>P&aacute;gina 2 — formas y fotos</h2>
 <div class="par">
 <figure>
-<figcaption><span class="etiqueta-original">ANTES — PDF original</span></figcaption>
+<figcaption><span class="etiqueta-original">ANTES — PDF original, p&aacute;g. 2</span></figcaption>
 <img src="data:image/jpeg;base64,__ORIG2__" alt="Página 2 del PDF original">
 </figure>
 <figure>
-<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido (Nwish v__VERSION__)</span></figcaption>
-<img src="data:image/jpeg;base64,__CONV2__" alt="Página 2 del Word convertido">
+<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido, p&aacute;g. 3 (formas)</span></figcaption>
+<img src="data:image/jpeg;base64,__CONV3__" alt="Formas en el Word convertido">
+</figure>
+</div>
+<div class="par" style="margin-top:16px">
+<figure>
+<figcaption><span class="etiqueta-original">ANTES — PDF original, p&aacute;g. 2 (fotos)</span></figcaption>
+<img src="data:image/jpeg;base64,__ORIG2__" alt="Fotos en el PDF original">
+</figure>
+<figure>
+<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido, p&aacute;g. 4 (fotos)</span></figcaption>
+<img src="data:image/jpeg;base64,__CONV4__" alt="Fotos en el Word convertido">
+</figure>
+</div>
+</div>
+<div class="pagina">
+<h2>P&aacute;gina 3</h2>
+<div class="par">
+<figure>
+<figcaption><span class="etiqueta-original">ANTES — PDF original</span></figcaption>
+<img src="data:image/jpeg;base64,__ORIG3__" alt="Página 3 del PDF original">
+</figure>
+<figure>
+<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido (Nwish v__VERSION__), p&aacute;g. 5</span></figcaption>
+<img src="data:image/jpeg;base64,__CONV5__" alt="Página 5 del Word convertido">
 </figure>
 </div>
 </div>
 <footer>
 Documento original: <code>demo/generar-ejemplo.py</code> (con
-<code>demo/generar-diagrama.py</code> para la figura). Contenido 100%
-original, sin datos personales ni material con copyright.
+<code>demo/generar-diagrama.py</code> para la figura; las dos fotos son
+del autor y van en la carpeta <code>fotos/</code> junto al script, no
+forman parte del repositorio). Contenido 100% original, sin datos
+personales ni material con copyright.
 </footer>
 </body>
 </html>
@@ -128,8 +174,11 @@ original, sin datos personales ni material con copyright.
         html.replace("__VERSION__", VERSION)
         .replace("__ORIG1__", datos["orig1"])
         .replace("__ORIG2__", datos["orig2"])
+        .replace("__ORIG3__", datos["orig3"])
         .replace("__CONV1__", datos["conv1"])
-        .replace("__CONV2__", datos["conv2"])
+        .replace("__CONV3__", datos["conv3"])
+        .replace("__CONV4__", datos["conv4"])
+        .replace("__CONV5__", datos["conv5"])
     )
     salida = os.path.join(AQUI, "EJEMPLO.html")
     with open(salida, "w", encoding="utf-8") as f:

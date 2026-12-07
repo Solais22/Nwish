@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 """Generador del documento de ejemplo visual para el repositorio de Nwish.
 
-Crea un documento original en español (2 paginas A4) sobre el propio motor
+Crea un documento original en español (3 paginas A4) sobre el propio motor
 Nwish, con encabezados, negritas y cursivas, una tabla real, una figura
-(diagrama del flujo PDF -> Word, generado con generar-diagrama.py), una
-lista numerada y una lista con vinetas.
+(diagrama del flujo PDF -> Word, generado con generar-diagrama.py), cuatro
+formas vectoriales (rectangulo, elipse, linea y cuadro de texto) y dos
+fotografias reales de un atardecer en la playa, una en vertical y otra en
+horizontal, colocadas una al lado de la otra con su pie y su texto
+acomodado junto a ellas. Las fotos son del autor y van en la carpeta
+fotos/ junto al script (no forman parte del repositorio publico: ahi el
+script avisa que faltan y explica como ponerlas).
+
+Las formas se agregan con XML DrawingML crudo (wps:wsp con prstGeom),
+porque python-docx no trae autoformas directas. LibreOffice las
+convierte a formas vectoriales en el PDF.
 
 Salida: nwish-ejemplo.docx y, con LibreOffice, nwish-ejemplo.pdf
 (el PDF es el ORIGINAL que luego convierte el motor).
@@ -24,15 +33,26 @@ import sys
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
-from docx.oxml import OxmlElement
+from docx.oxml import OxmlElement, parse_xml
 from docx.shared import Cm, Pt, RGBColor
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 DIAGRAMA = os.path.join(AQUI, "diagrama-flujo.png")
+FOTOS_DIR = os.path.join(AQUI, "fotos")
+FOTO_VERTICAL = os.path.join(FOTOS_DIR, "foto-playa-vertical.jpg")
+FOTO_HORIZONTAL = os.path.join(FOTOS_DIR, "foto-playa-horizontal.jpg")
 DOCX = os.path.join(AQUI, "nwish-ejemplo.docx")
 PDF = os.path.join(AQUI, "nwish-ejemplo.pdf")
 
 AZUL = RGBColor(0x1F, 0x38, 0x64)
+
+# Espacios de nombres para el XML DrawingML de las formas.
+NS_FORMAS = (
+    'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+    'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+    'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"'
+)
 
 
 def reiniciar_numeracion(doc, parrafo):
@@ -111,14 +131,120 @@ def parrafo(doc, texto, estilo=None, negritas=(), cursivas=(), tamano=None,
     return p
 
 
+def agregar_forma(doc, docpr_id, nombre, prst, cx, cy, relleno=None,
+                  borde="1F3864", ancho_linea=19050, texto=None):
+    """Agrega una forma vectorial (DrawingML wps:wsp) en su propio parrafo
+    centrado. `cx`/`cy` en EMU (1 cm = 360000). `relleno=None` = sin relleno.
+    `texto` pone texto dentro de la forma (cuadro de texto)."""
+    if relleno is None:
+        relleno_xml = "<a:noFill/>"
+    else:
+        relleno_xml = f'<a:solidFill><a:srgbClr val="{relleno}"/></a:solidFill>'
+    txbx_xml = ""
+    cnv_extra = ""
+    if texto is not None:
+        cnv_extra = ' txBox="1"'
+        txbx_xml = (
+            "<wps:txbx><w:txbxContent>"
+            "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr>"
+            "<w:r><w:rPr><w:sz w:val=\"22\"/><w:color w:val=\"1F3864\"/>"
+            "<w:b/></w:rPr>"
+            f"<w:t>{texto}</w:t></w:r></w:p>"
+            "</w:txbxContent></wps:txbx>"
+        )
+    xml = (
+        f"<w:p {NS_FORMAS}>"
+        "<w:pPr><w:jc w:val=\"center\"/></w:pPr>"
+        "<w:r><w:drawing>"
+        f"<wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">"
+        f"<wp:extent cx=\"{cx}\" cy=\"{cy}\"/>"
+        "<wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>"
+        f"<wp:docPr id=\"{docpr_id}\" name=\"{nombre}\"/>"
+        "<wp:cNvGraphicFramePr/>"
+        "<a:graphic><a:graphicData "
+        "uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\">"
+        "<wps:wsp>"
+        f"<wps:cNvSpPr{cnv_extra}/>"
+        "<wps:spPr>"
+        f"<a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>"
+        f"<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>"
+        f"{relleno_xml}"
+        f"<a:ln w=\"{ancho_linea}\"><a:solidFill>"
+        f"<a:srgbClr val=\"{borde}\"/></a:solidFill></a:ln>"
+        "</wps:spPr>"
+        "<wps:style>"
+        "<a:lnRef idx=\"2\"><a:schemeClr val=\"accent1\"/></a:lnRef>"
+        "<a:fillRef idx=\"1\"><a:schemeClr val=\"accent1\"/></a:fillRef>"
+        "<a:effectRef idx=\"0\"><a:schemeClr val=\"accent1\"/></a:effectRef>"
+        "<a:fontRef idx=\"minor\"><a:schemeClr val=\"tx1\"/></a:fontRef>"
+        "</wps:style>"
+        f"{txbx_xml}"
+        "</wps:wsp>"
+        "</a:graphicData></a:graphic>"
+        "</wp:inline>"
+        "</w:drawing></w:r>"
+        "</w:p>"
+    )
+    # NO usar body.append: el sectPr es el ultimo hijo del cuerpo y todo
+    # lo anadido despues de el queda fuera de la seccion (LibreOffice lo
+    # renderiza al final del documento). Se crea un parrafo vacio en el
+    # sitio correcto y se sustituye por el parrafo de la forma.
+    hueco = doc.add_paragraph()
+    hueco._p.addprevious(parse_xml(xml))
+    hueco._element.getparent().remove(hueco._element)
+
+
+def celda_foto(celda, ruta_foto, ancho_cm, pie, texto):
+    """Llena una celda de la tabla de fotos: la foto, su pie y un
+    parrafo de texto junto a ella. La foto se usa tal cual, solo se
+    le ajusta el tamano para que quepa."""
+    from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
+    celda.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
+    p = celda.paragraphs[0]
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p.paragraph_format.space_after = Pt(4)
+    p.add_run().add_picture(ruta_foto, width=Cm(ancho_cm))
+    pie_p = celda.add_paragraph(pie, style="Caption")
+    pie_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    pie_p.paragraph_format.space_after = Pt(4)
+    for run in pie_p.runs:
+        run.font.size = Pt(10)
+    txt_p = celda.add_paragraph()
+    txt_p.paragraph_format.space_after = Pt(2)
+    for palabra in texto.split(" "):
+        run = txt_p.add_run(palabra + " ")
+        run.font.size = Pt(10)
+
+
+def tabla_sin_bordes(tabla):
+    """Quita los bordes visibles de una tabla (queda como maquetacion)."""
+    tblPr = tabla._tbl.tblPr
+    bordes = OxmlElement("w:tblBorders")
+    for nombre in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        el = OxmlElement(f"w:{nombre}")
+        el.set(qn("w:val"), "none")
+        el.set(qn("w:sz"), "0")
+        el.set(qn("w:space"), "0")
+        el.set(qn("w:color"), "auto")
+        bordes.append(el)
+    tblPr.append(bordes)
+
+
 def main():
     if not os.path.exists(DIAGRAMA):
         print("Falta el diagrama; corre primero generar-diagrama.py")
         sys.exit(1)
+    for ruta, nombre in ((FOTO_VERTICAL, "foto-playa-vertical.jpg"),
+                         (FOTO_HORIZONTAL, "foto-playa-horizontal.jpg")):
+        if not os.path.exists(ruta):
+            print(f"Falta la foto {nombre} en la carpeta fotos/ junto al "
+                  "script. Son fotografias del autor y no forman parte "
+                  "del repositorio: ponlas ahi para regenerar el ejemplo.")
+            sys.exit(1)
 
     doc = Document()
 
-    # --- Pagina A4, margenes estrechos para que quepa en 2 paginas ---
+    # --- Pagina A4, margenes estrechos ---
     seccion = doc.sections[0]
     seccion.page_width = Cm(21.0)
     seccion.page_height = Cm(29.7)
@@ -217,6 +343,68 @@ def main():
                             style="Caption")
     pie.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
+    doc.add_heading("Formas", level=2)
+    parrafo(
+        doc,
+        "El motor también convierte formas vectoriales: las dibuja de nuevo "
+        "en el Word con su posición, su tamaño y su color. Este documento "
+        "trae cuatro: un rectángulo, una elipse, una línea y un cuadro de "
+        "texto.",
+        negritas=("formas", "cuatro"),
+    )
+    # 1 cm = 360000 EMU.
+    agregar_forma(doc, 10, "Rectángulo azul", "rect",
+                  8 * 360000, 3 * 360000, relleno="2E75B6", borde="1F3864")
+    agregar_forma(doc, 11, "Elipse verde", "ellipse",
+                  5 * 360000, 3 * 360000, relleno="70AD47", borde="385723")
+    agregar_forma(doc, 12, "Línea roja", "line",
+                  12 * 360000, 36000, relleno=None, borde="C00000",
+                  ancho_linea=28575)
+    agregar_forma(doc, 13, "Cuadro de texto", "rect",
+                  12 * 360000, int(2.5 * 360000), relleno=None,
+                  borde="1F3864", ancho_linea=12700,
+                  texto="Texto dentro de un cuadro de texto: las formas "
+                        "también llevan palabras.")
+    parrafo(
+        doc,
+        "Las cuatro formas son vectores, no imágenes: se pueden mover y "
+        "cambiar de tamaño en el Word sin perder calidad.",
+        negritas=("vectores",),
+    )
+
+    doc.add_heading("Imágenes", level=2)
+    parrafo(
+        doc,
+        "Además de las formas, el documento trae dos fotografías reales de "
+        "un atardecer en la playa, una en vertical y otra en horizontal, "
+        "colocadas una al lado de la otra con su pie y su texto acomodado "
+        "junto a ellas. El motor las traslada al Word como imágenes, con su "
+        "tamaño, su posición y el texto junto a cada una.",
+        negritas=("fotografías", "al lado"),
+    )
+    # Las dos fotos a la misma altura (7,5 cm): la vertical mide 5,0 cm de
+    # ancho y la horizontal 11,3 cm. Van en una tabla sin bordes, una en
+    # cada columna, cada una con su pie y su párrafo al lado.
+    tabla_fotos = doc.add_table(rows=1, cols=2)
+    tabla_fotos.autofit = False
+    tabla_fotos.columns[0].width = Cm(5.5)
+    tabla_fotos.columns[1].width = Cm(11.5)
+    tabla_sin_bordes(tabla_fotos)
+    celda_foto(
+        tabla_fotos.cell(0, 0), FOTO_VERTICAL, 5.0,
+        "Figura 2. Atardecer en la playa: el sol entre las nubes.",
+        "La primera foto se tomó en vertical: el tronco en primer plano "
+        "guía la vista hacia el sol, que se asoma entre las nubes. El mar "
+        "y la arena ocupan la mitad baja de la imagen.",
+    )
+    celda_foto(
+        tabla_fotos.cell(0, 1), FOTO_HORIZONTAL, 11.3,
+        "Figura 3. Tronco retorcido en la arena al atardecer.",
+        "La segunda foto se tomó en horizontal: el tronco retorcido ocupa "
+        "la izquierda y el sol bajo se refleja en el mar. El motor coloca "
+        "cada foto con su pie y su texto al lado.",
+    )
+
     doc.add_heading("Por qué importa", level=2)
     parrafo(
         doc,
@@ -251,7 +439,8 @@ def main():
         "repositorio. Los pasos son:",
     )
     repro = [
-        "Generar el documento original con el script generar-ejemplo.py.",
+        "Generar el diagrama con generar-diagrama.py, poner las dos fotos "
+        "en la carpeta fotos/ y generar el documento con generar-ejemplo.py.",
         "Convertirlo con el motor: nwish pdf-a-word nwish-ejemplo.pdf "
         "nwish-ejemplo.docx.",
         "Abrir el .docx resultante y compararlo con el PDF original, "
@@ -267,14 +456,16 @@ def main():
     parrafo(
         doc,
         "El resultado debe verse como el original: mismo texto, misma "
-        "tabla, misma figura y mismas listas. Si algo no coincide, es un "
-        "defecto del motor y se arregla en el código, nunca retocando el "
-        "documento a mano.",
+        "tabla, misma figura, mismas imágenes, mismas formas y mismas "
+        "listas. Si algo no coincide, es un defecto del motor y se arregla "
+        "en el código, nunca retocando el documento a mano.",
         negritas=("nunca",),
     )
 
     doc.save(DOCX)
     print("DOCX guardado:", DOCX)
+    print("Conteo: párrafos=%d tablas=%d imágenes=%d formas=%d" % (
+        len(doc.paragraphs), len(doc.tables), len(doc.inline_shapes), 4))
 
     # --- PDF original con LibreOffice (capa de texto real) ---
     res = subprocess.run(

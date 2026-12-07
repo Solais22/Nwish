@@ -2,7 +2,7 @@
 
 ![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.49](demo/antes-despues.svg)
 
-**Qué muestra la comparación (v0.49, documento de ejemplo de 2 páginas):** el Word trae 501 de 502 palabras (99,8%), la tabla completa (6 filas × 4 columnas, 24 celdas exactas), la figura completa, y los títulos, negritas, cursivas y listas iguales al original. Similitud visual reportada por el motor: 98,8%. Detalle por pulir: el pie de la figura se corta al final de la página 1 (ver [EJEMPLO.html](EJEMPLO.html)).
+**Qué muestra la comparación (v0.49, documento de ejemplo de 3 páginas):** el Word trae las 738 palabras (100%), la tabla completa (6 filas × 4 columnas, 24 celdas exactas), la figura y las dos fotos en su sitio, con su tamaño original. Similitud visual reportada por el motor: 99,3%. Por pulir: la tabla de las fotos se degrada y su texto se entremezcla; las formas salen partidas y la línea roja se pierde (ver [EJEMPLO.html](EJEMPLO.html)).
 
 Nwish es el motor de conversión de documentos de [Amaranto](https://github.com/Solais22/amaranto):
 convierte PDF a Word (`.docx`) y Word (`.docx`) a PDF, **sin internet, sin
@@ -39,13 +39,19 @@ Versión actual: **0.49.0**. Licencia: **Apache License 2.0** (ver `LICENSE`).
 [EJEMPLO.html](EJEMPLO.html) muestra, página por página, un documento
 antes y después de la conversión: a la izquierda el PDF original y a la
 derecha el Word que genera Nwish. El documento es un ejemplo original
-de 2 páginas sobre el propio motor (encabezados, tabla, figura, listas),
-generado con el script `demo/generar-ejemplo.py` (la figura con
-`demo/generar-diagrama.py`); la página se regenera con
-`demo/construir-ejemplo-html.py` y **se actualiza con cada versión del
-motor, con el mismo documento original, para que se vea cómo mejora la
-conversión versión a versión**. Las imágenes van incrustadas en el HTML
-porque el repositorio no incluye binarios sueltos.
+de 3 páginas sobre el propio motor (encabezados, tabla, figura, cuatro
+formas vectoriales, dos fotografías reales del autor — un atardecer en
+la playa en vertical y otro en horizontal, una al lado de la otra — y
+listas), generado con el script `demo/generar-ejemplo.py` (la figura con
+`demo/generar-diagrama.py`; las dos fotos van en la carpeta `fotos/`
+junto al script y no forman parte del repositorio); la página se
+regenera con `demo/construir-ejemplo-html.py` y **se actualiza con cada
+versión del motor, con el mismo documento original, para que se vea cómo
+mejora la conversión versión a versión**. Las imágenes van incrustadas en
+el HTML porque el repositorio no incluye binarios sueltos. El Word
+convertido, renderizado con LibreOffice, sale en 5 páginas (las formas
+ancladas empujan el contenido), así que los pares de la página se arman
+por contenido, no por número de página.
 
 ## Construir
 
