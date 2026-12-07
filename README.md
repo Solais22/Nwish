@@ -10,7 +10,7 @@ servidor y sin ningún SDK rentado**. Todo el código —lectura de PDF y de
 `.docx`, reconstrucción de líneas, párrafos y tablas, diseño y paginación,
 escritura de PDF y de `.docx`— está escrito en Rust en este repositorio.
 
-Versión actual: **0.50.0**. Licencia: **Apache License 2.0** (ver `LICENSE`).
+Versión actual: **0.51.0**. Licencia: **Apache License 2.0** (ver `LICENSE`).
 
 ## Qué hace
 
@@ -52,6 +52,16 @@ el HTML porque el repositorio no incluye binarios sueltos. El Word
 convertido, renderizado con LibreOffice, sale en 5 páginas (las formas
 ancladas empujan el contenido), así que los pares de la página se arman
 por contenido, no por número de página.
+
+## App Android (v0.51)
+
+En `android/` está la app de Nwish para Android (Kotlin + Jetpack Compose, estilo de
+vidrio de Amaranto). Elige un PDF, lo convierte a Word en el teléfono y muestra una
+miniatura de la hoja que se va armando. El motor Rust se compila como biblioteca
+nativa (`libnwish.so`, característica `android`) y se llama por JNI
+(`src/android.rs`). Amaranto le puede pedir conversiones con la acción
+`com.solais22.nwish.action.PDF_A_WORD`; solo las apps firmadas con la misma clave
+pueden llamarla. El APK lo compila y publica `.github/workflows/android.yml`.
 
 ## Construir
 
@@ -190,6 +200,8 @@ en `TESTS.md`.
 | `src/vera.rs`, `src/vera_ojos.rs` | Verificación estructural por referencia y ajuste (VERA) |
 | `src/modelo.rs`, `src/documento_logico.rs` | Modelo de documento compartido |
 | `src/registro_logs.rs` | Registro de conversión y códigos de error (E001–E006…) |
+| `src/progreso.rs` | Aviso de progreso por etapa y por página (miniatura de la app) |
+| `src/android.rs` | Puente JNI para la app Android (característica `android`) |
 | `src/bin/nwish.rs` | CLI |
 | `src/bin/vera_ojos.rs` | CLI de verificación visual por píxeles |
 

@@ -1,9 +1,16 @@
 [package]
 name = "nwish"
-version = "0.50.0"
+version = "0.51.0"
 edition = "2021"
 description = "Nwish: motor offline de conversión Word (.docx) a PDF y PDF a Word para Amaranto, en Rust"
 license = "Apache-2.0"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# Puente JNI para la app Android (v0.50).
+android = ["dep:jni"]
 
 [[bin]]
 name = "nwish"
@@ -37,6 +44,8 @@ brotli-decompressor = "4"
 jpeg-decoder = "0.3"
 sha2 = "0.11.3"
 aes = "=0.8.4"
+# Puente JNI (solo con la característica `android`).
+jni = { version = "0.21", optional = true }
 
 [profile.release]
 opt-level = 2

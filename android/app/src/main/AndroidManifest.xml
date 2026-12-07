@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Solo apps firmadas con la misma clave que Nwish (Amaranto) pueden pedir conversiones. -->
+    <permission
+        android:name="com.solais22.nwish.permission.CONVERTIR"
+        android:protectionLevel="signature" />
+
+    <!-- Android 11 o más: para saber si Amaranto y el módulo OCR están instalados. -->
+    <queries>
+        <package android:name="com.amaranto.app" />
+        <package android:name="com.solais22.nwishocr" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.Nwish">
+
+        <!-- Versión del contrato entre apps: Amaranto la lee sin abrir Nwish. -->
+        <meta-data
+            android:name="com.solais22.nwish.PROTOCOLO"
+            android:value="1" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".ConvertirActivity"
+            android:exported="true"
+            android:permission="com.solais22.nwish.permission.CONVERTIR">
+            <intent-filter>
+                <action android:name="com.solais22.nwish.action.PDF_A_WORD" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+        </activity>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.archivos"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/rutas_archivos" />
+        </provider>
+    </application>
+</manifest>

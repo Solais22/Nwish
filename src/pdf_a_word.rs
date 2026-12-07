@@ -1053,6 +1053,7 @@ fn convertir_pdf_a_word_interno(
     // de lectura, reconstrucción, comparador y verificación salen de
     // aquí (valores por defecto = comportamiento de v0.41). En v0.43
     // la Config la trae quien llama (el modo de salida vive en ella).
+    config.progreso.etapa(crate::progreso::Etapa::Leyendo, 0);
     let pdf = crate::pdf_entrada::leer_pdf_con_contrasena(bytes, contrasena, config)?;
     let mut reporte = ReporteConversion {
         // Páginas totales del PDF (en un cifrado sin contraseña las
@@ -1506,6 +1507,9 @@ fn convertir_pdf_a_word_interno(
         reporte.comparador_resumen =
             "VERA: modo limpio, sin ajuste geométrico".to_string();
     }
+    config
+        .progreso
+        .etapa(crate::progreso::Etapa::Escribiendo, pdf.paginas_totales as u32);
     let docx = escribir_docx(&doc).map_err(|e| {
         // (v0.34) Fallo al escribir el Word: siempre E010 (el archivo
         // de entrada ya se leyó bien; lo que falló es la escritura
@@ -1656,6 +1660,9 @@ fn convertir_pdf_a_word_interno(
             reporte.caracteres_saneados
         ));
     }
+    config
+        .progreso
+        .etapa(crate::progreso::Etapa::Listo, reporte.paginas as u32);
     Ok((docx, reporte))
 }
 

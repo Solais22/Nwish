@@ -197,6 +197,9 @@ pub struct Config {
     /// estilos reales de Word. Viaja en la `Config` por todo el
     /// pipeline (reconstrucción, VERA, escritor vía `DocumentoSalida`).
     pub modo: ModoSalida,
+    /// Observador del progreso (v0.50): recibe un aviso por etapa y por
+    /// página armada. Sin observador no cambia nada.
+    pub progreso: crate::progreso::Observador,
 }
 
 impl Default for Config {
@@ -234,6 +237,7 @@ impl Default for Config {
             agrupar_linea_tol_pt: 2.5,
             agrupar_columna_tol_pt: 4.0,
             modo: ModoSalida::Fiel,
+            progreso: crate::progreso::Observador::default(),
         }
     }
 }
