@@ -1,6 +1,6 @@
-# TESTS.md — Resultados de pruebas, v0.51 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.52 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.51.0** (2026-12-06), variante pública
+Análisis de pruebas de Nwish **v0.52.0** (2026-12-07), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
@@ -12,13 +12,13 @@ los nombres de archivo del árbol.
 cargo test --release
 ```
 
-**548 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
+**570 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
 árbol público fusionado con Android (variante sin OCR). La fusión
 Android sumó 3 pruebas de `src/progreso.rs` (avisos de progreso por
-etapa y por página) a las 545 de la v0.51 sin fusionar; las 4 pruebas
+etapa y por página) a las 567 de la v0.52 sin fusionar; las 4 pruebas
 de `src/android.rs` (puente JNI) solo corren con la característica
 `android` (`cargo test --release --lib --features android`, la que usa
-la CI): **552 de biblioteca en esa configuración, 0 fallos**. Las cifras de palabras
+la CI): **574 de biblioteca en esa configuración, 0 fallos**. Las cifras de palabras
 son el conteo del motor; el `.docx` generado puede contar distinto
 porque Word une corridas sin separador al contar.
 
@@ -26,9 +26,9 @@ Los tests que necesitan un documento concreto leen la variable
 `NWISH_PDF_PRUEBA` (ver `src/lib.rs`); sin ella, esos tests no se ejecutan
 contra un documento y la suite corre con los tests que no lo necesitan.
 
-Los fixtures de cifrado AES-256/RC4 van incrustados como arrays de bytes
-en `src/fixtures_aes256.rs` (sintéticos, generados con qpdf) y sus tests
-corren en un clon fresco. Los 8 tests de color CMYK leen sus JPEG de
+Los fixtures de cifrado AES-256/RC4 se leen de `prueba/fixtures-aes256/`
+(PDF sintéticos generados con qpdf) y sus tests corren en un clon
+fresco. Los 8 tests de color CMYK leen sus JPEG de
 `prueba/fixtures-cmyk/` y se saltan si no están (esas imágenes se
 extrajeron de un documento de prueba y no forman parte del repositorio).
 
@@ -36,18 +36,19 @@ extrajeron de un documento de prueba y no forman parte del repositorio).
 
 | Corpus | Limpio | Avisos | Falla |
 |---|---|---|---|
-| Muestra de 310 PDFs | 92 | 150 | 68 |
+| Muestra de 310 PDFs | 92 | 149 | 69 |
 | Colección pequeña de 41 PDFs | 16 | 25 | 0 |
 
-La variante pública v0.51 no se volvió a medir sobre el corpus: en PDFs
-con capa de texto se comporta como la v0.50 (mismo código, sin OCR);
-las páginas escaneadas salen como imagen, sin texto editable. Sin
-cambios de clase entre v0.50 y v0.51 (medido en la variante con OCR:
-92/150/68 y 16/25/0). La puerta que manda es que
+La variante pública v0.52 no se volvió a medir sobre el corpus: en PDFs
+con capa de texto se comporta como la variante con OCR (mismo código,
+sin OCR); las páginas escaneadas salen como imagen, sin texto editable.
+Sin cambios de clase entre v0.51 y v0.52 (medido en la variante con OCR:
+92/149/69 y 16/25/0; los 2 aparentes son timeouts de pared que al
+re-correrse sueltos vuelven a su clase base). La puerta que manda es que
 ninguna corrección mejore un documento y empeore otro: cada arreglo se
 mide en los 4 documentos de control y se rechaza si regresa alguno.
 
-## Documentos de control (v0.51, variante pública)
+## Documentos de control (v0.52, variante pública)
 
 | Documento | Palabras | Tablas | Imágenes | Páginas (LibreOffice) |
 |---|---|---|---|---|
@@ -76,11 +77,16 @@ PDF protegidos con **AES-256** (revisiones 5 y 6) y RC4 se abren con la
 contraseña. Sin contraseña, o con una incorrecta, la conversión se niega
 con el error **E006** y el código de salida no es 0.
 
-## Límites conocidos (v0.51, variante pública)
+## Límites conocidos (v0.52, variante pública)
 
 - Las páginas escaneadas sin capa de texto salen como imagen, sin
   texto editable: la variante pública no incluye Nwish OCR (pieza
   privada aparte).
+- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.52 restaura
+  los espacios y agrupa los dibujos densos en una sola imagen; las
+  pantallas de teléfono de la primera página de ese PDF siguen rotas
+  (la regla de celdas se las come antes del agrupamiento: residual
+  para la siguiente iteración).
 - Las fotos que van fuera de las celdas de una tabla siguen sin
   colocarse dentro de ella; un segundo párrafo dentro de un cuadro de
   texto puede salir con estilo de título.

@@ -16,7 +16,7 @@ android {
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
         versionCode = 51
-        versionName = "0.51.0"
+        versionName = "0.52.0"
     }
 
     compileOptions {
