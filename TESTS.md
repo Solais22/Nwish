@@ -12,13 +12,8 @@ los nombres de archivo del árbol.
 cargo test --release
 ```
 
-**570 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
-árbol público fusionado con Android (variante sin OCR). La fusión
-Android sumó 3 pruebas de `src/progreso.rs` (avisos de progreso por
-etapa y por página) a las 567 de la v0.52 sin fusionar; las 4 pruebas
-de `src/android.rs` (puente JNI) solo corren con la característica
-`android` (`cargo test --release --lib --features android`, la que usa
-la CI): **574 de biblioteca en esa configuración, 0 fallos**. Las cifras de palabras
+**567 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
+árbol público (variante sin OCR y sin la aplicación móvil). Las cifras de palabras
 son el conteo del motor; el `.docx` generado puede contar distinto
 porque Word une corridas sin separador al contar.
 
@@ -27,10 +22,14 @@ Los tests que necesitan un documento concreto leen la variable
 contra un documento y la suite corre con los tests que no lo necesitan.
 
 Los fixtures de cifrado AES-256/RC4 se leen de `prueba/fixtures-aes256/`
-(PDF sintéticos generados con qpdf) y sus tests corren en un clon
-fresco. Los 8 tests de color CMYK leen sus JPEG de
-`prueba/fixtures-cmyk/` y se saltan si no están (esas imágenes se
-extrajeron de un documento de prueba y no forman parte del repositorio).
+(PDF sintéticos generados con qpdf) mediante `include_bytes!` en tiempo
+de compilación de las pruebas: sin esos PDF, `cargo test` no compila;
+`cargo build` sí. Los PDF no forman parte del repositorio (el push no
+admite binarios); se generan con `prueba/fixtures-aes256/generar_fixtures.sh`,
+y el zip público sí los trae. Los 8 tests de color CMYK leen sus JPEG de
+`prueba/fixtures-cmyk/` también con `include_bytes!`: sin esas imágenes,
+`cargo test` tampoco compila (esas imágenes se extrajeron de un
+documento de prueba y no forman parte del repositorio).
 
 ## Corpus de regresión
 

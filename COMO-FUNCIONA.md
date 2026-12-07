@@ -213,7 +213,7 @@ sí lo es, y eso se escribe aquí.
 | `hayro-ccitt` | 0.5 | Fax CCITT (G3/G4) |
 | `hayro-jbig2` | 0.4 | JBIG2 |
 | `flate2` | 1 | Descompresión zlib/flate |
-| `brotli-decompressor` | 4 | Descompresión Brotli en Rust puro (antes se cargaba una `.so` del sistema, que en Android casi seguro falla) |
+| `brotli-decompressor` | 4 | Descompresión Brotli en Rust puro (antes se cargaba una `.so` del sistema, que en móviles casi seguro falla) |
 | `sha2` | 0.11.3 | SHA-256 (cifrado AES-256) |
 | `aes` | 0.8.4 | AES (cifrado AES-256) |
 

@@ -96,20 +96,21 @@ conversi&oacute;n versi&oacute;n a versi&oacute;n.</p>
 <strong>por contenido</strong>, no por n&uacute;mero de p&aacute;gina.</p>
 <div class="nota">
 <strong>Medici&oacute;n v__VERSION__:</strong> 738 palabras en el original,
-738 en el render del convertido (100%); 1 tabla de datos (6 filas &times;
-4 columnas, las 24 celdas exactas); 3 im&aacute;genes (diagrama y las dos
-fotos, con sus medidas originales); similitud visual media 99,3% seg&uacute;n
-el reporte del motor. Aciertos: el pie de la Figura 1 sale completo; las
-dos fotos quedan en su sitio, una al lado de la otra, con su tama&ntilde;o
-original. Defectos honestos a la vista: (1) la tabla de las fotos se
-degrada a texto y los pies y p&aacute;rrafos de las dos columnas se
-entremezclan l&iacute;nea por l&iacute;nea; (2) las formas salen partidas:
-el rect&aacute;ngulo como dos im&aacute;genes (relleno y borde por separado),
-la elipse duplicada (relleno y borde como dos formas), la l&iacute;nea roja
-se pierde y el texto del cuadro de texto queda fuera de la caja;
-(3) el p&aacute;rrafo de introducci&oacute;n de &laquo;Im&aacute;genes&raquo;
-se parte con un hueco en medio. Todo se arregla en el c&oacute;digo del
-motor, no retocando el documento.
+737 en el render del convertido por pdftotext (las 738 est&aacute;n en el
+Word; el render pega dos palabras en un salto de l&iacute;nea dentro del
+cuadro de texto: &laquo;sonTexto&raquo;); 2 tablas (la de datos, 6 filas
+&times; 4 columnas, las 24 celdas exactas, y la de las fotos, sin
+bordes); 3 im&aacute;genes (diagrama y las dos fotos, con sus medidas
+originales); 3 formas nativas (rect&aacute;ngulo azul, elipse verde,
+l&iacute;nea roja) y el texto dentro de su cuadro; similitud visual
+media 99,2% seg&uacute;n el reporte del motor. Aciertos: el pie de la
+Figura 1 sale completo; las dos fotos quedan en su sitio, una al lado
+de la otra, con su tama&ntilde;o original, y sus pies ya no se
+entremezclan. Defectos honestos a la vista: (1) el p&aacute;rrafo de
+introducci&oacute;n de &laquo;Im&aacute;genes&raquo; se parte con un
+hueco en medio; (2) el convertido pagina en 5 p&aacute;ginas frente a 3
+del original (las formas ancladas empujan el contenido). Todo se
+arregla en el c&oacute;digo del motor, no retocando el documento.
 </div>
 <div class="pagina">
 <h2>P&aacute;gina 1</h2>
