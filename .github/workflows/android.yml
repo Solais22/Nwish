@@ -175,3 +175,33 @@ jobs:
             --title "Nwish $VERSION" \
             --notes-file "docs/versiones/$VERSION.md" \
             --target "$GITHUB_SHA"
+
+  # Sin el secreto de firma no se publica la versión real, pero el APK de prueba (firmado con una
+  # clave temporal) queda en un "pre-lanzamiento" fijo llamado "prueba", para poder instalarlo.
+  prueba:
+    needs: [motor, apk]
+    if: github.ref == 'refs/heads/main' && needs.apk.outputs.firma_fija != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Descargar el APK de prueba
+        uses: actions/download-artifact@v8
+        with:
+          name: Nwish-apk-firma-temporal
+          path: prueba
+
+      - name: Publicar el pre-lanzamiento de prueba
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.apk.outputs.version }}
+        run: |
+          gh release delete prueba --yes --cleanup-tag > /dev/null 2>&1 || true
+          gh release create prueba "prueba/Nwish-$VERSION.apk" \
+            --prerelease \
+            --title "Nwish $VERSION (APK de prueba)" \
+            --notes "APK firmado con una clave temporal, solo para probar. No se actualiza sobre una versión firmada con la clave real: desinstala la de prueba antes de instalar la definitiva." \
+            --target "$GITHUB_SHA"
