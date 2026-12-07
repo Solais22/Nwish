@@ -661,6 +661,10 @@ pub(crate) fn anclar_a_parrafo(
         match b {
             Bloque::Forma { ancla_parrafo, .. } => *ancla_parrafo,
             Bloque::ImagenAnclada { ancla_parrafo, .. } => *ancla_parrafo,
+            // (v0.54, REGLA 2) El dibujo agrupado anclado a su
+            // párrafo también es relativo: su dy se mide desde la
+            // parte superior de su racha, como las fotos.
+            Bloque::Dibujo { ancla_parrafo, .. } => *ancla_parrafo,
             // (v0.53) El cuadro de texto también es relativo a su
             // portador: su dy se mide desde su propia racha (ver
             // abajo: un cuadro es siempre su propia racha).
@@ -685,6 +689,15 @@ pub(crate) fn anclar_a_parrafo(
             Bloque::Forma {
                 ancla_parrafo: true,
                 detras: false,
+                y_pt,
+                alto_pt,
+                ..
+            } => Some(*y_pt + *alto_pt),
+            // (v0.54, REGLA 2) Un dibujo agrupado relativo también
+            // ocupa altura en el flujo (va delante, sin `detras`):
+            // el bloque siguiente no debe fluir sobre él.
+            Bloque::Dibujo {
+                ancla_parrafo: true,
                 y_pt,
                 alto_pt,
                 ..
@@ -784,6 +797,12 @@ pub(crate) fn anclar_a_parrafo(
                 Bloque::ImagenAnclada { x_pt, y_pt, .. } => {
                     (*x_pt - x_margen, *y_pt - y_racha)
                 }
+                // (v0.54, REGLA 2) El dibujo agrupado anclado a su
+                // párrafo: dx desde el margen, dy desde la parte
+                // superior de la racha, como una foto.
+                Bloque::Dibujo { x_pt, y_pt, .. } => {
+                    (*x_pt - x_margen, *y_pt - y_racha)
+                }
                 // (v0.53) El cuadro, en su propia racha, tiene dy=0
                 // por construcción (y_racha es su propia y): se dibuja
                 // en su portador y el hueco reservado lo baja lo que el
@@ -796,6 +815,7 @@ pub(crate) fn anclar_a_parrafo(
             match &mut bloques[k].0 {
                 Bloque::Forma { x_pt, y_pt, .. }
                 | Bloque::ImagenAnclada { x_pt, y_pt, .. }
+                | Bloque::Dibujo { x_pt, y_pt, .. }
                 | Bloque::CuadroTexto { x_pt, y_pt, .. } => {
                     *x_pt = dx;
                     *y_pt = dy.max(0.0);

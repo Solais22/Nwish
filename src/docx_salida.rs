@@ -1091,6 +1091,11 @@ fn xml_dibujo_anclado(
 /// esquina superior-izquierda). A diferencia del membrete del
 /// encabezado, este va delante: una flecha o una llave de diagrama no
 /// debe quedar tapada por el texto.
+/// `ancla_parrafo` (v0.54, REGLA 2): true = el ancla es relativa al
+/// párrafo portador (positionH relativeFrom="margin", positionV
+/// relativeFrom="paragraph") y x_pt/y_pt son desplazamientos desde
+/// ese párrafo, como las imágenes agrupadas ancladas de la v0.54;
+/// false = ancla absoluta de página (lo de siempre, diapositivas).
 fn xml_dibujo_anclado_cuerpo(
     rel_id: &str,
     x_pt: f32,
@@ -1098,13 +1103,19 @@ fn xml_dibujo_anclado_cuerpo(
     ancho_pt: f32,
     alto_pt: f32,
     id_dibujo: u32,
+    ancla_parrafo: bool,
 ) -> String {
     let cx = emu(ancho_pt);
     let cy = emu(alto_pt);
     let ox = emu(x_pt);
     let oy = emu(y_pt);
+    let (rel_h, rel_v) = if ancla_parrafo {
+        ("margin", "paragraph")
+    } else {
+        ("page", "page")
+    };
     format!(
-        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="0" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Dibujo {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
+        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="0" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rel_h}"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{rel_v}"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Dibujo {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
         ox = ox,
         oy = oy,
         cx = cx,
@@ -3461,10 +3472,11 @@ fn xml_dibujo_portador(bloque: &Bloque, ctx: &Ctx, id_dibujo: &mut u32) -> Optio
             ancho_pt,
             alto_pt,
             anclado: true,
+            ancla_parrafo,
         } => {
             let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
             let d = xml_dibujo_anclado_cuerpo(
-                &rid, *x_pt, *y_pt, *ancho_pt, *alto_pt, *id_dibujo,
+                &rid, *x_pt, *y_pt, *ancho_pt, *alto_pt, *id_dibujo, *ancla_parrafo,
             );
             *id_dibujo += 1;
             Some(d)
@@ -4178,6 +4190,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 ancho_pt,
                 alto_pt,
                 anclado,
+                ancla_parrafo,
             } => {
                 let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
                 if *anclado {
@@ -4204,7 +4217,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                     salto_pendiente = false;
                     s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
                     s.push_str(&xml_dibujo_anclado_cuerpo(
-                        &rid, *x_pt, *y_pt, *ancho_pt, *alto_pt, id_dibujo,
+                        &rid, *x_pt, *y_pt, *ancho_pt, *alto_pt, id_dibujo, *ancla_parrafo,
                     ));
                     id_dibujo += 1;
                     s.push_str("</w:r></w:p>");
@@ -5589,6 +5602,7 @@ mod pruebas_portadores {
             ancho_pt: 10.0,
             alto_pt: 10.0,
             anclado: true,
+            ancla_parrafo: false,
         }
     }
 
@@ -5899,6 +5913,39 @@ mod pruebas_portadores {
         // El desplazamiento negativo (fondo que empieza en el borde
         // de la página, a la izquierda del margen) se emite tal cual.
         assert!(xml.contains("<wp:posOffset>-673100</wp:posOffset>"));
+    }
+
+    #[test]
+    fn dibujo_agrupado_anclado_a_parrafo_es_relativo() {
+        // (v0.54, REGLA 2) Una imagen agrupada anclada a su párrafo
+        // usa el mismo ancla relativa que una foto (margen/párrafo)
+        // y va delante del texto; en diapositiva sigue siendo
+        // absoluta de página.
+        let xml =
+            xml_dibujo_anclado_cuerpo("rId9", -23.0, 0.0, 119.0, 255.0, 1, true);
+        assert!(
+            xml.contains("relativeFrom=\"margin\""),
+            "H relativa al margen: {}",
+            &xml[..xml.len().min(500)]
+        );
+        assert!(
+            xml.contains("relativeFrom=\"paragraph\""),
+            "V relativa al párrafo: {}",
+            &xml[..xml.len().min(500)]
+        );
+        assert!(
+            !xml.contains("relativeFrom=\"page\""),
+            "nada de página: {}",
+            &xml[..xml.len().min(500)]
+        );
+        assert!(xml.contains("behindDoc=\"0\""), "el dibujo va delante");
+        let pagina =
+            xml_dibujo_anclado_cuerpo("rId9", 30.0, 352.0, 119.0, 255.0, 1, false);
+        assert!(
+            pagina.contains("relativeFrom=\"page\""),
+            "diapositiva: absoluta de página: {}",
+            &pagina[..pagina.len().min(500)]
+        );
     }
 
     fn archivos_auditoria() -> Vec<(String, Vec<u8>)> {

@@ -582,7 +582,14 @@ fn agrupar_compuestos_multicolor(
 ) -> (Vec<DibujoVectorial>, usize, usize) {
     const MIN_PIEZAS_COMPUESTO: usize = 12;
     const MAX_LADO_PIEZA_PT: f32 = 400.0;
-    const MAX_LADO_REGION_PT: f32 = 500.0;
+    // (v0.54, REGLA 1c) El tope de región sube de 500 a 560 pt:
+    // una fila de CUATRO teléfonos mide ~525 pt de ancho (la p. 5
+    // del PDF de Chromium: 100 piezas, 525,1x270,2 pt, cobertura
+    // 2,19) y con 500 se descartaba entera (0 racimos en esa
+    // página, los teléfonos despedazados en 3 páginas de Word). La
+    // guarda contra el encadenado de figuras dispersas sigue siendo
+    // la cobertura >= 0,5, no este tope.
+    const MAX_LADO_REGION_PT: f32 = 560.0;
     const COBERTURA_MIN: f32 = 0.5;
     // Un trazo de más de 20 pt no es pieza de un mockup (sus trazos
     // son de ~1 pt): es un ancho de línea en unidades de usuario sin
@@ -670,7 +677,16 @@ fn agrupar_compuestos_multicolor(
     let mut en_racimo = vec![false; dibujos.len()];
     let mut agrupados = 0usize;
     let mut racimos = 0usize;
-    for g in grupos_ord {
+    // (v0.54, REGLA 1c) Un grupo que supera la región se PARTE por
+    // su hueco mayor en el eje que se pasa, en vez de descartarse
+    // entero: al rescatar los marcos de los teléfonos (REGLA 1a/1b),
+    // dos filas encadenadas forman un grupo de 636 pt de alto y el
+    // descarte dejaba las pp. 7–11 del PDF de Chromium con 0
+    // racimos (251 piezas sueltas en la p. 8). El hueco mayor es la
+    // frontera entre filas (5,6 pt entre marcos): cada parte se
+    // vuelve a validar (piezas, tamaño, cobertura) por separado.
+    let mut pendientes: Vec<Vec<usize>> = grupos_ord;
+    while let Some(g) = pendientes.pop() {
         if g.len() < MIN_PIEZAS_COMPUESTO {
             continue;
         }
@@ -685,6 +701,70 @@ fn agrupar_compuestos_multicolor(
             .map(|&i| dibujos[i].y + dibujos[i].alto_pt)
             .fold(f32::NEG_INFINITY, f32::max);
         if x1 - x0 > MAX_LADO_REGION_PT || y1 - y0 > MAX_LADO_REGION_PT {
+            let en_x = x1 - x0 > MAX_LADO_REGION_PT;
+            let eje_x = if en_x && y1 - y0 > MAX_LADO_REGION_PT {
+                (x1 - x0) / MAX_LADO_REGION_PT > (y1 - y0) / MAX_LADO_REGION_PT
+            } else {
+                en_x
+            };
+            let mut ord: Vec<usize> = g.clone();
+            if eje_x {
+                ord.sort_by(|&a, &b| {
+                    dibujos[a]
+                        .x
+                        .partial_cmp(&dibujos[b].x)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            } else {
+                ord.sort_by(|&a, &b| {
+                    dibujos[a]
+                        .y
+                        .partial_cmp(&dibujos[b].y)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            let (ini, fin): (fn(&DibujoVectorial) -> f32, fn(&DibujoVectorial) -> f32) =
+                if eje_x {
+                    (|d| d.x, |d| d.x + d.ancho_pt)
+                } else {
+                    (|d| d.y, |d| d.y + d.alto_pt)
+                };
+            let mut mejor: Option<(usize, f32)> = None;
+            let mut veces_max = 0usize;
+            let mut hasta = fin(&dibujos[ord[0]]);
+            for k in 1..ord.len() {
+                let hueco = ini(&dibujos[ord[k]]) - hasta;
+                match mejor {
+                    // El hueco mayor debe ser ÚNICO: es la frontera
+                    // entre dos dibujos (las filas de teléfonos). En
+                    // una fila uniforme todos los huecos son iguales
+                    // (10 pt) y no hay por donde partir: partir por
+                    // el primero recortaría una pieza y agruparía el
+                    // resto (590 pt -> 560 pt), que es justo lo que
+                    // el tope de región prohíbe.
+                    Some((_, h)) if hueco == h => veces_max += 1,
+                    Some((_, h)) if hueco > h => {
+                        mejor = Some((k, hueco));
+                        veces_max = 1;
+                    }
+                    None if hueco > 0.0 => {
+                        mejor = Some((k, hueco));
+                        veces_max = 1;
+                    }
+                    _ => {}
+                }
+                hasta = hasta.max(fin(&dibujos[ord[k]]));
+            }
+            match mejor {
+                Some((k, h)) if h > 0.0 && veces_max == 1 => {
+                    let b = ord.split_off(k);
+                    pendientes.push(ord);
+                    pendientes.push(b);
+                }
+                // Sin hueco por donde partir (piezas solapadas en
+                // ese eje): se descarta como antes.
+                _ => continue,
+            }
             continue;
         }
         // Cobertura: un compuesto es una zona casi opaca; un
@@ -1073,6 +1153,44 @@ fn contraste_luminancia(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
     (mayor + 0.05) / (menor + 0.05)
 }
 
+/// (v0.54, REGLA 1) ¿Es este rectángulo una capa de un dibujo
+/// compuesto denso, y no una celda de tabla? Regla en una frase:
+/// «un rectángulo que contiene tres o más dibujos dentro de su caja
+/// es una capa de un dibujo compuesto (el cuerpo de un teléfono
+/// contiene a su pantalla, sus barras y sus iconos; la pantalla
+/// contiene sus barras), no el fondo ni el borde de una celda».
+/// Las capas de un compuesto se contienen unas a otras (el cuerpo
+/// contiene a la pantalla y la pantalla a sus barras), mientras que
+/// el sombreado de un párrafo dentro de una celda solo contiene
+/// texto —los fragmentos no son dibujos— y el borde de una celda no
+/// contiene nada. Con menos de tres piezas dentro, el rectángulo
+/// sigue siendo candidato a celda: una celda con un icono suelto no
+/// se rescata. La identidad es el `orden` (único por página antes
+/// del agrupamiento): el propio dibujo no se cuenta.
+fn capa_de_compuesto(d: &DibujoVectorial, dibujos: &[DibujoVectorial]) -> bool {
+    let x0 = d.x;
+    let y0 = d.y;
+    let x1 = d.x + d.ancho_pt;
+    let y1 = d.y + d.alto_pt;
+    let mut dentro = 0usize;
+    for otro in dibujos {
+        if otro.orden == d.orden {
+            continue;
+        }
+        if otro.x >= x0 - 1.5
+            && otro.y >= y0 - 1.5
+            && otro.x + otro.ancho_pt <= x1 + 1.5
+            && otro.y + otro.alto_pt <= y1 + 1.5
+        {
+            dentro += 1;
+            if dentro >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn dibujo_consumido(
     d: &DibujoVectorial,
     reglas_h: &[ReglaHorizontal],
@@ -1176,6 +1294,11 @@ pub(crate) fn dibujo_consumido(
     // se conserva).
     if es_rectangulo {
         if let Some((r, g, b)) = d.color_relleno {
+            // (v0.54, REGLA 1a) Pero no si es capa de un compuesto:
+            // el cuerpo de un teléfono está contenido en el relleno
+            // de su marco exterior, del mismo color, y no por eso es
+            // el sombreado de una celda — contiene a su pantalla y
+            // sus piezas (ver capa_de_compuesto).
             if rellenos.iter().any(|rel| {
                 rel.color == (r, g, b)
                     && rel.x0 <= x0 + 1.5
@@ -1184,7 +1307,8 @@ pub(crate) fn dibujo_consumido(
                     && rel.y1 >= y1 - 1.5
                     && (rel.x1 - rel.x0 > x1 - x0 + 1.0
                         || rel.y1 - rel.y0 > y1 - y0 + 1.0)
-            }) {
+            }) && !capa_de_compuesto(d, dibujos)
+            {
                 return true;
             }
         }
@@ -1353,7 +1477,14 @@ pub(crate) fn dibujo_consumido(
                     && (v.y0 <= y0 - 3.0 || v.y1 >= y1 + 3.0)
             })
         };
-        if h_prolongada(y0) || h_prolongada(y1) || v_prolongada(x0) || v_prolongada(x1) {
+        // (v0.54, REGLA 1b) Pero no si es capa de un compuesto: la
+        // pantalla de un teléfono comparte sus aristas verticales
+        // con su cuerpo, cuyas reglas se prolongan por el bisel, y
+        // no por eso es una celda — contiene sus barras y sus
+        // iconos (ver capa_de_compuesto).
+        if (h_prolongada(y0) || h_prolongada(y1) || v_prolongada(x0) || v_prolongada(x1))
+            && !capa_de_compuesto(d, dibujos)
+        {
             return true;
         }
     }
@@ -1973,6 +2104,244 @@ mod pruebas_logos {
             .expect("falta el logo intacto");
         assert!((logo.x - 105.0).abs() < 0.01 && (logo.ancho_pt - 40.0).abs() < 0.01);
     }
+
+    fn regla_h(y: f32, x0: f32, x1: f32) -> ReglaHorizontal {
+        ReglaHorizontal { y, x0, x1 }
+    }
+
+    fn regla_v(x: f32, y0: f32, y1: f32) -> ReglaVertical {
+        ReglaVertical { x, y0, y1 }
+    }
+
+    /// (v0.54, REGLA 1b) Teléfono de juguete: cuerpo oscuro
+    /// (100,100,110×250) con su pantalla blanca (100,120,110×230,
+    /// misma x y mismo ancho, fondo común) y 3 barras dentro de la
+    /// pantalla. Las reglas verticales del cuerpo (x=100 y x=210,
+    /// y 100..350) se prolongan 20 pt por encima de la pantalla
+    /// (el bisel): sin el arreglo, la pantalla se comía como borde
+    /// de celda y el teléfono quedaba como una losa oscura (p. 1
+    /// del PDF de Chromium, teléfono 1). Con el arreglo, la pantalla
+    /// contiene sus 3 barras y es capa de un compuesto: no se come.
+    fn telefono_juguete() -> (DibujoVectorial, DibujoVectorial, Vec<DibujoVectorial>) {
+        let oscuro = (60, 10, 30);
+        let cuerpo = dibujo(
+            100.0, 100.0, 110.0, 250.0, (0, 0, 0), Some(oscuro), false,
+            Some(FormaNativa::Rectangulo), 1,
+        );
+        let pantalla = dibujo(
+            100.0, 120.0, 110.0, 230.0, (0, 0, 0), Some((255, 255, 255)), false,
+            Some(FormaNativa::Rectangulo), 2,
+        );
+        let barras: Vec<DibujoVectorial> = (0..3)
+            .map(|k| {
+                dibujo(
+                    110.0, 140.0 + k as f32 * 40.0, 90.0, 8.0, (0, 0, 0),
+                    Some((42, 32, 36)), false, None, 3 + k,
+                )
+            })
+            .collect();
+        (cuerpo, pantalla, barras)
+    }
+
+    fn reglas_de_cuerpo() -> (Vec<ReglaHorizontal>, Vec<ReglaVertical>) {
+        (
+            vec![regla_h(100.0, 100.0, 210.0), regla_h(350.0, 100.0, 210.0)],
+            vec![regla_v(100.0, 100.0, 350.0), regla_v(210.0, 100.0, 350.0)],
+        )
+    }
+
+    #[test]
+    fn pantalla_blanca_con_barras_no_se_consume_por_arista_prolongada() {
+        let (cuerpo, pantalla, barras) = telefono_juguete();
+        let (reglas_h, reglas_v) = reglas_de_cuerpo();
+        let mut dibujos = vec![cuerpo, pantalla.clone()];
+        dibujos.extend(barras);
+        assert!(
+            !dibujo_consumido(
+                &pantalla, &reglas_h, &reglas_v, &[], &[], &[], &dibujos, &[], 595.28, 841.89
+            ),
+            "la pantalla con sus barras dentro es capa de un compuesto, no borde de celda"
+        );
+    }
+
+    #[test]
+    fn pantalla_sola_si_se_consume_por_arista_prolongada() {
+        // Control del test anterior: la misma pantalla, sin piezas
+        // dentro, sigue siendo borde de celda (la regla no se
+        // estrechó para las celdas de verdad).
+        let (cuerpo, pantalla, _) = telefono_juguete();
+        let (reglas_h, reglas_v) = reglas_de_cuerpo();
+        let dibujos = vec![cuerpo, pantalla.clone()];
+        assert!(
+            dibujo_consumido(
+                &pantalla, &reglas_h, &reglas_v, &[], &[], &[], &dibujos, &[], 595.28, 841.89
+            ),
+            "sin piezas dentro, la arista prolongada sigue siendo borde de celda"
+        );
+    }
+
+    #[test]
+    fn cuerpo_con_piezas_no_se_consume_por_contencion_mismo_color() {
+        // (v0.54, REGLA 1a) El cuerpo está contenido en un relleno
+        // del mismo color y estrictamente mayor (su marco exterior,
+        // 90,90,130×270): sin el arreglo se comía como sombreado de
+        // celda (p. 1 del PDF de Chromium, teléfonos 2–3). Con el
+        // arreglo, el cuerpo contiene a su pantalla y sus barras y
+        // es capa de un compuesto: no se come. El rótulo dentro
+        // desactiva el rescate de banda/columna (como los rótulos
+        // reales del mockup).
+        let (cuerpo, pantalla, barras) = telefono_juguete();
+        let (reglas_h, reglas_v) = reglas_de_cuerpo();
+        let rellenos = vec![Relleno {
+            x0: 90.0,
+            y0: 90.0,
+            x1: 220.0,
+            y1: 360.0,
+            color: (60, 10, 30),
+            rect_original: None,
+        }];
+        let rotulo = fragmento(150.0, 200.0, 10.0, 40.0, "Ensayo");
+        let mut dibujos = vec![cuerpo.clone()];
+        dibujos.push(pantalla);
+        dibujos.extend(barras);
+        assert!(
+            !dibujo_consumido(
+                &cuerpo, &reglas_h, &reglas_v, &rellenos, &[], &[rotulo], &dibujos, &[], 595.28,
+                841.89
+            ),
+            "el cuerpo con sus piezas dentro es capa de un compuesto, no sombreado de celda"
+        );
+    }
+
+    #[test]
+    fn sombreado_de_celda_sin_piezas_si_se_consume() {
+        // Control de la REGLA 1a: el sombreado de un párrafo dentro
+        // de una celda de cabecera (inset en un relleno del mismo
+        // color y mayor, sin dibujos dentro — solo texto) sigue
+        // consumiéndose. Es la guarda de las celdas de Cosmos y del
+        // padrón.
+        let sombreado = dibujo(
+            100.0, 100.0, 180.0, 40.0, (0, 0, 0), Some((200, 200, 200)), false,
+            Some(FormaNativa::Rectangulo), 1,
+        );
+        let rellenos = vec![Relleno {
+            x0: 90.0,
+            y0: 90.0,
+            x1: 290.0,
+            y1: 150.0,
+            color: (200, 200, 200),
+            rect_original: None,
+        }];
+        let texto = fragmento(110.0, 130.0, 10.0, 100.0, "Cabecera");
+        let dibujos = vec![sombreado.clone()];
+        assert!(
+            dibujo_consumido(
+                &sombreado, &[], &[], &rellenos, &[], &[texto], &dibujos, &[], 595.28, 841.89
+            ),
+            "el sombreado sin piezas dentro sigue siendo capa de celda"
+        );
+    }
+
+    #[test]
+    fn compuesto_marco_grande_no_puentea_entre_filas() {
+        // (v0.54, REGLA 1c) Dos filas de teléfonos: 13 piezas
+        // pequeñas por fila (10x10, hueco 5) + su marco grande
+        // (200x300) que las contiene. Los marcos quedan a 5 pt
+        // entre sí en vertical: con hueco 20 pt encadenan las dos
+        // filas en un grupo de 605 pt de alto, que supera la región
+        // (560) — en vez de descartarse entero (0 racimos, como las
+        // pp. 7–11 del PDF de Chromium en v0.54 sin esta regla), el
+        // grupo se parte por su hueco mayor (los 5 pt entre filas)
+        // y cada fila es su propio racimo (14 piezas, 200x300,
+        // cobertura > 0,5).
+        let mut dibujos: Vec<DibujoVectorial> = Vec::new();
+        let mut orden = 0u32;
+        for fila in [100.0f32, 405.0] {
+            let mut marco = dibujo(
+                0.0,
+                fila,
+                200.0,
+                300.0,
+                (60, 10, 30),
+                Some((60, 10, 30)),
+                false,
+                Some(crate::pdf_entrada::FormaNativa::Rectangulo),
+                orden,
+            );
+            marco.orden = orden;
+            orden += 1;
+            dibujos.push(marco);
+            for k in 0..13 {
+                dibujos.push(dibujo(
+                    10.0 + k as f32 * 15.0,
+                    fila + 10.0,
+                    10.0,
+                    10.0,
+                    (42, 32, 36),
+                    Some((42, 32, 36)),
+                    false,
+                    None,
+                    orden,
+                ));
+                orden += 1;
+            }
+        }
+        let (salida, agrupados, racimos) =
+            agrupar_compuestos_multicolor(&dibujos, &Config::default());
+        assert_eq!((agrupados, racimos), (28, 2), "dos filas, dos racimos");
+        assert_eq!(salida.len(), 2, "cada fila es un solo dibujo");
+        for d in &salida {
+            assert!((d.ancho_pt - 200.0).abs() < 0.1, "ancho={}", d.ancho_pt);
+            assert!((d.alto_pt - 300.0).abs() < 0.1, "alto={}", d.alto_pt);
+            assert!(d.grupo_multicolor.is_some(), "el racimo guarda sus piezas");
+        }
+    }
+
+    #[test]
+    fn compuesto_fila_de_cuatro_telefonos_agrupa() {
+        // (v0.54, REGLA 1c) Una fila de cuatro teléfonos (4 marcos
+        // de 125x260 + 7 piezas pequeñas cada uno, 521 pt de ancho
+        // en total, cobertura ~0,98) es UN racimo: con el tope de
+        // región en 500 pt se descartaba entera (p. 5 del PDF de
+        // Chromium: 0 racimos, teléfonos despedazados).
+        let mut dibujos: Vec<DibujoVectorial> = Vec::new();
+        let mut orden = 0u32;
+        for f in 0..4 {
+            let fx = f as f32 * 132.0;
+            dibujos.push(dibujo(
+                fx,
+                100.0,
+                125.0,
+                260.0,
+                (60, 10, 30),
+                Some((60, 10, 30)),
+                false,
+                Some(crate::pdf_entrada::FormaNativa::Rectangulo),
+                orden,
+            ));
+            orden += 1;
+            for k in 0..7 {
+                dibujos.push(dibujo(
+                    fx + 10.0 + k as f32 * 15.0,
+                    110.0,
+                    10.0,
+                    10.0,
+                    (42, 32, 36),
+                    Some((42, 32, 36)),
+                    false,
+                    None,
+                    orden,
+                ));
+                orden += 1;
+            }
+        }
+        let (salida, agrupados, racimos) =
+            agrupar_compuestos_multicolor(&dibujos, &Config::default());
+        assert_eq!((agrupados, racimos), (32, 1), "la fila es un solo racimo");
+        assert_eq!(salida.len(), 1);
+        assert!((salida[0].ancho_pt - 521.0).abs() < 0.1, "ancho={}", salida[0].ancho_pt);
+        assert!((salida[0].alto_pt - 260.0).abs() < 0.1, "alto={}", salida[0].alto_pt);
+    }
 }
 
 #[cfg(test)]
@@ -2343,4 +2712,5 @@ mod pruebas_formas_v051 {
             &d, &reglas_h, &reglas_v, &[], &[], &[], &dibujos, &[], 595.28, 841.89
         ));
     }
+
 }

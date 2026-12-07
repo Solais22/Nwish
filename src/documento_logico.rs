@@ -459,7 +459,15 @@ pub enum Bloque {
     /// anclado en su posición absoluta de la página (x_pt/y_pt, desde
     /// la esquina superior-izquierda); en documentos normales va en
     /// línea en su lugar de lectura. `anclado` lo decide la página
-    /// (diapositiva o no).
+    /// (diapositiva o no). `ancla_parrafo` (v0.54, REGLA 2): true =
+    /// una imagen agrupada (D2) se ancla a su párrafo portador
+    /// (positionH relativeFrom="margin", positionV
+    /// relativeFrom="paragraph") y x_pt/y_pt son desplazamientos
+    /// desde ese párrafo, como las formas de la v0.53; así una fila
+    /// de teléfonos lado a lado no se apila en vertical en el flujo
+    /// y el Word no se infla de páginas. false = ancla absoluta de
+    /// página (diapositivas) o en línea. VERA no compara las anclas
+    /// que no son de página.
     Dibujo {
         /// Índice en DocumentoSalida::medios.
         medio: usize,
@@ -468,6 +476,7 @@ pub enum Bloque {
         ancho_pt: f32,
         alto_pt: f32,
         anclado: bool,
+        ancla_parrafo: bool,
     },
     /// Forma nativa de Word (v0.10, regla híbrida): un dibujo de
     /// vectores que es una figura simple — línea recta, rectángulo,

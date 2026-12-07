@@ -3125,13 +3125,24 @@ pub(crate) fn bloque_dibujo(
                 formato: FormatoImagen::Png,
             });
             reporte.dibujos_rasterizados += 1;
+            // (v0.54, REGLA 2) Una imagen agrupada (D2) se ancla a
+            // su párrafo portador en sus coordenadas del PDF, en vez
+            // de ir en línea: una fila de teléfonos lado a lado se
+            // apilaba en vertical en el flujo (cada uno su párrafo)
+            // y el Word se inflaba de páginas (el PDF de Chromium:
+            // 37 pp en vez de ~14). En diapositivas ya iba anclada
+            // (posición absoluta); en documentos normales el ancla es
+            // relativa al párrafo, como las formas de la v0.53, y
+            // anclar_a_parrafo reserva su altura en el flujo.
+            let agrupado = dib.grupo_multicolor.is_some();
             Some(Bloque::Dibujo {
                 medio,
                 x_pt: dib.x,
                 y_pt: dib.y,
                 ancho_pt: dib.ancho_pt,
                 alto_pt: dib.alto_pt,
-                anclado: diapositiva,
+                anclado: diapositiva || agrupado,
+                ancla_parrafo: agrupado && !diapositiva,
             })
         }
     }
@@ -4132,6 +4143,127 @@ mod pruebas_fondo_medido_v046 {
             linea("De los datos del proyecto 2dF.", 420.5, 388.6, 8.5, 100.0),
         ];
         assert!(!lineas_son_continuacion_pie(&mixto));
+    }
+
+    fn dibujo_agrupado(
+        x: f32,
+        y: f32,
+        ancho: f32,
+        alto: f32,
+    ) -> crate::pdf_entrada::DibujoVectorial {
+        // Teléfono de juguete como grupo D2: cuerpo oscuro + pantalla
+        // blanca, sin forma nativa (forma: None) y con sus piezas en
+        // grupo_multicolor, como sale de agrupar_dibujos_densos. Las
+        // piezas llevan su polilínea de rectángulo (coordenadas
+        // locales): sin ella el rasterizador no pinta nada y el
+        // dibujo se descarta por falta de tinta.
+        let rect = |w: f32, h: f32| {
+            vec![vec![
+                (0.0, 0.0),
+                (w, 0.0),
+                (w, h),
+                (0.0, h),
+                (0.0, 0.0),
+            ]]
+        };
+        let mut cuerpo = dibujo_rect(x, y, ancho, alto, false, Some((60, 10, 30)));
+        cuerpo.orden = 1;
+        cuerpo.polilineas = rect(ancho, alto);
+        let mut pantalla =
+            dibujo_rect(x, y + 24.0, ancho, alto - 24.0, false, Some((255, 255, 255)));
+        pantalla.orden = 2;
+        pantalla.polilineas = rect(ancho, alto - 24.0);
+        let mut grupo = dibujo_rect(x, y, ancho, alto, false, Some((60, 10, 30)));
+        grupo.forma = None;
+        grupo.grupo_multicolor = Some(vec![cuerpo, pantalla]);
+        grupo
+    }
+
+    #[test]
+    fn dibujo_agrupado_sale_anclado_a_su_parrafo() {
+        // (v0.54, REGLA 2) Una imagen agrupada (D2) en documento
+        // normal sale anclada a su párrafo portador (anclado y
+        // ancla_parrafo), en sus coordenadas del PDF: en línea se
+        // apilaba con sus hermanas y el Word se inflaba de páginas.
+        // En diapositiva ya iba anclada, pero absoluta de página
+        // (ancla_parrafo en falso).
+        let dib = dibujo_agrupado(30.0, 352.0, 119.0, 255.0);
+        let mut doc = DocumentoSalida::default();
+        let mut reporte = ReporteReconstruccion::default();
+        let b = bloque_dibujo(
+            &dib, false, false, &[], 612.0, 0.0, &[], f32::INFINITY, &mut doc, &mut reporte,
+            &Config::default(),
+        );
+        match b.expect("el dibujo agrupado debe emitirse") {
+            Bloque::Dibujo {
+                x_pt,
+                y_pt,
+                ancho_pt,
+                alto_pt,
+                anclado,
+                ancla_parrafo,
+                ..
+            } => {
+                assert!(anclado && ancla_parrafo, "el grupo va anclado a su párrafo");
+                assert!((x_pt - 30.0).abs() < 0.1, "x_pt={}", x_pt);
+                assert!((y_pt - 352.0).abs() < 0.1, "y_pt={}", y_pt);
+                assert!((ancho_pt - 119.0).abs() < 0.1, "ancho_pt={}", ancho_pt);
+                assert!((alto_pt - 255.0).abs() < 0.1, "alto_pt={}", alto_pt);
+            }
+            otro => panic!("se esperaba un Dibujo, hay {:?}", otro),
+        }
+        let mut doc = DocumentoSalida::default();
+        let mut reporte = ReporteReconstruccion::default();
+        let b = bloque_dibujo(
+            &dib, true, false, &[], 612.0, 0.0, &[], f32::INFINITY, &mut doc, &mut reporte,
+            &Config::default(),
+        );
+        match b.expect("el dibujo agrupado debe emitirse en diapositiva") {
+            Bloque::Dibujo {
+                anclado,
+                ancla_parrafo,
+                ..
+            } => {
+                assert!(anclado, "en diapositiva va anclado");
+                assert!(!ancla_parrafo, "en diapositiva el ancla es absoluta de página");
+            }
+            otro => panic!("se esperaba un Dibujo, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn dibujo_sin_agrupar_sigue_en_linea() {
+        // Control (v0.54, REGLA 2): un dibujo rasterizado SIN grupo
+        // (forma: None, grupo_multicolor: None) sigue en línea en
+        // documento normal: solo los grupos se anclan. La polilínea
+        // del rectángulo es su tinta: sin ella el rasterizador lo
+        // descarta por vacío.
+        let mut dib = dibujo_rect(30.0, 352.0, 119.0, 255.0, false, Some((60, 10, 30)));
+        dib.forma = None;
+        dib.polilineas = vec![vec![
+            (0.0, 0.0),
+            (119.0, 0.0),
+            (119.0, 255.0),
+            (0.0, 255.0),
+            (0.0, 0.0),
+        ]];
+        let mut doc = DocumentoSalida::default();
+        let mut reporte = ReporteReconstruccion::default();
+        let b = bloque_dibujo(
+            &dib, false, false, &[], 612.0, 0.0, &[], f32::INFINITY, &mut doc, &mut reporte,
+            &Config::default(),
+        );
+        match b.expect("el dibujo debe emitirse") {
+            Bloque::Dibujo {
+                anclado,
+                ancla_parrafo,
+                ..
+            } => {
+                assert!(!anclado, "sin grupo no se ancla");
+                assert!(!ancla_parrafo, "sin grupo no hay ancla a párrafo");
+            }
+            otro => panic!("se esperaba un Dibujo, hay {:?}", otro),
+        }
     }
 }
 

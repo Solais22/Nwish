@@ -6549,8 +6549,18 @@ fn normalizar_modo_limpio(
             // Dibujo anclado: a en línea.
             Bloque::Dibujo { anclado, .. } if *anclado => {
                 let mut d = b.clone();
-                if let Bloque::Dibujo { anclado, .. } = &mut d {
+                if let Bloque::Dibujo {
+                    anclado,
+                    ancla_parrafo,
+                    ..
+                } = &mut d
+                {
                     *anclado = false;
+                    // (v0.54, REGLA 2) Sin ancla no queda ancla
+                    // relativa residual: un dibujo agrupado en modo
+                    // limpio vuelve a en línea con ancla_parrafo
+                    // en falso, como una forma.
+                    *ancla_parrafo = false;
                 }
                 nuevos.push(d);
                 reporte.anclas_a_linea += 1;
@@ -13788,6 +13798,92 @@ mod pruebas_anclas {
             assert!((*y_pt - 106.4).abs() < 0.1, "dy={}", y_pt);
         } else {
             panic!("se esperaba Forma, hay {:?}", bloques[0].0);
+        }
+    }
+
+    fn dibujo_agrupado(x: f32, y: f32, ancho: f32, alto: f32) -> (Bloque, f32) {
+        (
+            Bloque::Dibujo {
+                medio: 0,
+                x_pt: x,
+                y_pt: y,
+                ancho_pt: ancho,
+                alto_pt: alto,
+                anclado: true,
+                ancla_parrafo: true,
+            },
+            y,
+        )
+    }
+
+    #[test]
+    fn dibujo_agrupado_se_ancla_a_su_parrafo() {
+        // (v0.54, REGLA 2) Dos teléfonos de una fila (x 30 y 167,
+        // y 352 y 397, 119×255) anclados a su párrafo: dx desde el
+        // margen (53) y dy desde la parte superior de la racha
+        // (352); el pie más bajo (397 + 255 = 652) reserva un
+        // espaciador hasta el párrafo siguiente (700 − 352 − 1).
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            parrafo("Texto anterior.", 100.0, 112.0, 10.0, 12.0),
+            dibujo_agrupado(30.0, 352.0, 119.0, 255.0),
+            dibujo_agrupado(167.0, 397.0, 119.0, 255.0),
+            parrafo("Texto siguiente.", 700.0, 712.0, 10.0, 12.0),
+        ];
+        let (n, huecos, _reanclados) =
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+        assert_eq!(n, 2, "las dos imágenes agrupadas se convierten");
+        assert_eq!(huecos, 1, "un espaciador reserva la altura de la fila");
+        if let Bloque::Dibujo { x_pt, y_pt, .. } = &bloques[1].0 {
+            assert!((*x_pt + 23.0).abs() < 0.1, "dx del 1º={}", x_pt);
+            assert!((*y_pt - 0.0).abs() < 0.1, "dy del 1º={}", y_pt);
+        } else {
+            panic!("se esperaba Dibujo, hay {:?}", bloques[1].0);
+        }
+        if let Bloque::Dibujo { x_pt, y_pt, .. } = &bloques[2].0 {
+            assert!((*x_pt - 114.0).abs() < 0.1, "dx del 2º={}", x_pt);
+            assert!((*y_pt - 45.0).abs() < 0.1, "dy del 2º={}", y_pt);
+        } else {
+            panic!("se esperaba Dibujo, hay {:?}", bloques[2].0);
+        }
+        let esp = bloques
+            .iter()
+            .find(|(b, _)| matches!(b, Bloque::Espaciador { .. }))
+            .expect("falta el espaciador");
+        if let Bloque::Espaciador { alto_pt } = esp.0 {
+            assert!((alto_pt - 347.0).abs() < 0.1, "espaciador={}", alto_pt);
+        }
+    }
+
+    #[test]
+    fn dibujo_sin_agrupar_no_se_ancla_a_parrafo() {
+        // Control (v0.54, REGLA 2): un dibujo en línea (no
+        // agrupado, no anclado) no se toca: ni conversión ni
+        // espaciador, y sus coordenadas quedan intactas.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            parrafo("Texto anterior.", 100.0, 112.0, 10.0, 12.0),
+            (
+                Bloque::Dibujo {
+                    medio: 0,
+                    x_pt: 30.0,
+                    y_pt: 352.0,
+                    ancho_pt: 119.0,
+                    alto_pt: 255.0,
+                    anclado: false,
+                    ancla_parrafo: false,
+                },
+                352.0,
+            ),
+            parrafo("Texto siguiente.", 700.0, 712.0, 10.0, 12.0),
+        ];
+        let (n, huecos, _reanclados) =
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+        assert_eq!(n, 0);
+        assert_eq!(huecos, 0);
+        if let Bloque::Dibujo { x_pt, y_pt, .. } = &bloques[1].0 {
+            assert!((*x_pt - 30.0).abs() < 0.1, "x intacta={}", x_pt);
+            assert!((*y_pt - 352.0).abs() < 0.1, "y intacta={}", y_pt);
+        } else {
+            panic!("se esperaba Dibujo, hay {:?}", bloques[1].0);
         }
     }
 }
