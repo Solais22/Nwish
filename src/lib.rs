@@ -21,9 +21,6 @@ pub mod vera_ojos;
 pub mod pdf_reparacion;
 pub mod vera;
 pub mod config;
-pub mod progreso;
-#[cfg(feature = "android")]
-pub mod android;
 pub mod orden_ppr;
 pub mod documento_logico;
 pub mod lineas;

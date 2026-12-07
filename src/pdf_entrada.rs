@@ -584,7 +584,7 @@ impl DibujoVectorial {
 /// de golpe (rc=101). Desde la v0.34 NO se toca el hook global de
 /// pánico (parche 1 de otra IA sobre la v0.31, adaptado): cambiarlo en
 /// cada llamada es estado compartido y puede interferir con
-/// conversiones concurrentes (p. ej. desde JNI); `catch_unwind` sigue
+/// conversiones concurrentes (p. ej. desde una llamada externa); `catch_unwind` sigue
 /// convirtiendo el pánico en error y el hook que instale la aplicación
 /// anfitriona conserva el control de su propio registro. En el CLI el
 /// hook por defecto de Rust imprime una línea de pánico antes de que
@@ -594,7 +594,7 @@ where
     F: FnOnce() -> Result<T, Box<dyn Error>> + std::panic::UnwindSafe,
 {
     // No modificar el hook global: es estado compartido por todo el proceso y
-    // puede interferir con conversiones concurrentes (por ejemplo, desde JNI).
+    // puede interferir con conversiones concurrentes (por ejemplo, desde una llamada externa).
     // catch_unwind sigue convirtiendo el pánico en un error; el hook instalado
     // por la aplicación conserva el control de su propio registro.
     let r = std::panic::catch_unwind(f);

@@ -5,13 +5,6 @@ edition = "2021"
 description = "Nwish: motor offline de conversión Word (.docx) a PDF y PDF a Word para Amaranto, en Rust"
 license = "Apache-2.0"
 
-[lib]
-crate-type = ["rlib", "cdylib"]
-
-[features]
-# Puente JNI para la app Android (v0.50).
-android = ["dep:jni"]
-
 [[bin]]
 name = "nwish"
 path = "src/bin/nwish.rs"
@@ -36,7 +29,7 @@ jpeg2k = "0.11"
 hayro-ccitt = "0.5"
 hayro-jbig2 = "0.4"
 # Brotli puro en Rust (v0.32): antes se cargaba libbrotlidec.so.1 por
-# dlopen, que en Android casi seguro siempre falla.
+# dlopen, que en móviles casi seguro siempre falla.
 brotli-decompressor = "4"
 # Decodificador JPEG directo (v0.37): se usa en runtime para leer las
 # muestras crudas de los JPEG CMYK/YCCK y convertirlas con nuestra
@@ -44,8 +37,6 @@ brotli-decompressor = "4"
 jpeg-decoder = "0.3"
 sha2 = "0.11.3"
 aes = "=0.8.4"
-# Puente JNI (solo con la característica `android`).
-jni = { version = "0.21", optional = true }
 
 [profile.release]
 opt-level = 2

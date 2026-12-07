@@ -1455,7 +1455,7 @@ impl<'a> Tokenizador<'a> {
                 }
                 if inicio == self.pos {
                     // No se consumió nada (delimitador no contemplado
-                    // arriba): avanzar un byte para garantizar progreso.
+                    // arriba): avanzar un byte para garantizar el avance.
                     self.pos += 1;
                     return self.siguiente();
                 }

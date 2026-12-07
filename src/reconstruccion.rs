@@ -5772,19 +5772,6 @@ pub fn reconstruir(
                 cierres_pagina.push((indice_pagina + 1) as u32);
             }
         }
-        // (v0.50) Aviso de progreso: los bloques de la página recién
-        // armada, para la miniatura de la app.
-        if config.progreso.activo() {
-            config.progreso.avisar(crate::progreso::Evento {
-                etapa: crate::progreso::Etapa::Armando,
-                pagina: (indice_pagina + 1) as u32,
-                total: paginas.len() as u32,
-                bloques: bloques_pagina
-                    .iter()
-                    .map(|(b, _)| crate::progreso::tipo_de_bloque(b))
-                    .collect(),
-            });
-        }
         doc.bloques
             .extend(bloques_pagina.into_iter().map(|(b, _)| b));
 

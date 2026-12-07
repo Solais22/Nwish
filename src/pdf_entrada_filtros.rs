@@ -418,7 +418,7 @@ pub(crate) fn decodificar_lzw(
 
 /// Decodifica BrotliDecode (v0.18) con el crate brotli-decompressor
 /// (Rust puro, v0.32): el dlopen de libbrotlidec.so.1 casi seguro
-/// falla en Android, donde las apps no pueden cargar esa librería.
+/// falla en móviles, donde las apps no pueden cargar esa librería.
 /// Con el mismo tope de 512 MB que el resto de decodificadores.
 pub(crate) fn decodificar_brotli(datos: &[u8]) -> Result<Vec<u8>, String> {
     use std::io::Read;
