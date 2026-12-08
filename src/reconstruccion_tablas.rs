@@ -3113,6 +3113,29 @@ pub(crate) fn bloque_dibujo(
             })
         }
         None => {
+            // (v0.57, REGLA 5) Marco rasterizado de una imagen: un
+            // dibujo sin forma nativa cuya caja pintada CONTIENE la
+            // de una imagen de la página (±2 pt, área ≤1.5× — mismo
+            // criterio que el marco de imagen de la v0.38, que solo
+            // cubría rectángulos nativos) es el marco de esa imagen,
+            // no contenido propio. Los marcos de los teléfonos del
+            // Chromium son trazos de 36 tramos (no un rectángulo) y
+            // salían como contornos vacíos en su propio párrafo,
+            // lejos de su captura y desbordando la página. La foto ya
+            // muestra esa zona; se descarta antes de rasterizar.
+            let (px0, py0, px1, py1) = rect_pintado_dibujo(dib);
+            let es_marco_imagen = imagenes.iter().any(|img| {
+                let (ix0, iy0, ix1, iy1) = rect_pintado_imagen(img);
+                px0 <= ix0 + 2.0
+                    && py0 <= iy0 + 2.0
+                    && px1 >= ix1 - 2.0
+                    && py1 >= iy1 - 2.0
+                    && (px1 - px0) * (py1 - py0) <= 1.5 * (ix1 - ix0) * (iy1 - iy0)
+            });
+            if es_marco_imagen {
+                reporte.formas_blancas_descartadas += 1;
+                return None;
+            }
             // Dibujo casi vacío (v0.21): rasterizar_dibujo devuelve
             // None si su tinta es menor que MIN_TINTA; no se emite.
             let Some(png) = crate::raster::rasterizar_dibujo(dib, config).ok()? else {
@@ -4264,6 +4287,76 @@ mod pruebas_fondo_medido_v046 {
             }
             otro => panic!("se esperaba un Dibujo, hay {:?}", otro),
         }
+    }
+
+    fn imagen_en(x: f32, y: f32, ancho: f32, alto: f32) -> crate::pdf_entrada::ImagenExtraida {
+        crate::pdf_entrada::ImagenExtraida {
+            x,
+            y,
+            ancho_pt: ancho,
+            alto_pt: alto,
+            datos: vec![],
+            formato: crate::pdf_entrada::FormatoImagen::Png,
+            nombre: String::new(),
+            id_objeto: (0, 0),
+            orden: 0,
+            mcid: None,
+            descripcion: None,
+            ejes_alineados: true,
+            espejo_x: false,
+            espejo_y: false,
+            rect_original: None,
+        }
+    }
+
+    #[test]
+    fn dibujo_rasterizado_marco_de_imagen_se_descarta() {
+        // (v0.57, REGLA 5): un dibujo rasterizado cuya caja contiene
+        // la de una imagen (±2 pt, área ≤1.5×) es el marco de esa
+        // imagen, no contenido propio: se descarta antes de
+        // rasterizar, como el rectángulo nativo de la v0.38. El marco
+        // del teléfono (119×255) contiene su captura (117×253).
+        let mut dib = dibujo_rect(30.0, 352.0, 119.0, 255.0, true, None);
+        dib.forma = None;
+        dib.polilineas = vec![vec![
+            (0.0, 0.0),
+            (119.0, 0.0),
+            (119.0, 255.0),
+            (0.0, 255.0),
+            (0.0, 0.0),
+        ]];
+        let img = imagen_en(31.0, 353.0, 117.0, 253.0);
+        let mut doc = DocumentoSalida::default();
+        let mut reporte = ReporteReconstruccion::default();
+        let b = bloque_dibujo(
+            &dib, false, false, &[img], 612.0, 0.0, &[], f32::INFINITY, &mut doc, &mut reporte,
+            &Config::default(),
+        );
+        assert!(b.is_none(), "el marco de la imagen debe descartarse");
+    }
+
+    #[test]
+    fn dibujo_rasterizado_sin_imagen_dentro_se_emite() {
+        // Control: el mismo dibujo con una imagen lejos de su caja
+        // sigue emitiéndose: el descarte solo dispara cuando la
+        // contiene.
+        let mut dib = dibujo_rect(30.0, 352.0, 119.0, 255.0, true, None);
+        dib.forma = None;
+        dib.polilineas = vec![vec![
+            (0.0, 0.0),
+            (119.0, 0.0),
+            (119.0, 255.0),
+            (0.0, 255.0),
+            (0.0, 0.0),
+        ]];
+        let img = imagen_en(400.0, 100.0, 50.0, 50.0);
+        let mut doc = DocumentoSalida::default();
+        let mut reporte = ReporteReconstruccion::default();
+        let b = bloque_dibujo(
+            &dib, false, false, &[img], 612.0, 0.0, &[], f32::INFINITY, &mut doc, &mut reporte,
+            &Config::default(),
+        );
+        assert!(b.is_some(), "sin imagen dentro el dibujo debe emitirse");
     }
 }
 

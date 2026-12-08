@@ -1,6 +1,6 @@
 [package]
 name = "nwish"
-version = "0.56.0"
+version = "0.57.0"
 edition = "2021"
 description = "Nwish: motor offline de conversión Word (.docx) a PDF y PDF a Word para Amaranto, en Rust"
 license = "Apache-2.0"
