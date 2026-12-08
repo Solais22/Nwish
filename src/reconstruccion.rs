@@ -212,10 +212,18 @@ fn fondo_bloque(b: &Bloque, y: f32) -> Option<f32> {
 /// terminan en el pie, que es un cuadro de texto, no un párrafo: el
 /// fondo de un cuadro se mide con su y y su alto (ver `fondo_bloque`)
 /// y el salto se quita igual cuando la página está llena.
+/// (v0.56) `fondo_repetido` es el fondo (y + tamaño) del
+/// encabezado/pie repetido de esta página, si lo hay: ese bloque
+/// también es contenido de la página (vive en la parte header/footer
+/// del Word) y su fondo cuenta para medir el hueco de abajo. Sin
+/// esto, al suprimir el pie del cuerpo la página parecía vacía abajo
+/// y el salto forzado volvía (el Chromium ganaba 4 páginas por 10
+/// saltos). 0.0 = la página no trae bloque repetido.
 fn salto_pagina_necesario(
     bloques_pagina: &[(Bloque, f32)],
     alto_pagina_pt: f32,
     margen_abajo_pt: f32,
+    fondo_repetido: f32,
 ) -> bool {
     let mut ultimo_es_tabla = false;
     let mut hay_contenido = false;
@@ -237,7 +245,7 @@ fn salto_pagina_necesario(
     if !hay_contenido || ultimo_es_tabla {
         return true;
     }
-    let hueco_abajo = (alto_pagina_pt - margen_abajo_pt) - fondo;
+    let hueco_abajo = (alto_pagina_pt - margen_abajo_pt) - fondo.max(fondo_repetido);
     hueco_abajo > 80.0
 }
 
@@ -4282,6 +4290,13 @@ pub fn reconstruir(
     // después de partir (ver recortar_cropbox).
     recortar_cropbox(&mut paginas_expandidas, config);
     let paginas = &paginas_expandidas[..];
+    // (v0.56, P0) Encabezado/pie repetidos: pre-pase sobre todas las
+    // páginas antes de reconstruir (ver
+    // reconstruccion_encabezado_pie): el bloque que se repite en la
+    // mayoría de las páginas va una sola vez a la parte header/footer
+    // del Word, con el número como campo PAGE/NUMPAGES, y se suprime
+    // del cuerpo de cada página (ver `marcar_repetidos` en el bucle).
+    let repetidos = crate::reconstruccion_encabezado_pie::detectar_repetidos(paginas);
     reporte.pliegos_partidos = pliegos_partidos;
     reporte.imposiciones_partidas = imposiciones_partidas;
     reporte.texto_lomo_descartado = texto_lomo_descartado;
@@ -4724,6 +4739,17 @@ pub fn reconstruir(
                 ));
             }
         }
+        // (v0.56, P0) Fragmentos del encabezado/pie repetido de esta
+        // página: ya viven en la parte header/footer del Word (ver el
+        // pre-pase `detectar_repetidos`); no entran al cuerpo, no son
+        // folio y no alimentan `pie_numero`. Tiene prioridad sobre
+        // `solo_numero`: el número de un pie repetido es campo PAGE,
+        // no folio suelto.
+        let repetido = crate::reconstruccion_encabezado_pie::marcar_repetidos(
+            &fragmentos_pagina,
+            pagina,
+            &repetidos,
+        );
         // (v0.42, punto 2) Marcas de producción (slug de
         // maquetación): una línea que combina fecha + hora +
         // «Página N» es marca, no contenido (ver
@@ -4752,6 +4778,11 @@ pub fn reconstruir(
                 // (v0.42, punto 2) La marca de producción no es folio:
                 // su «Página N» no alimenta el campo PAGE del pie.
                 if es_slug[i] {
+                    return false;
+                }
+                // (v0.56, P0) El número de un pie repetido no es
+                // folio suelto: ya es campo PAGE en la parte footer.
+                if repetido[i] {
                     return false;
                 }
                 let t = f.texto.trim();
@@ -4843,7 +4874,7 @@ pub fn reconstruir(
         let mut cuerpo: Vec<Fragmento> = Vec::new();
         let mut rotados: Vec<Fragmento> = Vec::new();
         for (i, frag) in fragmentos_pagina.iter().enumerate() {
-            if solo_numero[i] || es_slug[i] {
+            if solo_numero[i] || es_slug[i] || repetido[i] {
                 continue;
             }
             // Pie de página en espacio de visualización: en una página
@@ -5953,11 +5984,23 @@ pub fn reconstruir(
         // ayudante lo salta). En modo limpio el salto sigue siendo
         // incondicional (su normalización ya lo quita salvo antes de
         // un H1).
+        // (v0.56) El fondo del bloque repetido de esta página (pie o
+        // encabezado que vive en la parte header/footer) también
+        // cuenta como contenido al medir el hueco de abajo: sin él,
+        // suprimir el pie del cuerpo hacía creer que la página
+        // terminaba vacía y el salto forzado volvía.
+        let fondo_repetido = fragmentos_pagina
+            .iter()
+            .zip(repetido.iter())
+            .filter(|(_, r)| **r)
+            .map(|(f, _)| f.y + f.tamano)
+            .fold(0.0f32, f32::max);
         let salto_necesario = config.modo != ModoSalida::Fiel
             || salto_pagina_necesario(
                 &bloques_pagina,
                 pagina.alto_efectivo(),
                 doc.margenes.2,
+                fondo_repetido,
             );
         doc.bloques
             .extend(bloques_pagina.into_iter().map(|(b, _)| b));
@@ -6536,6 +6579,49 @@ pub fn reconstruir(
                 doc.pie_numero_par = Some((imp, par));
             }
         }
+    }
+    // (v0.56, P0) Encabezado/pie repetidos del pre-pase: van al
+    // documento para que el escritor los ponga una sola vez en la
+    // parte header/footer, con el número como campo PAGE/NUMPAGES.
+    // Si el pie repetido trae el número, manda sobre `pie_numero`
+    // (el folio suelto ya no alimenta nada: sus fragmentos se
+    // suprimieron del cuerpo). `total_paginas` es la caché del campo
+    // NUMPAGES. `primera_sin_repetido` pide titlePg en la primera
+    // sección cuando algún bloque falta en la página 1.
+    doc.total_paginas = paginas.len() as u32;
+    doc.encabezado_repetido = repetidos.encabezado;
+    doc.pie_repetido = repetidos.pie;
+    doc.primera_sin_repetido = doc
+        .encabezado_repetido
+        .iter()
+        .chain(doc.pie_repetido.iter())
+        .any(|s| !s.en_primera);
+    if !doc.pie_repetido.is_empty() {
+        reporte.encabezado_repetido = doc.encabezado_repetido.len();
+        reporte.pie_repetido = doc.pie_repetido.len();
+        let detalle = doc
+            .pie_repetido
+            .iter()
+            .map(|s| format!("{} de {} páginas", s.paginas, doc.total_paginas))
+            .collect::<Vec<_>>()
+            .join("; ");
+        reporte.avisos.push(format!(
+            "Pie repetido en encabezado/pie único con campo PAGE ({}).",
+            detalle
+        ));
+    }
+    if !doc.encabezado_repetido.is_empty() {
+        reporte.encabezado_repetido = doc.encabezado_repetido.len();
+        let detalle = doc
+            .encabezado_repetido
+            .iter()
+            .map(|s| format!("{} de {} páginas", s.paginas, doc.total_paginas))
+            .collect::<Vec<_>>()
+            .join("; ");
+        reporte.avisos.push(format!(
+            "Encabezado repetido en parte header única ({}).",
+            detalle
+        ));
     }
     // Folios impresos medidos (v0.42): un folio por página (el primero
     // si una página trajera dos), ordenados por página; el desfase
@@ -8017,7 +8103,7 @@ mod pruebas_pagina_capitulo {
         // termina en la base 800 (fondo 803) → 32 pt vacíos abajo.
         // El texto fluye: no hay salto.
         let bloques = vec![(parrafo(Estilo::Normal, (800.0, 10.0)), 780.0)];
-        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0));
+        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0, 0.0));
     }
 
     #[test]
@@ -8025,7 +8111,7 @@ mod pruebas_pagina_capitulo {
         // El último párrafo termina en la base 400 → 432 pt vacíos:
         // el autor cerró la página (fin de capítulo): sí hay salto.
         let bloques = vec![(parrafo(Estilo::Normal, (400.0, 10.0)), 380.0)];
-        assert!(salto_pagina_necesario(&bloques, 842.0, 7.0));
+        assert!(salto_pagina_necesario(&bloques, 842.0, 7.0, 0.0));
     }
 
     #[test]
@@ -8047,7 +8133,7 @@ mod pruebas_pagina_capitulo {
             },
             38.0,
         )];
-        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0));
+        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0, 0.0));
     }
 
     #[test]
@@ -8068,7 +8154,7 @@ mod pruebas_pagina_capitulo {
             },
             38.0,
         )];
-        assert!(salto_pagina_necesario(&bloques, 842.0, 7.0));
+        assert!(salto_pagina_necesario(&bloques, 842.0, 7.0, 0.0));
     }
 
     #[test]
@@ -8078,7 +8164,7 @@ mod pruebas_pagina_capitulo {
         // SOLO por terminar en tabla: sin esa excepción, la regla lo
         // quitaría. Es lo que protege las 740 pp exactas del padrón.
         let bloques = vec![(tabla_de(vec![(100.0, 60, 10.0)], 0.0), 38.0)];
-        assert!(salto_pagina_necesario(&bloques, 842.0, 7.0));
+        assert!(salto_pagina_necesario(&bloques, 842.0, 7.0, 0.0));
     }
 
     fn cuadro_texto(y_pt: f32, alto_pt: f32, ancla_parrafo: bool) -> Bloque {
@@ -8107,14 +8193,29 @@ mod pruebas_pagina_capitulo {
             (parrafo(Estilo::Normal, (700.0, 10.0)), 680.0),
             (cuadro_texto(800.0, 14.0, false), 800.0),
         ];
-        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0));
+        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0, 0.0));
         // Con ancla a párrafo (y_pt es el dy desde su propia y, 0
         // tras el pase de anclaje: el fondo es y + dy + alto):
         let bloques = vec![
             (parrafo(Estilo::Normal, (700.0, 10.0)), 680.0),
             (cuadro_texto(0.0, 14.0, true), 800.0),
         ];
-        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0));
+        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0, 0.0));
+    }
+
+    #[test]
+    fn salto_no_necesario_pie_repetido_llena_la_pagina() {
+        // (v0.56) El caso del Chromium tras detectar el pie repetido:
+        // el cuerpo termina en la base 700 (fondo 710, 125 pt vacíos
+        // hasta el margen) pero el pie repetido llega hasta y=814
+        // (fondo_repetido 814, solo 21 pt vacíos). El pie vive en la
+        // parte footer del Word, pero sigue siendo contenido de la
+        // página: sin contarlo, la regla creía la página vacía abajo
+        // y devolvía 10 saltos forzados (+4 páginas en LibreOffice).
+        // Sin el fondo repetido, el mismo cuerpo sí pide salto.
+        let bloques = vec![(parrafo(Estilo::Normal, (700.0, 10.0)), 680.0)];
+        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0, 814.0));
+        assert!(salto_pagina_necesario(&bloques, 842.0, 7.0, 0.0));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::pdf_entrada::FormatoImagen;
 use crate::lineas::{Corrida, VertAlign};
 use crate::documento_logico::{
     AlineacionCelda, Bloque, Celda, DocumentoSalida, ElementoFila, Estilo, Fondo, Lista,
-    ParrafoTexto, VMerge,
+    ParrafoTexto, ParteRepetida, SegmentoRepetido, VMerge,
 };
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -603,6 +603,17 @@ struct Ctx {
     rel_headers: Vec<String>,
     /// Encabezado vacío de primera página (solo si hay portada y fondo).
     rel_header_first: Option<String>,
+    /// Pie de primera página (v0.56): solo si algún bloque repetido
+    /// falta en la página 1 (titlePg) o si hay portada y el pie
+    /// repetido sí está en ella.
+    rel_footer_first: Option<String>,
+    /// El documento trae un encabezado repetido detectado (v0.56):
+    /// hay parte header de texto aunque no haya fondos.
+    hay_encabezado_texto: bool,
+    /// Algún bloque repetido falta en la primera página (v0.56): la
+    /// primera sección lleva titlePg con encabezado/pie de primera
+    /// página.
+    primera_sin_repetido: bool,
     hay_listas: bool,
     hay_notas: bool,
     hay_fondo: bool,
@@ -769,6 +780,9 @@ fn construir_ctx(doc: &DocumentoSalida) -> Ctx {
         rel_settings: None,
         rel_headers: Vec::new(),
         rel_header_first: None,
+        rel_footer_first: None,
+        hay_encabezado_texto: !doc.encabezado_repetido.is_empty(),
+        primera_sin_repetido: doc.primera_sin_repetido,
         hay_listas,
         hay_notas,
         hay_fondo,
@@ -805,20 +819,29 @@ fn construir_ctx(doc: &DocumentoSalida) -> Ctx {
         ctx.rel_comments = Some(format!("rId{}", siguiente));
         siguiente += 1;
     }
-    if doc.pie_numero.is_some() {
+    if doc.pie_numero.is_some() || !doc.pie_repetido.is_empty() {
         ctx.rel_footer = Some(format!("rId{}", siguiente));
         siguiente += 1;
     }
-    if doc.pie_numero_par.is_some() {
+    // (v0.56) El folio alterna por paridad cuando lo hace el folio
+    // suelto (pie_numero_par) o cuando el pie repetido alterna de
+    // lado (alineacion_par): en ambos casos hay pie par y settings.
+    if doc.pie_numero_par.is_some()
+        || doc
+            .pie_repetido
+            .iter()
+            .any(|s| s.alineacion_par.is_some())
+    {
         ctx.rel_footer_par = Some(format!("rId{}", siguiente));
         siguiente += 1;
         ctx.rel_settings = Some(format!("rId{}", siguiente));
         siguiente += 1;
     }
-    if hay_fondo {
+    if hay_fondo || !doc.encabezado_repetido.is_empty() {
         // Una relación por sección del cuerpo (header1.xml,
         // header2.xml, ...). Si por algún motivo no hay lista de
-        // secciones, una sola con todos los fondos (como antes).
+        // secciones, una sola con todos los fondos (como antes). Sin
+        // fondos, una sola parte con el texto repetido.
         let n_secciones = if doc.fondos_seccion.is_empty() {
             1
         } else {
@@ -829,10 +852,22 @@ fn construir_ctx(doc: &DocumentoSalida) -> Ctx {
             siguiente += 1;
         }
     }
-    if hay_fondo && hay_portada {
-        // Encabezado vacío de primera página: en la portada no aparecen
-        // ni los logos ni la banda del membrete.
+    // (v0.56) Primera página distinta: el encabezado/pie de primera
+    // página existe si hay portada con fondo (como antes), si algún
+    // bloque repetido falta en la página 1 (titlePg), o si hay
+    // portada y el encabezado repetido sí está en ella (la portada
+    // lo muestra, pero sin el membrete).
+    let encabezado_en_primera = doc.encabezado_repetido.iter().any(|s| s.en_primera);
+    let pie_en_primera = doc.pie_repetido.iter().any(|s| s.en_primera);
+    if (hay_fondo && hay_portada)
+        || doc.primera_sin_repetido
+        || (hay_portada && encabezado_en_primera)
+    {
         ctx.rel_header_first = Some(format!("rId{}", siguiente));
+        siguiente += 1;
+    }
+    if doc.primera_sin_repetido || (hay_portada && pie_en_primera) {
+        ctx.rel_footer_first = Some(format!("rId{}", siguiente));
         siguiente += 1;
     }
     for (i, _) in doc.medios.iter().enumerate() {
@@ -910,9 +945,9 @@ fn xml_content_types(ctx: &Ctx) -> String {
     if ctx.rel_settings.is_some() {
         s.push_str(r#"<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#);
     }
-    if ctx.hay_fondo {
+    if ctx.hay_fondo || ctx.hay_encabezado_texto {
         // Un encabezado por sección del cuerpo (header1.xml,
-        // header2.xml, ...), cada uno con sus fondos.
+        // header2.xml, ...), cada uno con sus fondos y/o su texto.
         let n = if ctx.rel_headers.is_empty() {
             1
         } else {
@@ -927,6 +962,9 @@ fn xml_content_types(ctx: &Ctx) -> String {
     }
     if ctx.rel_header_first.is_some() {
         s.push_str(r#"<Override PartName="/word/headerFirst.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>"#);
+    }
+    if ctx.rel_footer_first.is_some() {
+        s.push_str(r#"<Override PartName="/word/footerFirst.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>"#);
     }
     s.push_str(r#"<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>"#);
     s
@@ -984,6 +1022,12 @@ fn xml_document_rels(doc: &DocumentoSalida, ctx: &Ctx) -> String {
     if let Some(r) = &ctx.rel_header_first {
         s.push_str(&format!(
             r#"<Relationship Id="{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="headerFirst.xml"/>"#,
+            r
+        ));
+    }
+    if let Some(r) = &ctx.rel_footer_first {
+        s.push_str(&format!(
+            r#"<Relationship Id="{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footerFirst.xml"/>"#,
             r
         ));
     }
@@ -3163,27 +3207,36 @@ fn xml_footnotes(doc: &DocumentoSalida, ctx: &Ctx) -> String {
 /// del texto, cada una en su posición y tamaño de la página. Las
 /// relaciones de las imágenes son locales a este encabezado
 /// (headerN.xml.rels): rId1, rId2, ... en el orden de `fondos`.
-fn xml_header(fondos: &[&Fondo]) -> String {
+/// Encabezado de sección: los párrafos de texto del encabezado
+/// repetido (v0.56, `texto`, vacío si no hay) y el párrafo con los
+/// fondos (imágenes de membrete). El texto va primero: es el
+/// contenido del encabezado; los fondos van detrás, anclados.
+fn xml_header(fondos: &[&Fondo], texto: &str) -> String {
     let mut s = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:p>"#,
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
     );
-    let mut id_dibujo = 1u32;
-    for (i, fondo) in fondos.iter().enumerate() {
-        let rel = format!("rId{}", i + 1);
-        s.push_str("<w:r>");
-        s.push_str(&xml_dibujo_anclado(
-            &rel,
-            fondo.x_pt,
-            fondo.y_pt,
-            fondo.ancho_pt,
-            fondo.alto_pt,
-            id_dibujo,
-        ));
-        id_dibujo += 1;
-        s.push_str("</w:r>");
+    s.push_str(texto);
+    if !fondos.is_empty() {
+        s.push_str("<w:p>");
+        let mut id_dibujo = 1u32;
+        for (i, fondo) in fondos.iter().enumerate() {
+            let rel = format!("rId{}", i + 1);
+            s.push_str("<w:r>");
+            s.push_str(&xml_dibujo_anclado(
+                &rel,
+                fondo.x_pt,
+                fondo.y_pt,
+                fondo.ancho_pt,
+                fondo.alto_pt,
+                id_dibujo,
+            ));
+            id_dibujo += 1;
+            s.push_str("</w:r>");
+        }
+        s.push_str("</w:p>");
     }
-    s.push_str("</w:p></w:hdr>");
+    s.push_str("</w:hdr>");
     s
 }
 
@@ -3278,7 +3331,12 @@ fn xml_footer_con(prefijo: &str, sufijo: &str, alineacion: &str, pagina_inicial:
     s
 }
 
-fn xml_footer(doc: &DocumentoSalida) -> String {
+fn xml_footer(doc: &DocumentoSalida, ctx: &Ctx) -> String {
+    // (v0.56, P0) Si hay pie repetido detectado, manda sobre el
+    // folio suelto: el pie es el bloque completo con su campo PAGE.
+    if !doc.pie_repetido.is_empty() {
+        return xml_footer_repetido(doc, false, ctx);
+    }
     let (prefijo, sufijo, alineacion) = doc
         .pie_numero
         .as_ref()
@@ -3291,13 +3349,302 @@ fn xml_footer(doc: &DocumentoSalida) -> String {
 /// Pie de las páginas pares (v0.31): el folio de las páginas pares
 /// cuando alterna por paridad. Su primera página par es la 2 (con o
 /// sin portada: la portada es la 1 y el cuerpo empieza en la 2).
-fn xml_footer_par(doc: &DocumentoSalida) -> String {
+fn xml_footer_par(doc: &DocumentoSalida, ctx: &Ctx) -> String {
+    // (v0.56, P0) Pie par del pie repetido que alterna de lado.
+    if !doc.pie_repetido.is_empty()
+        && doc.pie_repetido.iter().any(|s| s.alineacion_par.is_some())
+    {
+        return xml_footer_repetido(doc, true, ctx);
+    }
     let (prefijo, sufijo, alineacion) = doc
         .pie_numero_par
         .as_ref()
         .map(|(_, (p, s, a))| (p.as_str(), s.as_str(), a.as_str()))
         .unwrap_or(("", "", "center"));
     xml_footer_con(prefijo, sufijo, alineacion, "2")
+}
+
+/// Párrafo de un bloque repetido (v0.56): una línea del encabezado
+/// o pie con sus corridas de texto y sus campos PAGE/NUMPAGES.
+/// `pagina_inicial` es el valor en caché del campo PAGE (la primera
+/// página que usa esta parte); `total` es el valor en caché de
+/// NUMPAGES. El tamaño del estilo es el de la primera corrida: en
+/// modo limpio las corridas de ese tamaño heredan el estilo.
+/// Espaciado explícito de un párrafo de encabezado/pie repetido
+/// (v0.56): antes 0, después 0 y altura de línea exacta de 1,2× el
+/// tamaño mayor del texto. Sin él, el párrafo hereda el
+/// `w:spacing w:after="120"` del Normal (y del pPrDefault) y el pie
+/// mide 6 pt más que su texto: en LibreOffice ese exceso recorta el
+/// cuerpo en cada página (la primaria pasaba de 15 a 21 páginas; con
+/// el espaciado explícito, 16). Sin texto (segmento de solo campos)
+/// se usa la línea automática con el mismo antes/después 0.
+fn espaciado_repetido(tamano_max_pt: f32) -> String {
+    if tamano_max_pt > 0.0 {
+        let linea = (tamano_max_pt * 1.2 * 20.0).round() as u32;
+        format!(
+            "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"{}\" w:lineRule=\"exact\"/>",
+            linea.max(24)
+        )
+    } else {
+        "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>".to_string()
+    }
+}
+
+fn xml_parrafo_repetido(
+    seg: &SegmentoRepetido,
+    alineacion: &str,
+    pagina_inicial: &str,
+    total: u32,
+    ctx: &Ctx,
+) -> String {
+    let primera_texto = seg.partes.iter().find_map(|p| {
+        if let ParteRepetida::Texto(c) = p {
+            Some(c)
+        } else {
+            None
+        }
+    });
+    let tamano = primera_texto.map(|c| c.tamano).unwrap_or(0.0);
+    // La altura de línea exacta se mide con el tamaño mayor: si un
+    // campo PAGE/NUMPAGES hereda el tamaño del documento (mayor que
+    // el texto del pie) y la línea es exacta, Word lo recorta.
+    let tamano_max = seg
+        .partes
+        .iter()
+        .filter_map(|p| {
+            if let ParteRepetida::Texto(c) = p {
+                Some(c.tamano)
+            } else {
+                None
+            }
+        })
+        .fold(0.0f32, f32::max);
+    // Las corridas de campo llevan la fuente, el tamaño y el color
+    // del texto que las rodea: sin rPr heredan el tamaño del
+    // documento y el número se ve más grande que el pie (el Chromium:
+    // texto 6 pt, número a 11 pt).
+    let rpr_campo = match primera_texto {
+        Some(c) => {
+            let sz = (c.tamano * 2.0).round() as u32;
+            let color = c
+                .color
+                .map(|(r, g, b)| format!("<w:color w:val=\"{:02X}{:02X}{:02X}\"/>", r, g, b))
+                .unwrap_or_default();
+            format!(
+                "<w:rPr><w:rFonts w:ascii=\"{f}\" w:hAnsi=\"{f}\" w:cs=\"{f}\"/>{color}<w:sz w:val=\"{sz}\"/><w:szCs w:val=\"{sz}\"/></w:rPr>",
+                f = c.fuente,
+                color = color,
+                sz = sz,
+            )
+        }
+        None => String::new(),
+    };
+    let ppr = PPr::new()
+        .con("w:jc", format!("<w:jc w:val=\"{}\"/>", alineacion))
+        .con("w:spacing", espaciado_repetido(tamano_max))
+        .a_xml();
+    let mut s = String::from("<w:p>");
+    s.push_str(&ppr);
+    for parte in &seg.partes {
+        match parte {
+            ParteRepetida::Texto(c) => {
+                s.push_str(&xml_corrida(c, &ctx.idioma, ctx, tamano));
+            }
+            ParteRepetida::Pagina => {
+                s.push_str(&format!("<w:r>{}<w:fldChar w:fldCharType=\"begin\"/></w:r>", rpr_campo));
+                s.push_str(&format!("<w:r>{}<w:instrText xml:space=\"preserve\"> PAGE </w:instrText></w:r>", rpr_campo));
+                s.push_str(&format!("<w:r>{}<w:fldChar w:fldCharType=\"separate\"/></w:r>", rpr_campo));
+                s.push_str(&format!("<w:r>{}<w:t>{}</w:t></w:r>", rpr_campo, pagina_inicial));
+                s.push_str(&format!("<w:r>{}<w:fldChar w:fldCharType=\"end\"/></w:r>", rpr_campo));
+            }
+            ParteRepetida::TotalPaginas => {
+                s.push_str(&format!("<w:r>{}<w:fldChar w:fldCharType=\"begin\"/></w:r>", rpr_campo));
+                s.push_str(&format!("<w:r>{}<w:instrText xml:space=\"preserve\"> NUMPAGES </w:instrText></w:r>", rpr_campo));
+                s.push_str(&format!("<w:r>{}<w:fldChar w:fldCharType=\"separate\"/></w:r>", rpr_campo));
+                s.push_str(&format!("<w:r>{}<w:t>{}</w:t></w:r>", rpr_campo, total));
+                s.push_str(&format!("<w:r>{}<w:fldChar w:fldCharType=\"end\"/></w:r>", rpr_campo));
+            }
+        }
+    }
+    s.push_str("</w:p>");
+    s
+}
+
+/// Pie con los bloques repetidos detectados (v0.56): un párrafo
+/// por línea, con el número como campo PAGE/NUMPAGES. `par` = pie
+/// de las páginas pares (alineación de paridad). El valor en caché
+/// del campo PAGE es la primera página que usa este pie: 2 si hay
+/// portada o si el bloque falta en la página 1, 1 si no.
+fn xml_footer_repetido(doc: &DocumentoSalida, par: bool, ctx: &Ctx) -> String {
+    let pagina_inicial = if par {
+        "2"
+    } else if tiene_portada(doc) || doc.primera_sin_repetido {
+        "2"
+    } else {
+        "1"
+    };
+    let mut s = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+    );
+    for seg in &doc.pie_repetido {
+        let alineacion = if par {
+            seg.alineacion_par.as_deref().unwrap_or(&seg.alineacion)
+        } else {
+            &seg.alineacion
+        };
+        s.push_str(&xml_parrafo_repetido(
+            seg,
+            alineacion,
+            pagina_inicial,
+            doc.total_paginas,
+            ctx,
+        ));
+    }
+    s.push_str("</w:ftr>");
+    s
+}
+
+/// Párrafos de texto de un encabezado repetido (v0.56): una línea
+/// por segmento. Vacío si no hay encabezado repetido.
+fn xml_parrafos_encabezado(doc: &DocumentoSalida, ctx: &Ctx) -> String {
+    let pagina_inicial = if tiene_portada(doc) || doc.primera_sin_repetido {
+        "2"
+    } else {
+        "1"
+    };
+    let mut s = String::new();
+    for seg in &doc.encabezado_repetido {
+        s.push_str(&xml_parrafo_repetido(
+            seg,
+            &seg.alineacion,
+            pagina_inicial,
+            doc.total_paginas,
+            ctx,
+        ));
+    }
+    s
+}
+
+/// Encabezado de primera página (v0.56): los bloques repetidos que
+/// sí están en la página 1 (o vacío, como antes, si no hay ninguno:
+/// portada sin membrete).
+fn xml_header_primera(doc: &DocumentoSalida, ctx: &Ctx) -> String {
+    let mut s = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+    );
+    let mut hay = false;
+    for seg in &doc.encabezado_repetido {
+        if seg.en_primera {
+            s.push_str(&xml_parrafo_repetido(
+                seg,
+                &seg.alineacion,
+                "1",
+                doc.total_paginas,
+                ctx,
+            ));
+            hay = true;
+        }
+    }
+    if !hay {
+        // Párrafo vacío con el mismo espaciado explícito que el
+        // repetido: sin él hereda el after=120 del Normal y el pie
+        // vacío de primera página también recorta el cuerpo.
+        s.push_str("<w:p><w:pPr>");
+        s.push_str(&espaciado_repetido(0.0));
+        s.push_str("</w:pPr></w:p>");
+    }
+    s.push_str("</w:hdr>");
+    s
+}
+
+/// Pie de primera página (v0.56): igual que el encabezado de
+/// primera página, para los pies repetidos.
+fn xml_footer_primera(doc: &DocumentoSalida, ctx: &Ctx) -> String {
+    let mut s = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+    );
+    let mut hay = false;
+    for seg in &doc.pie_repetido {
+        if seg.en_primera {
+            s.push_str(&xml_parrafo_repetido(
+                seg,
+                &seg.alineacion,
+                "1",
+                doc.total_paginas,
+                ctx,
+            ));
+            hay = true;
+        }
+    }
+    if !hay {
+        // Párrafo vacío con el mismo espaciado explícito que el
+        // repetido (ver el encabezado de primera página).
+        s.push_str("<w:p><w:pPr>");
+        s.push_str(&espaciado_repetido(0.0));
+        s.push_str("</w:pPr></w:p>");
+    }
+    s.push_str("</w:ftr>");
+    s
+}
+
+/// ¿Este sectPr es el primero del documento y lleva titlePg +
+/// referencias de primera página? (v0.56) Solo el primer sectPr
+/// del documento (con portada, el de la portada; sin ella, el
+/// primer cierre de sección o de columnas, o el sectPr final si no
+/// hay cierres) y solo cuando algún bloque repetido falta en la
+/// página 1. `primera` la lleva el escritor (ver primera_sectpr).
+fn es_primera_sectpr(ctx: &Ctx, primera: bool) -> bool {
+    primera && ctx.primera_sin_repetido
+}
+
+/// Referencia de encabezado de primera página (v0.56): va junto a
+/// la de por defecto, ANTES de las de pie (en CT_SectPr todas las
+/// headerReference van antes que las footerReference).
+fn ref_header_primera(ctx: &Ctx, primera: bool) -> String {
+    if es_primera_sectpr(ctx, primera) {
+        ctx.rel_header_first
+            .as_ref()
+            .map(|r| {
+                format!(
+                    r#"<w:headerReference w:type="first" r:id="{}"/>"#,
+                    r
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+/// Referencia de pie de primera página (v0.56): va con las de pie,
+/// tras la de por defecto y la par.
+fn ref_footer_primera(ctx: &Ctx, primera: bool) -> String {
+    if es_primera_sectpr(ctx, primera) {
+        ctx.rel_footer_first
+            .as_ref()
+            .map(|r| {
+                format!(
+                    r#"<w:footerReference w:type="first" r:id="{}"/>"#,
+                    r
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+/// titlePg del primer sectPr (v0.56): misma condición que las
+/// referencias (en CT_SectPr va al final, tras pgNumType/cols).
+fn title_pg_primera(ctx: &Ctx, primera: bool) -> &'static str {
+    if es_primera_sectpr(ctx, primera) {
+        "<w:titlePg/>"
+    } else {
+        ""
+    }
 }
 
 /// Ajustes del documento (v0.31): solo se emite cuando el folio
@@ -3324,6 +3671,8 @@ fn sect_columnas(
     ancho_pt: f32,
     alto_pt: f32,
     pg_num_type: &str,
+    // ¿Es el primer sectPr del documento? (v0.56, titlePg).
+    primera: bool,
 ) -> String {
     let mut sect = String::from("<w:sectPr>");
     if let Some(r) = ctx.rel_headers.get(seccion) {
@@ -3332,7 +3681,9 @@ fn sect_columnas(
             r
         ));
     }
+    sect.push_str(&ref_header_primera(ctx, primera));
     sect.push_str(&xml_footer_refs(ctx));
+    sect.push_str(&ref_footer_primera(ctx, primera));
     sect.push_str("<w:type w:val=\"continuous\"/>");
     sect.push_str(&xml_pg_sz(ancho_pt, alto_pt));
     sect.push_str(&xml_pg_mar(margenes));
@@ -3349,6 +3700,7 @@ fn sect_columnas(
     } else {
         sect.push_str("<w:cols w:num=\"1\"/>");
     }
+    sect.push_str(title_pg_primera(ctx, primera));
     sect.push_str("</w:sectPr>");
     sect
 }
@@ -3539,6 +3891,11 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
     // primero se ancla en el desfase del primer folio.
     let mut reinicio_visible_hecho = false;
     let mut bloques = doc.bloques.iter().peekable();
+    // (v0.56) ¿El próximo sectPr que se emita es el primero del
+    // documento? Solo ese lleva titlePg + referencias de primera
+    // página. Con portada, el primero es el de la portada (se pone
+    // a false al emitirlo, abajo).
+    let mut primera_sectpr = true;
     if ctx.hay_portada {
         // La portada va a sangre en su propia sección (márgenes cero, la
         // imagen en línea a tamaño completo de la primera página) y sin
@@ -3567,6 +3924,14 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                     r
                 ));
             }
+            // (v0.56) Pie de primera página: la portada también puede
+            // llevar el pie repetido (o no llevarlo, si falta en ella).
+            if let Some(r) = &ctx.rel_footer_first {
+                sect.push_str(&format!(
+                    r#"<w:footerReference w:type="first" r:id="{}"/>"#,
+                    r
+                ));
+            }
             sect.push_str("<w:type w:val=\"nextPage\"/>");
             sect.push_str(&xml_pg_sz(ancho_pag, alto_pag));
             sect.push_str("<w:pgMar w:top=\"0\" w:right=\"0\" w:bottom=\"0\" w:left=\"0\" w:header=\"0\" w:footer=\"0\" w:gutter=\"0\"/>");
@@ -3592,10 +3957,16 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 reinicio_visible_hecho = true;
             }
             sect.push_str(&pg_num_type);
-            if ctx.rel_header_first.is_some() {
+            // (v0.56) titlePg si hay alguna parte de primera página
+            // (encabezado o pie): sin él Word ignora las referencias
+            // de primera página.
+            if ctx.rel_header_first.is_some() || ctx.rel_footer_first.is_some() {
                 sect.push_str("<w:titlePg/>");
             }
             sect.push_str("</w:sectPr>");
+            // (v0.56) El sectPr de la portada era el primero del
+            // documento: los siguientes ya no llevan titlePg.
+            primera_sectpr = false;
             let ppr = PPr::new()
                 .con(
                     "w:spacing",
@@ -4544,7 +4915,9 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         r
                     ));
                 }
+                sect.push_str(&ref_header_primera(ctx, primera_sectpr));
                 sect.push_str(&xml_footer_refs(ctx));
+                sect.push_str(&ref_footer_primera(ctx, primera_sectpr));
                 sect.push_str("<w:type w:val=\"nextPage\"/>");
                 sect.push_str(&xml_pg_sz(*ancho_pt, *alto_pt));
                 // (v0.33) Una sección de paneles impuestos lleva sus
@@ -4585,7 +4958,11 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                     reinicio_visible_hecho = true;
                 }
                 sect.push_str(&pg_num_type);
+                sect.push_str(title_pg_primera(ctx, primera_sectpr));
                 sect.push_str("</w:sectPr>");
+                // (v0.56) Este era el primer sectPr del documento (o
+                // no): los siguientes ya no llevan titlePg.
+                primera_sectpr = false;
                 cerrar_con_sectpr(&mut s, span_anterior, &sect, &mut salto_pendiente);
                 seccion += 1;
                 // (v0.42) La sección que empieza aquí arranca en la
@@ -4643,7 +5020,11 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         cierre_ancho,
                         cierre_alto,
                         &pg_num_type,
+                        primera_sectpr,
                     );
+                    // (v0.56) Este era el primer sectPr del documento
+                    // (o no): los siguientes ya no llevan titlePg.
+                    primera_sectpr = false;
                     cerrar_con_sectpr(&mut s, span_anterior, &sect, &mut salto_pendiente);
                     // La sección siguiente empieza en la página de
                     // este cierre (o en la siguiente si la región
@@ -4687,7 +5068,9 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
             r
         ));
     }
+    s.push_str(&ref_header_primera(ctx, primera_sectpr));
     s.push_str(&xml_footer_refs(ctx));
+    s.push_str(&ref_footer_primera(ctx, primera_sectpr));
     s.push_str(&xml_pg_sz(ancho_fin, alto_fin));
     // (v0.33) Si la última sección es de paneles impuestos, sus
     // márgenes mínimos; si no, los globales del documento con el
@@ -4714,6 +5097,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
             (espacio_actual * 20.0).round() as i32
         ));
     }
+    s.push_str(title_pg_primera(ctx, primera_sectpr));
     s.push_str("</w:sectPr>");
     s.push_str("</w:body></w:document>");
     s
@@ -5048,43 +5432,63 @@ pub fn escribir_docx(doc: &DocumentoSalida) -> Result<Vec<u8>, Box<dyn Error>> {
         ));
     }
     if ctx.rel_footer.is_some() {
-        archivos.push(("word/footer1.xml".to_string(), xml_footer(doc).into_bytes()));
+        archivos.push((
+            "word/footer1.xml".to_string(),
+            xml_footer(doc, &ctx).into_bytes(),
+        ));
     }
     if ctx.rel_footer_par.is_some() {
-        archivos.push(("word/footer2.xml".to_string(), xml_footer_par(doc).into_bytes()));
+        archivos.push((
+            "word/footer2.xml".to_string(),
+            xml_footer_par(doc, &ctx).into_bytes(),
+        ));
     }
     if ctx.rel_settings.is_some() {
         archivos.push(("word/settings.xml".to_string(), xml_settings().into_bytes()));
     }
-    if ctx.hay_fondo {
+    if ctx.hay_fondo || ctx.hay_encabezado_texto {
         // Un encabezado por sección del cuerpo (header1.xml,
-        // header2.xml, ...), cada uno con sus fondos; una sección sin
-        // fondos lleva el encabezado vacío (sin .rels).
+        // header2.xml, ...), cada uno con sus fondos y el texto
+        // repetido (v0.56); una sección sin fondos ni texto lleva el
+        // encabezado vacío (sin .rels).
         let secciones: Vec<Vec<usize>> = if doc.fondos_seccion.is_empty() {
             vec![(0..doc.fondos.len()).collect()]
         } else {
             doc.fondos_seccion.clone()
         };
+        let texto = xml_parrafos_encabezado(doc, &ctx);
         for (k, indices) in secciones.iter().enumerate() {
             let fondos: Vec<&Fondo> =
                 indices.iter().filter_map(|i| doc.fondos.get(*i)).collect();
             let nombre = format!("word/header{}.xml", k + 1);
-            if fondos.is_empty() {
+            if fondos.is_empty() && texto.is_empty() {
                 archivos.push((nombre, xml_header_vacio().into_bytes()));
             } else {
-                archivos.push((nombre, xml_header(&fondos).into_bytes()));
-                archivos.push((
-                    format!("word/_rels/header{}.xml.rels", k + 1),
-                    xml_header_rels(&fondos, doc).into_bytes(),
-                ));
+                archivos.push((nombre, xml_header(&fondos, &texto).into_bytes()));
+                if !fondos.is_empty() {
+                    archivos.push((
+                        format!("word/_rels/header{}.xml.rels", k + 1),
+                        xml_header_rels(&fondos, doc).into_bytes(),
+                    ));
+                }
             }
         }
     }
     if ctx.rel_header_first.is_some() {
-        // Encabezado vacío de primera página (portada sin membrete).
+        // Encabezado de primera página (v0.56): vacío (portada sin
+        // membrete) o con los bloques repetidos que sí están en la
+        // página 1.
         archivos.push((
             "word/headerFirst.xml".to_string(),
-            xml_header_vacio().into_bytes(),
+            xml_header_primera(doc, &ctx).into_bytes(),
+        ));
+    }
+    if ctx.rel_footer_first.is_some() {
+        // Pie de primera página (v0.56): vacío o con los pies
+        // repetidos que sí están en la página 1.
+        archivos.push((
+            "word/footerFirst.xml".to_string(),
+            xml_footer_primera(doc, &ctx).into_bytes(),
         ));
     }
     for (i, medio) in doc.medios.iter().enumerate() {
@@ -5518,6 +5922,26 @@ mod pruebas {
         assert!(partir_linea_indice(&linea).is_none());
         let linea2 = vec![corrida("Texto sin número", 10.5, None, "Frutiger")];
         assert!(partir_linea_indice(&linea2).is_none());
+    }
+
+    #[test]
+    fn espaciado_repetido_sin_herencia_del_normal() {
+        // (v0.56) El pie de primaria (5 pt) lleva línea exacta de
+        // 6 pt (120 twips) y antes/después 0: sin el espaciado
+        // explícito hereda el after=120 del Normal y LibreOffice
+        // recorta el cuerpo en cada página (15 → 21 pp).
+        use super::espaciado_repetido;
+        let e = espaciado_repetido(5.0);
+        assert!(e.contains("w:before=\"0\""), "{e}");
+        assert!(e.contains("w:after=\"0\""), "{e}");
+        assert!(e.contains("w:line=\"120\""), "{e}");
+        assert!(e.contains("w:lineRule=\"exact\""), "{e}");
+        let e11 = espaciado_repetido(11.0);
+        assert!(e11.contains("w:line=\"264\""), "{e11}");
+        let e0 = espaciado_repetido(0.0);
+        assert!(e0.contains("w:line=\"240\""), "{e0}");
+        assert!(e0.contains("w:lineRule=\"auto\""), "{e0}");
+        assert!(e0.contains("w:after=\"0\""), "{e0}");
     }
 
     #[test]

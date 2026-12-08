@@ -33,6 +33,7 @@ pub mod pdf_entrada_texto;
 pub mod pdf_entrada_dibujos;
 pub mod reconstruccion_listas;
 pub mod reconstruccion_figuras;
+pub mod reconstruccion_encabezado_pie;
 pub mod reconstruccion_parrafos;
 pub mod reconstruccion_tablas;
 pub mod reconstruccion_orden;

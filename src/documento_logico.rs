@@ -644,6 +644,44 @@ pub struct ParrafoTexto {
     pub centrado: bool,
 }
 
+/// Parte de un encabezado o pie repetido detectado (v0.56): texto
+/// literal con su formato, o un campo de página (PAGE / NUMPAGES)
+/// que reemplaza el número que cambia de página en página. El
+/// escritor emite el texto como corrida y el campo como fldChar con
+/// su valor en caché.
+#[derive(Debug, Clone)]
+pub enum ParteRepetida {
+    Texto(Corrida),
+    Pagina,
+    TotalPaginas,
+}
+
+/// Encabezado o pie repetido en las páginas del PDF (v0.56, P0 de
+/// la verificación de la comparación de motores): una línea de
+/// texto que se repite en la mayoría de las páginas con la misma
+/// plantilla (mismo texto salvo el número de página) y la misma
+/// alineación, en la misma posición vertical (±6 pt). El escritor
+/// la pone una sola vez en la parte header/footer del Word, con el
+/// número como campo PAGE/NUMPAGES; la reconstrucción suprime el
+/// bloque del cuerpo de cada página, así que corregir el nombre en
+/// el pie corrige todos (la edición de Apryse).
+#[derive(Debug, Clone)]
+pub struct SegmentoRepetido {
+    /// Las partes de la línea, en orden: texto literal y campos.
+    pub partes: Vec<ParteRepetida>,
+    /// Alineación del bloque ("left", "center", "right").
+    pub alineacion: String,
+    /// Alineación en las páginas pares, si el bloque alterna de
+    /// lado por paridad (mismo texto, otro lado). None = igual.
+    pub alineacion_par: Option<String>,
+    /// ¿Aparece en la primera página del PDF?
+    pub en_primera: bool,
+    /// En cuántas páginas aparece.
+    pub paginas: usize,
+    /// Posición vertical mediana en el PDF, en puntos (desde arriba).
+    pub y_mediana: f32,
+}
+
 /// Documento reconstruido, listo para escribir como .docx.
 #[derive(Debug, Default, Clone)]
 pub struct DocumentoSalida {
@@ -721,6 +759,22 @@ pub struct DocumentoSalida {
     /// páginas pares), cada uno (prefijo, sufijo, alineación). None =
     /// el folio no alterna (se usa pie_numero para todas las páginas).
     pub pie_numero_par: Option<((String, String, String), (String, String, String))>,
+    /// Encabezado repetido detectado (v0.56): una o más líneas que se
+    /// repiten en la mayoría de las páginas del PDF. Vacío = no se
+    /// detectó (el escritor no escribe parte header de texto).
+    pub encabezado_repetido: Vec<SegmentoRepetido>,
+    /// Pie repetido detectado (v0.56): igual que encabezado_repetido,
+    /// para la zona del pie. Vacío = no se detectó.
+    pub pie_repetido: Vec<SegmentoRepetido>,
+    /// ¿Un bloque repetido falta en la primera página del PDF? Si es
+    /// así, la primera sección lleva titlePg con un encabezado/pie de
+    /// primera página (con los bloques que sí están en la página 1, o
+    /// vacío si no hay ninguno), para que Word no ponga el bloque
+    /// repetido también en la página 1.
+    pub primera_sin_repetido: bool,
+    /// Total de páginas del PDF (v0.56): la caché del campo NUMPAGES
+    /// en el pie repetido. 0 = no medido.
+    pub total_paginas: u32,
     /// Interlineado medido en las celdas de tabla (múltiplo del sencillo
     /// de Word): mediana de los huecos entre baselines de líneas de una
     /// misma celda, dividida por el sencillo estimado (1.2 × tamaño).
@@ -933,6 +987,12 @@ pub struct ReporteReconstruccion {
     /// El pie trae número de página y se escribió como campo PAGE
     /// (v0.11).
     pub pie_numero: bool,
+    /// Líneas de encabezado repetido llevadas a una única parte
+    /// header (v0.56, P0): 0 = no se detectó ningún bloque repetido.
+    pub encabezado_repetido: usize,
+    /// Líneas de pie repetido llevadas a una única parte footer
+    /// (v0.56, P0): 0 = no se detectó ningún bloque repetido.
+    pub pie_repetido: usize,
     /// Anotaciones sin equivalente en Word (v0.11).
     pub anotaciones_sin_equivalente: usize,
     /// Simplificaciones del modo limpio (v0.43): todas en 0 en modo

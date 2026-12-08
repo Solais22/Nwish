@@ -148,6 +148,10 @@ pub struct ReporteConversion {
     /// El pie trae número de página y se escribió como campo PAGE
     /// (v0.11).
     pub pie_numero: bool,
+    /// Líneas de encabezado/pie repetido llevadas a una única parte
+    /// header/footer (v0.56, P0): 0 = no se detectó ningún bloque.
+    pub encabezado_repetido: usize,
+    pub pie_repetido: usize,
     /// Anotaciones sin equivalente en Word (v0.11).
     pub anotaciones_sin_equivalente: usize,
     /// Caracteres de control saneados al escribir el XML (v0.11, bug
@@ -613,6 +617,18 @@ impl ReporteConversion {
         }
         if self.pie_numero {
             s.push_str("Número de página del pie: campo PAGE\n");
+        }
+        if self.encabezado_repetido > 0 {
+            s.push_str(&format!(
+                "Encabezado repetido en parte header única: {} línea(s)\n",
+                self.encabezado_repetido
+            ));
+        }
+        if self.pie_repetido > 0 {
+            s.push_str(&format!(
+                "Pie repetido en parte footer única con campo PAGE: {} línea(s)\n",
+                self.pie_repetido
+            ));
         }
         if self.anotaciones_sin_equivalente > 0 {
             s.push_str(&format!(
@@ -1412,6 +1428,8 @@ fn convertir_pdf_a_word_interno(
     reporte.resaltados = rep_rec.resaltados;
     reporte.cuadros_texto = rep_rec.cuadros_texto;
     reporte.pie_numero = rep_rec.pie_numero;
+    reporte.encabezado_repetido = rep_rec.encabezado_repetido;
+    reporte.pie_repetido = rep_rec.pie_repetido;
     // Folios impresos medidos (v0.42): van al pgNumType cuando el PDF
     // no trae /PageLabels.
     reporte.folios_medidos = doc.folios_medidos.len();
