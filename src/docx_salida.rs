@@ -1999,21 +1999,29 @@ fn xml_parrafo(
                 };
                 // El espacio-después de ESTE párrafo, medido del PDF,
                 // manda sobre la mediana del documento (v0.4); en listas
-                // sigue mandando la mediana de la lista.
+                // sigue mandando la mediana de la lista. (v0.55, R2b)
+                // Un párrafo SIN después medido (último de su lote: lo
+                // que sigue no es una línea de texto) NO lleva la
+                // mediana del documento: ese valor plano se pagaba
+                // encima del paso en cada frontera de lote (223
+                // párrafos del Chromium llevaban 5,0 pt sin medir,
+                // 1.115 pt de altura que el PDF no tiene); lleva 0 y
+                // el hueco al bloque siguiente lo ponen el antes del
+                // bloque siguiente, el espaciador o la altura del
+                // bloque intermedio. Si nada se midió en el documento,
+                // vale el 6 pt del estilo (red de seguridad v0.4).
                 let despues_pt = if lista.is_some() {
                     if ctx.despues_lista_pt >= 0.0 {
                         ctx.despues_lista_pt
                     } else if despues_parrafo_pt >= 0.0 {
                         despues_parrafo_pt
-                    } else if ctx.despues_cuerpo_pt >= 0.0 {
-                        ctx.despues_cuerpo_pt
                     } else {
-                        6.0
+                        0.0
                     }
                 } else if despues_parrafo_pt >= 0.0 {
                     despues_parrafo_pt
                 } else if ctx.despues_cuerpo_pt >= 0.0 {
-                    ctx.despues_cuerpo_pt
+                    0.0
                 } else {
                     6.0
                 };
@@ -3933,12 +3941,13 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 let mut ppr = String::new();
                 if ctx.paso_cuerpo > 0.0 {
                     let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
-                    let despues_pt = if ctx.despues_cuerpo_pt >= 0.0 {
-                        ctx.despues_cuerpo_pt
-                    } else {
-                        6.0
-                    };
-                    let despues = (despues_pt * 20.0).round() as i32;
+                    // (v0.55, R2b) La imagen no lleva después plano:
+                    // el hueco a lo que sigue lo lleva el antes medido
+                    // del párrafo siguiente (ver
+                    // `espaciado_alrededor_imagenes`); la mediana del
+                    // documento se pagaba encima (152 imágenes del
+                    // Chromium × 5,0 pt).
+                    let despues = 0;
                     ppr = ppr_imagen(format!(
                         "<w:spacing{} w:after=\"{}\" w:line=\"{}\" w:lineRule=\"auto\"/>",
                         antes_xml, despues, linea
@@ -4044,12 +4053,11 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 // pageBreakBefore, jc, spacing.
                 if ctx.paso_cuerpo > 0.0 {
                     let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
-                    let despues_pt = if ctx.despues_cuerpo_pt >= 0.0 {
-                        ctx.despues_cuerpo_pt
-                    } else {
-                        6.0
-                    };
-                    let despues = (despues_pt * 20.0).round() as i32;
+                    // (v0.55, R2b) La fila de imágenes no lleva
+                    // después plano: el hueco a lo que sigue lo lleva
+                    // el antes medido del párrafo siguiente (ver
+                    // `espaciado_alrededor_imagenes`).
+                    let despues = 0;
                     ppr = PPr::new()
                         .con_si(
                             salto_pendiente,
@@ -4234,12 +4242,11 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                     // ni paso de cuerpo no hay pPr (como antes).
                     let ppr = if ctx.paso_cuerpo > 0.0 {
                         let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
-                        let despues_pt = if ctx.despues_cuerpo_pt >= 0.0 {
-                            ctx.despues_cuerpo_pt
-                        } else {
-                            6.0
-                        };
-                        let despues = (despues_pt * 20.0).round() as i32;
+                        // (v0.55, R2b) El dibujo o la forma en línea no
+                        // lleva después plano: el hueco a lo que sigue
+                        // lo lleva el antes medido del párrafo
+                        // siguiente (ver `espaciado_alrededor_imagenes`).
+                        let despues = 0;
                         PPr::new()
                             .con_si(
                                 salto_pendiente,
@@ -4334,12 +4341,11 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                     // ni paso de cuerpo no hay pPr (como antes).
                     let ppr = if ctx.paso_cuerpo > 0.0 {
                         let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
-                        let despues_pt = if ctx.despues_cuerpo_pt >= 0.0 {
-                            ctx.despues_cuerpo_pt
-                        } else {
-                            6.0
-                        };
-                        let despues = (despues_pt * 20.0).round() as i32;
+                        // (v0.55, R2b) El dibujo o la forma en línea no
+                        // lleva después plano: el hueco a lo que sigue
+                        // lo lleva el antes medido del párrafo
+                        // siguiente (ver `espaciado_alrededor_imagenes`).
+                        let despues = 0;
                         PPr::new()
                             .con_si(
                                 salto_pendiente,

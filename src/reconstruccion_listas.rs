@@ -391,20 +391,33 @@ pub(crate) fn redondear_espaciado_tope(v: f32, tope: f32) -> f32 {
 }
 
 /// Espacio después de un párrafo: el hueco hasta la base siguiente
-/// menos el paso de renglón medido del documento (factor_paso ×
-/// tamaño), menos la diferencia de ascenso cuando la línea siguiente
-/// es de otro tamaño (un título más grande deja más hueco arriba) y
-/// menos el margen superior de celda (1 pt) cuando lo que sigue es
-/// una tabla. El paso medido es el que hace exactos los valores: con
-/// el 1.2× fijo salían 6.85 en vez de 6 y 9.85 en vez de 8.
+/// menos el paso de renglón medido DEL PÁRRAFO QUE SE CIERRA
+/// (`paso_prev_pt`, el mismo que el escritor emite como su
+/// interlineado), menos la diferencia de ascenso cuando la línea
+/// siguiente es de otro tamaño (un título más grande deja más hueco
+/// arriba) y menos el margen superior de celda (1 pt) cuando lo que
+/// sigue es una tabla. (v0.55) Antes se restaba el factor del
+/// documento × tamaño: el factor es un MÍNIMO de la página y
+/// subestimaba el paso real del párrafo, así que el después salía
+/// demasiado grande y se pagaba ENCIMA del paso que Word ya aplica
+/// entre renglones (doble conteo: el Chromium perdía 5 páginas por
+/// esto). Sin paso medido (párrafo de una sola línea), vale el factor
+/// del documento. El paso medido es el que hace exactos los valores:
+/// con el 1.2× fijo salían 6.85 en vez de 6 y 9.85 en vez de 8.
 pub(crate) fn despues_de(
     hueco: f32,
     tam_prev: f32,
     tam_siguiente: f32,
+    paso_prev_pt: f32,
     factor_paso: f32,
     siguiente_es_tabla: bool,
 ) -> f32 {
-    let mut d = hueco - factor_paso * tam_prev.max(6.0) - 0.9 * (tam_siguiente - tam_prev);
+    let paso = if paso_prev_pt > 0.0 {
+        paso_prev_pt
+    } else {
+        factor_paso * tam_prev.max(6.0)
+    };
+    let mut d = hueco - paso - 0.9 * (tam_siguiente - tam_prev);
     if siguiente_es_tabla {
         d -= 1.0;
     }
@@ -619,5 +632,33 @@ mod pruebas_listas {
         let m = marcador_de_linea(&real, &config).expect("IV. es marcador");
         assert!(m.numerada);
         assert_eq!(m.valor, Some(4));
+    }
+
+    #[test]
+    fn despues_de_resta_el_paso_medido_del_parrafo() {
+        // (v0.55, R2a) Hueco 15,5 pt entre baselines, cuerpo 7 pt con
+        // paso medido 10,5 pt: el después es 5,0 — el hueco menos el
+        // paso que Word ya aplica entre renglones, no menos el factor
+        // del documento.
+        assert_eq!(despues_de(15.5, 7.0, 7.0, 10.5, 1.2, false), 5.0);
+    }
+
+    #[test]
+    fn despues_de_sin_paso_medido_usa_el_factor() {
+        // Sin paso medido (una sola línea), vale el factor del
+        // documento × tamaño, como antes.
+        assert_eq!(despues_de(15.5, 7.0, 7.0, 0.0, 1.5, false), 5.0);
+    }
+
+    #[test]
+    fn despues_de_no_duplica_el_paso() {
+        // El caso del Chromium: el factor (mínimo de la página, 1,2)
+        // subestima el paso real (10,5 pt). Con la fórmula vieja el
+        // después salía 7,1 (15,5 − 8,4); con el paso medido sale 5,0.
+        // Ese exceso de 2,1 pt por frontera de párrafo se pagaba
+        // encima del paso (doble conteo).
+        let con_paso = despues_de(15.5, 7.0, 7.0, 10.5, 1.2, false);
+        assert_eq!(con_paso, 5.0);
+        assert!(con_paso < despues_de(15.5, 7.0, 7.0, 0.0, 1.2, false));
     }
 }

@@ -134,6 +134,113 @@ fn renglones_en_word(
     Some((ancho_texto / disponible).ceil().max(1.0) as usize)
 }
 
+/// Altura de flujo de una tabla (v0.55): suma de sus filas
+/// (renglones × 1,2× tamaño + relleno vertical por fila). La misma
+/// aproximación que `espaciado_alrededor_imagenes` usa para el fondo
+/// de una tabla. Antes las tablas contaban 0 en
+/// `altura_bloques_anteriores` y el espaciador que sigue (título,
+/// pie) se pasaba de alto por la altura entera de la tabla: en el
+/// Chromium, dos tablas encima del pie «prompt 11» inflaban su
+/// espaciador a 290,9 pt y lo mandaban a la página siguiente.
+fn altura_tabla_flujo(medidas_fila: &[(f32, u32, f32)], relleno_vertical_pt: f32) -> f32 {
+    medidas_fila
+        .iter()
+        .map(|(_, n_base, tam)| {
+            (*n_base as f32).max(1.0) * 1.2 * tam.max(6.0) + relleno_vertical_pt
+        })
+        .sum()
+}
+
+/// Fondo (y inferior) de un bloque en coordenadas de página (v0.55):
+/// dónde termina su contenido. None = el bloque no ocupa sitio
+/// (marcador, cambio de sección o de columnas, salto) y no cuenta
+/// para el fondo de la página.
+fn fondo_bloque(b: &Bloque, y: f32) -> Option<f32> {
+    match b {
+        Bloque::Parrafo { fin, .. } => Some(if fin.0 > 0.0 {
+            fin.0 + 0.3 * fin.1.max(6.0)
+        } else {
+            y
+        }),
+        Bloque::Tabla {
+            medidas_fila,
+            relleno_vertical_pt,
+            ..
+        } => Some(y + altura_tabla_flujo(medidas_fila, *relleno_vertical_pt)),
+        Bloque::Imagen { alto_pt, .. }
+        | Bloque::Forma { alto_pt, .. }
+        | Bloque::Dibujo { alto_pt, .. }
+        | Bloque::ImagenAnclada { alto_pt, .. } => Some(y + *alto_pt),
+        Bloque::FilaImagenes { imagenes, .. } => Some(
+            y + imagenes
+                .iter()
+                .map(|el| el.alto_pt())
+                .fold(0.0f32, f32::max),
+        ),
+        // Cuadro de texto: su caja sí ocupa sitio. Si es relativo a
+        // su portador (ancla_parrafo, v0.53), su y_pt es el
+        // desplazamiento desde su propia y — un cuadro es siempre su
+        // propia racha — así que el fondo es y + dy + alto; si es
+        // absoluto, su y_pt ya es la coordenada de página.
+        Bloque::CuadroTexto {
+            y_pt,
+            alto_pt,
+            ancla_parrafo,
+            ..
+        } => Some(if *ancla_parrafo {
+            y + *y_pt + *alto_pt
+        } else {
+            *y_pt + *alto_pt
+        }),
+        Bloque::Espaciador { alto_pt } => Some(y + *alto_pt),
+        _ => None,
+    }
+}
+
+/// ¿El fin de página del PDF fuerza una página nueva en Word?
+/// (v0.55, REGLA 1) Solo cuando la página termina con el resto en
+/// blanco (más de 80 pt vacíos abajo: el autor cerró la página — fin
+/// de capítulo, fin de diapositiva) o cuando termina en tabla (el
+/// padrón: cada página es una tabla y el salto mantiene cada página
+/// del PDF en su propia página de Word). Si la página se llena hasta
+/// abajo, el texto solo fluye y Word pagina solo: el salto forzado
+/// desperdiciaba el resto de la página cada vez que el contenido se
+/// derramaba (el Chromium perdía 7 páginas por esto). El umbral 80 pt
+/// es el de la heurística anterior a v0.8. (v0.55b) La primera versión
+/// de la regla pedía además que el último bloque fuera un párrafo de
+/// texto; el Chromium no quitó ningún salto porque sus páginas
+/// terminan en el pie, que es un cuadro de texto, no un párrafo: el
+/// fondo de un cuadro se mide con su y y su alto (ver `fondo_bloque`)
+/// y el salto se quita igual cuando la página está llena.
+fn salto_pagina_necesario(
+    bloques_pagina: &[(Bloque, f32)],
+    alto_pagina_pt: f32,
+    margen_abajo_pt: f32,
+) -> bool {
+    let mut ultimo_es_tabla = false;
+    let mut hay_contenido = false;
+    let mut fondo: f32 = 0.0;
+    for (b, y) in bloques_pagina {
+        match b {
+            Bloque::Marcador { .. }
+            | Bloque::CambioSeccion { .. }
+            | Bloque::CambioColumnas { .. }
+            | Bloque::SaltoPagina => continue,
+            Bloque::Tabla { .. } => ultimo_es_tabla = true,
+            _ => ultimo_es_tabla = false,
+        }
+        hay_contenido = true;
+        if let Some(f) = fondo_bloque(b, *y) {
+            fondo = fondo.max(f);
+        }
+    }
+    if !hay_contenido || ultimo_es_tabla {
+        return true;
+    }
+    let hueco_abajo = (alto_pagina_pt - margen_abajo_pt) - fondo;
+    hueco_abajo > 80.0
+}
+
 fn altura_bloques_anteriores(
     bloques: &[(Bloque, f32)],
     idx_titulo: usize,
@@ -158,6 +265,32 @@ fn altura_bloques_anteriores(
             // Imagen o forma en línea: su altura es su hueco en el flujo.
             Bloque::Imagen { alto_pt, .. } => *alto_pt,
             Bloque::Forma { alto_pt, .. } => *alto_pt,
+            // (v0.55, R3) Tabla: su altura de flujo (antes contaba 0
+            // y el espaciador siguiente se pasaba por la altura
+            // entera de la tabla).
+            Bloque::Tabla {
+                medidas_fila,
+                relleno_vertical_pt,
+                ..
+            } => altura_tabla_flujo(medidas_fila, *relleno_vertical_pt),
+            // (v0.55, R3) Fila de imágenes: su altura de flujo es la
+            // de su imagen más alta (como en
+            // `espaciado_alrededor_imagenes`).
+            Bloque::FilaImagenes { imagenes, .. } => imagenes
+                .iter()
+                .map(|el| el.alto_pt())
+                .fold(0.0f32, f32::max),
+            // (v0.55, R3) Dibujo: anclado es un portador de 1 pt
+            // (como la imagen anclada); en línea ocupa su alto.
+            Bloque::Dibujo {
+                anclado, alto_pt, ..
+            } => {
+                if *anclado {
+                    1.0
+                } else {
+                    *alto_pt
+                }
+            }
             Bloque::Parrafo {
                 fin,
                 paso_linea_pt,
@@ -173,7 +306,9 @@ fn altura_bloques_anteriores(
                 let despues = if *espacio_despues_pt >= 0.0 {
                     *espacio_despues_pt
                 } else if despues_cuerpo_pt >= 0.0 {
-                    despues_cuerpo_pt
+                    // (v0.55, R2b) El escritor pone 0 al párrafo sin
+                    // medir cuando existe mediana.
+                    0.0
                 } else {
                     6.0
                 };
@@ -637,7 +772,9 @@ fn altura_flujo_panel(
                 let despues = if *espacio_despues_pt >= 0.0 {
                     *espacio_despues_pt
                 } else if despues_cuerpo_pt >= 0.0 {
-                    despues_cuerpo_pt
+                    // (v0.55, R2b) El escritor pone 0 al párrafo sin
+                    // medir cuando existe mediana.
+                    0.0
                 } else {
                     6.0
                 };
@@ -660,11 +797,9 @@ fn altura_flujo_panel(
                 // La imagen en línea aporta su antes + la altura de
                 // flujo de su línea (7,5 pt, no su alto) + el después
                 // del cuerpo que el escritor pone a su párrafo.
-                let despues = if despues_cuerpo_pt >= 0.0 {
-                    despues_cuerpo_pt
-                } else {
-                    6.0
-                };
+                // (v0.55, R2b) El escritor pone 0 al párrafo de la
+                // imagen (el hueco lo lleva el antes siguiente).
+                let despues = 0.0;
                 altura += *espacio_antes_pt + LINEA_IMAGEN_PANEL_PT + despues;
                 i += 1;
             }
@@ -5812,9 +5947,20 @@ pub fn reconstruir(
                 cierres_pagina.push((indice_pagina + 1) as u32);
             }
         }
+        // (v0.55, REGLA 1) Se decide aquí, con la y de cada bloque:
+        // el extend la pierde al volcar los bloques en doc.bloques
+        // (y el CambioSeccion que se empuja después no cuenta: el
+        // ayudante lo salta). En modo limpio el salto sigue siendo
+        // incondicional (su normalización ya lo quita salvo antes de
+        // un H1).
+        let salto_necesario = config.modo != ModoSalida::Fiel
+            || salto_pagina_necesario(
+                &bloques_pagina,
+                pagina.alto_efectivo(),
+                doc.margenes.2,
+            );
         doc.bloques
             .extend(bloques_pagina.into_iter().map(|(b, _)| b));
-
         // Comentarios de texto (v0.11): se anclan al párrafo de la
         // página cuya base esté más cerca del centro del rectángulo de
         // la anotación (el icono del comentario se pone junto a su
@@ -5913,14 +6059,18 @@ pub fn reconstruir(
             }
         }
         // Salto de página al final de cada página del PDF (v0.8): el
-        // fin de página del PDF es un salto real del documento. Antes
-        // solo se ponía un salto cuando la página quedaba con más de
-        // 80 pt vacíos abajo (heurística) y las páginas fluían: las
-        // 23 diapositivas salían en 28 páginas en Word. No se pone
-        // tras la última página, ni tras la portada (su sección ya
-        // salta), ni si la página ya terminó en cambio de sección
-        // (que ya salta).
-        if indice_pagina + 1 < paginas.len()
+        // fin de página del PDF es un salto real del documento.
+        // (v0.55, REGLA 1) Solo si la página lo pide: una página que
+        // se llena hasta abajo con texto que fluye no fuerza una
+        // página nueva — el texto fluye y Word pagina solo. Antes el
+        // salto era incondicional y desperdiciaba el resto de la
+        // página cada vez que el contenido se derramaba (el Chromium
+        // perdía 7 páginas por esto). La decisión se tomó antes del
+        // extend (`salto_necesario`). No se pone tras la última
+        // página, ni tras la portada (su sección ya salta), ni si la
+        // página ya terminó en cambio de sección (que ya salta).
+        if salto_necesario
+            && indice_pagina + 1 < paginas.len()
             && !(es_portada && indice_pagina == 0)
             && !matches!(doc.bloques.last(), Some(Bloque::CambioSeccion { .. }))
         {
@@ -7843,6 +7993,152 @@ mod pruebas_pagina_capitulo {
             &Config::default(),
         );
         assert_eq!(cuadros.len(), 1, "sin rectángulo pintado sí se forma el cuadro");
+    }
+
+    // (v0.55, REGLA 1) El salto de página solo se fuerza cuando la
+    // página lo pide.
+    fn tabla_de(medidas: Vec<(f32, u32, f32)>, relleno: f32) -> Bloque {
+        Bloque::Tabla {
+            anchos_pt: vec![100.0],
+            encabezado: None,
+            filas: vec![],
+            con_bordes: false,
+            titulo: None,
+            medidas_fila: medidas,
+            relleno_vertical_pt: relleno,
+            x_pt: None,
+            sangria_pt: 0.0,
+        }
+    }
+
+    #[test]
+    fn salto_no_necesario_pagina_llena_de_texto() {
+        // Página A4 (842 pt) con margen abajo 7: el último párrafo
+        // termina en la base 800 (fondo 803) → 32 pt vacíos abajo.
+        // El texto fluye: no hay salto.
+        let bloques = vec![(parrafo(Estilo::Normal, (800.0, 10.0)), 780.0)];
+        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0));
+    }
+
+    #[test]
+    fn salto_necesario_pagina_corta() {
+        // El último párrafo termina en la base 400 → 432 pt vacíos:
+        // el autor cerró la página (fin de capítulo): sí hay salto.
+        let bloques = vec![(parrafo(Estilo::Normal, (400.0, 10.0)), 380.0)];
+        assert!(salto_pagina_necesario(&bloques, 842.0, 7.0));
+    }
+
+    #[test]
+    fn salto_no_necesario_pagina_llena_de_foto() {
+        // Página llena de foto (anclada hasta y=830): la página está
+        // llena y Word pagina solo; lo que sigue no cabe en los 5 pt
+        // que quedan, así que el salto forzado sobra.
+        let bloques = vec![(
+            Bloque::ImagenAnclada {
+                medio: 0,
+                x_pt: 36.0,
+                y_pt: 38.0,
+                ancho_pt: 500.0,
+                alto_pt: 792.0,
+                descripcion: None,
+                detras: false,
+                ancla_parrafo: false,
+                keep_next: false,
+            },
+            38.0,
+        )];
+        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0));
+    }
+
+    #[test]
+    fn salto_necesario_pagina_de_foto_corta() {
+        // Foto que termina a media página (fondo 438, 397 pt vacíos):
+        // el autor cerró la página; sí hay salto.
+        let bloques = vec![(
+            Bloque::ImagenAnclada {
+                medio: 0,
+                x_pt: 36.0,
+                y_pt: 38.0,
+                ancho_pt: 500.0,
+                alto_pt: 400.0,
+                descripcion: None,
+                detras: false,
+                ancla_parrafo: false,
+                keep_next: false,
+            },
+            38.0,
+        )];
+        assert!(salto_pagina_necesario(&bloques, 842.0, 7.0));
+    }
+
+    #[test]
+    fn salto_necesario_pagina_de_tabla_llena() {
+        // Página de padrón: una tabla de 60 filas de 10 pt que la
+        // llena (fondo 758, solo 77 pt vacíos). El salto se conserva
+        // SOLO por terminar en tabla: sin esa excepción, la regla lo
+        // quitaría. Es lo que protege las 740 pp exactas del padrón.
+        let bloques = vec![(tabla_de(vec![(100.0, 60, 10.0)], 0.0), 38.0)];
+        assert!(salto_pagina_necesario(&bloques, 842.0, 7.0));
+    }
+
+    fn cuadro_texto(y_pt: f32, alto_pt: f32, ancla_parrafo: bool) -> Bloque {
+        Bloque::CuadroTexto {
+            x_pt: 36.0,
+            y_pt,
+            ancho_pt: 500.0,
+            alto_pt,
+            parrafos: vec![],
+            borde: None,
+            relleno: None,
+            sobre_foto: false,
+            ancla_parrafo,
+        }
+    }
+
+    #[test]
+    fn salto_no_necesario_pagina_llena_termina_en_cuadro_texto() {
+        // (v0.55b) El caso del Chromium: la página termina en el pie
+        // «Amaranto · Análisis de UI y prompt N», que es un cuadro de
+        // texto hasta y=814 (fondo 814, 21 pt vacíos). La primera
+        // versión de la regla pedía que el último bloque fuera un
+        // párrafo y no quitó ningún salto; el cuadro cuenta igual.
+        // Con ancla absoluta (y_pt es coordenada de página):
+        let bloques = vec![
+            (parrafo(Estilo::Normal, (700.0, 10.0)), 680.0),
+            (cuadro_texto(800.0, 14.0, false), 800.0),
+        ];
+        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0));
+        // Con ancla a párrafo (y_pt es el dy desde su propia y, 0
+        // tras el pase de anclaje: el fondo es y + dy + alto):
+        let bloques = vec![
+            (parrafo(Estilo::Normal, (700.0, 10.0)), 680.0),
+            (cuadro_texto(0.0, 14.0, true), 800.0),
+        ];
+        assert!(!salto_pagina_necesario(&bloques, 842.0, 7.0));
+    }
+
+    #[test]
+    fn altura_tabla_flujo_suma_filas() {
+        // 2 renglones de 10 pt + 1 renglón de 10 pt, relleno 4 pt por
+        // fila: (2×12+4) + (1×12+4) = 44.
+        assert_eq!(
+            altura_tabla_flujo(&[(100.0, 2, 10.0), (130.0, 1, 10.0)], 4.0),
+            44.0
+        );
+    }
+
+    #[test]
+    fn altura_bloques_anteriores_cuenta_la_tabla() {
+        // (v0.55, R3) Una tabla de 2 filas de 10 pt antes del título
+        // aporta su altura (28 pt con relleno 4), no 0: antes el
+        // espaciador se pasaba por la altura entera de la tabla.
+        let pagina = pagina_capitulo(vec![]);
+        let bloques = vec![
+            (tabla_de(vec![(100.0, 2, 10.0)], 4.0), 90.0),
+            (parrafo(Estilo::Titulo1, (200.0, 18.0)), 190.0),
+        ];
+        let h = altura_bloques_anteriores(&bloques, 1, &pagina, margenes_libro(), 1.25, 5.0);
+        assert_eq!(h, 28.0, "la tabla aporta 2×12+4=28 pt");
     }
 }
 

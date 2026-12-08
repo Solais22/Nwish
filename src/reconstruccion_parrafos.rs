@@ -364,6 +364,19 @@ pub(crate) fn rotulo_dentro_de_imagen(
     None
 }
 
+/// Paso de línea medido de un párrafo recién construido (v0.55): el
+/// que `despues_de` resta del hueco (el mismo que el escritor emite
+/// como su interlineado). 0.0 si no es párrafo o no tiene paso medido
+/// (una sola línea: entonces `despues_de` usa el factor del documento).
+fn paso_de_parrafo(b: &Bloque) -> f32 {
+    match b {
+        Bloque::Parrafo {
+            paso_linea_pt, ..
+        } => *paso_linea_pt,
+        _ => 0.0,
+    }
+}
+
 pub(crate) fn lineas_a_parrafos(
     lineas: &[Linea],
     estado: &mut EstadoListas,
@@ -462,12 +475,13 @@ pub(crate) fn lineas_a_parrafos(
                     muestras_despues_lista.push((linea.y - prev.y, prev.tamano));
                 }
                 let mut b = parrafo_de_lineas(&actual, actual_lista, centro_pagina, degradados, rellenos, bordes_imagen, margenes, config, tam_cuerpo_pagina);
+                let paso_prev = paso_de_parrafo(&b);
                 if let Bloque::Parrafo {
                     espacio_despues_pt, ..
                 } = &mut b
                 {
                     let prev = actual.last().unwrap();
-                    *espacio_despues_pt = despues_de(linea.y - prev.y, prev.tamano, linea.tamano, factor_paso, false);
+                    *espacio_despues_pt = despues_de(linea.y - prev.y, prev.tamano, linea.tamano, paso_prev, factor_paso, false);
                 }
                 // (v0.45, WC) Herencia de alineación derecha (ver
                 // `continua_derecha`): si este párrafo es la
@@ -628,11 +642,12 @@ pub(crate) fn lineas_a_parrafos(
                 muestras_despues.push((hueco, prev.tamano));
             }
             let mut b = parrafo_de_lineas(&actual, actual_lista, centro_pagina, degradados, rellenos, bordes_imagen, margenes, config, tam_cuerpo_pagina);
+            let paso_prev = paso_de_parrafo(&b);
             if let Bloque::Parrafo {
                 espacio_despues_pt, ..
             } = &mut b
             {
-                *espacio_despues_pt = despues_de(hueco, prev.tamano, linea.tamano, factor_paso, false);
+                *espacio_despues_pt = despues_de(hueco, prev.tamano, linea.tamano, paso_prev, factor_paso, false);
             }
             // (v0.45, WC) Herencia de alineación derecha (ver
             // `continua_derecha`).
@@ -691,14 +706,21 @@ pub(crate) fn lineas_a_parrafos(
     }
     if !actual.is_empty() {
         let mut b = parrafo_de_lineas(&actual, actual_lista, centro_pagina, degradados, rellenos, bordes_imagen, margenes, config, tam_cuerpo_pagina);
+        let paso_prev = paso_de_parrafo(&b);
         if let Some((y_sig, tam_sig, es_tabla_sig)) = y_siguiente {
             if let Bloque::Parrafo {
                 espacio_despues_pt, ..
             } = &mut b
             {
                 let prev = actual.last().unwrap();
-                *espacio_despues_pt =
-                    despues_de(y_sig - prev.y, prev.tamano, tam_sig, factor_paso, es_tabla_sig);
+                *espacio_despues_pt = despues_de(
+                    y_sig - prev.y,
+                    prev.tamano,
+                    tam_sig,
+                    paso_prev,
+                    factor_paso,
+                    es_tabla_sig,
+                );
             }
         }
         // (v0.45, WC) Herencia de alineación derecha (ver
