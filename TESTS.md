@@ -1,6 +1,6 @@
-# TESTS.md — Resultados de pruebas, v0.55 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.56 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.55.0** (2026-12-08), variante pública
+Análisis de pruebas de Nwish **v0.56.0** (2026-12-08), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
@@ -12,7 +12,7 @@ los nombres de archivo del árbol.
 cargo test --release
 ```
 
-**590 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
+**601 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
 árbol público (variante sin OCR y sin la aplicación móvil). Las cifras de palabras
 son el conteo del motor; el `.docx` generado puede contar distinto
 porque Word une corridas sin separador al contar.
@@ -35,27 +35,29 @@ documento de prueba y no forman parte del repositorio).
 
 | Corpus | Limpio | Avisos | Falla |
 |---|---|---|---|
-| Muestra de 310 PDFs | 92 | 147 | 71 |
+| Muestra de 310 PDFs | 92 | 146 | 72 |
 | Colección pequeña de 41 PDFs | 16 | 25 | 0 |
 
-La variante pública v0.55 no se volvió a medir sobre el corpus: en PDFs
+La variante pública v0.56 no se volvió a medir sobre el corpus: en PDFs
 con capa de texto se comporta como la variante con OCR (mismo código,
 sin OCR); las páginas escaneadas salen como imagen, sin texto editable.
-Sin cambios de clase entre v0.54 y v0.55 (medido en la variante con OCR:
-92/147/71 y 16/25/0, 0 cambios de clase archivo por archivo; nota: la
-primera corrida dio 92/146/72 por 1 timeout de pared bajo carga en
-paralelo, re-medido solo completa en 50,28 s con rc=2 y vuelve a
-AVISOS). La puerta que manda es que
+Un cambio de clase entre v0.55 y v0.56 (medido en la variante con OCR:
+92/146/72 y 16/25/0; nota: el único cambio es 1 timeout de pared en un
+PDF de 31 páginas que necesita ~59 s de CPU y roza el límite de 60 s —
+bajo carga de la máquina agotó el tiempo; re-medido solo completa y su
+salida es idéntica a la v0.55, así que no es una regresión del motor;
+es el mismo flaqueo que la v0.55 ya registró en su primera corrida).
+La puerta que manda es que
 ninguna corrección mejore un documento y empeore otro: cada arreglo se
 mide en los 4 documentos de control y se rechaza si regresa alguno.
 
-## Documentos de control (v0.55, variante pública)
+## Documentos de control (v0.56, variante pública)
 
 | Documento | Palabras | Tablas | Imágenes | Páginas (LibreOffice) |
 |---|---|---|---|---|
 | Libro de prueba A (230 pp) | 57.139 / 57.522 = **99,33 %** | **33** | 291 / 291 | 258 |
 | Registro de prueba (740 pp) | 155.433 / 155.433 = **100 %** | **741** | 3 / 3 | **740 exactas** |
-| Boleta de prueba (12 pp) | 2.148 (motor) / 2.268 (docx) | **36** | 33 / 33 | 15 |
+| Boleta de prueba (12 pp) | 2.150 / 1.992 (motor), 2.112 (docx) | **36** | 33 / 33 | 15 |
 | Documento de prueba D | 678 / 698 | 0 | 14 / 14 | 22 |
 
 - **Libro de prueba A**: VERA compara 1.444 elementos sin
@@ -64,13 +66,22 @@ mide en los 4 documentos de control y se rechaza si regresa alguno.
   en la variante pública).
 - **Registro de prueba**: la puerta es 740 páginas exactas en LibreOffice;
   la firma de cierre quedó en dos bloques laterales.
-- **Boleta de prueba**: visual 98,6 % a ojo (título completo, sin banda
-  amarilla, sin rectángulo vacío sobre las observaciones).
+- **Boleta de prueba**: comparación por contenido 94,83 % (igual que en
+  la v0.55); el encabezado y el pie repetidos ahora viven en sus partes
+  header/footer y se cuentan una sola vez (el conteo del docx baja de
+  2.268 a 2.112 palabras sin perder contenido); LO 15 pp como en la v0.55.
 - **Puerta de tablas**: **33 tablas reales**. La puerta anterior («40
   tablas») se retiró porque contaba 9 tablas falsas (prosa detectada
   como tabla). En la v0.51 la puerta subió de 31 a 33: las 2 nuevas son
   reales (dos grupos de figuras del libro de prueba A, verificadas en
   el PDF original: antes salían como texto y ahora salen como tabla).
+
+- **Nuevo en la v0.56**: el texto repetido de encabezado/pie se detecta
+  y se escribe una sola vez en su parte header/footer, con el número
+  como campo PAGE/NUMPAGES (corregir el pie corrige todas las
+  páginas); el binario `verificar_editabilidad` comprueba las seis
+  ediciones de referencia sobre el XML del `.docx` (pie compartido,
+  campo de página, listas con numId, tablas reales).
 
 ## Cifrado
 
@@ -78,12 +89,12 @@ PDF protegidos con **AES-256** (revisiones 5 y 6) y RC4 se abren con la
 contraseña. Sin contraseña, o con una incorrecta, la conversión se niega
 con el error **E006** y el código de salida no es 0.
 
-## Límites conocidos (v0.55, variante pública)
+## Límites conocidos (v0.56, variante pública)
 
 - Las páginas escaneadas sin capa de texto salen como imagen, sin
   texto editable: la variante pública no incluye Nwish OCR (pieza
   privada aparte).
-- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.55 deja
+- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.56 deja
   fluir el texto sin salto forzado por página y emite el espacio
   después solo cuando el paso de línea no lo lleva ya; el Word de ese
   PDF queda en 18 páginas en vez de ~14 (eran 25): las ~4 que quedan
