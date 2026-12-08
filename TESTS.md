@@ -1,6 +1,6 @@
-# TESTS.md — Resultados de pruebas, v0.56 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.57 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.56.0** (2026-12-08), variante pública
+Análisis de pruebas de Nwish **v0.57.0** (2026-12-08), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
@@ -12,7 +12,7 @@ los nombres de archivo del árbol.
 cargo test --release
 ```
 
-**601 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
+**603 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
 árbol público (variante sin OCR y sin la aplicación móvil). Las cifras de palabras
 son el conteo del motor; el `.docx` generado puede contar distinto
 porque Word une corridas sin separador al contar.
@@ -35,23 +35,20 @@ documento de prueba y no forman parte del repositorio).
 
 | Corpus | Limpio | Avisos | Falla |
 |---|---|---|---|
-| Muestra de 310 PDFs | 92 | 146 | 72 |
+| Muestra de 310 PDFs | 92 | 148 | 70 |
 | Colección pequeña de 41 PDFs | 16 | 25 | 0 |
 
-La variante pública v0.56 no se volvió a medir sobre el corpus: en PDFs
+La variante pública v0.57 no se volvió a medir sobre el corpus: en PDFs
 con capa de texto se comporta como la variante con OCR (mismo código,
 sin OCR); las páginas escaneadas salen como imagen, sin texto editable.
-Un cambio de clase entre v0.55 y v0.56 (medido en la variante con OCR:
-92/146/72 y 16/25/0; nota: el único cambio es 1 timeout de pared en un
-PDF de 31 páginas que necesita ~59 s de CPU y roza el límite de 60 s —
-bajo carga de la máquina agotó el tiempo; re-medido solo completa y su
-salida es idéntica a la v0.55, así que no es una regresión del motor;
-es el mismo flaqueo que la v0.55 ya registró en su primera corrida).
+Dos cambios de clase entre v0.56 y v0.57 (medido en la variante con OCR:
+92/148/70 y 16/25/0; los dos son mejoras: dos PDFs que eran FALLA por
+timeout de pared de 60 s ahora completan con aviso).
 La puerta que manda es que
 ninguna corrección mejore un documento y empeore otro: cada arreglo se
 mide en los 4 documentos de control y se rechaza si regresa alguno.
 
-## Documentos de control (v0.56, variante pública)
+## Documentos de control (v0.57, variante pública)
 
 | Documento | Palabras | Tablas | Imágenes | Páginas (LibreOffice) |
 |---|---|---|---|---|
@@ -76,12 +73,15 @@ mide en los 4 documentos de control y se rechaza si regresa alguno.
   reales (dos grupos de figuras del libro de prueba A, verificadas en
   el PDF original: antes salían como texto y ahora salen como tabla).
 
-- **Nuevo en la v0.56**: el texto repetido de encabezado/pie se detecta
-  y se escribe una sola vez en su parte header/footer, con el número
-  como campo PAGE/NUMPAGES (corregir el pie corrige todas las
-  páginas); el binario `verificar_editabilidad` comprueba las seis
-  ediciones de referencia sobre el XML del `.docx` (pie compartido,
-  campo de página, listas con numId, tablas reales).
+- **Nuevo en la v0.57**: un dibujo rasterizado cuya caja contiene la de
+  una imagen (±2 pt, área ≤1,5×, la misma prueba geométrica del marco
+  nativo de la v0.38) es el marco de esa imagen, no contenido propio:
+  se descarta antes de rasterizar. En el PDF de Chromium/Skia, los
+  marcos vacíos de los teléfonos ya no se apilan como páginas extra
+  (el Word fiel pasa de 18 a 15 páginas en LibreOffice); el salto por
+  deriva que se probó en la misma versión se revirtió tras medirlo
+  (el modelo de flujo subestima el Word real y el salto dejaba una
+  página casi en blanco): calibrar el modelo es el trabajo que falta.
 
 ## Cifrado
 
@@ -89,19 +89,21 @@ PDF protegidos con **AES-256** (revisiones 5 y 6) y RC4 se abren con la
 contraseña. Sin contraseña, o con una incorrecta, la conversión se niega
 con el error **E006** y el código de salida no es 0.
 
-## Límites conocidos (v0.56, variante pública)
+## Límites conocidos (v0.57, variante pública)
 
 - Las páginas escaneadas sin capa de texto salen como imagen, sin
   texto editable: la variante pública no incluye Nwish OCR (pieza
   privada aparte).
-- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.56 deja
+- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.57 deja
   fluir el texto sin salto forzado por página y emite el espacio
   después solo cuando el paso de línea no lo lleva ya; el Word de ese
-  PDF queda en 18 páginas en vez de ~14 (eran 25): las ~4 que quedan
-  son la cola de las tablas largas y las imágenes que se derraman más
-  en Word que en el PDF (residual para la siguiente iteración). La
-  correspondencia «una página del PDF = una página de Word» del modo
-  fiel se relaja por diseño y se mide.
+  PDF queda en 15 páginas en vez de ~14 (eran 18 en la v0.56 y 25 en
+  la v0.55): la que queda es la cola de las tablas largas y las
+  imágenes que se derraman más en Word que en el PDF (residual para
+  la siguiente iteración). La correspondencia «una página del PDF =
+  una página de Word» del modo fiel se relaja por diseño y se mide:
+  en la v0.57 se probó forzarla con un salto por deriva y se revirtió
+  tras medirlo, porque el modelo de flujo subestima el Word real.
 - En el documento de ejemplo, las formas nativas salen centradas y el
   cuadro de texto ya no se solapa con el párrafo (v0.53); las formas
   quedan en la misma página que su encabezado y los dos párrafos
