@@ -6,9 +6,9 @@ y del Word convertido (render LibreOffice) y genera:
 
 - antes-despues-lado-a-lado.jpg: par de la pagina 1 (original | convertido)
 - antes-despues-formas-lado-a-lado.jpg: par de la pagina de formas
-  (original p. 2 | convertido p. 3, donde cayeron las formas)
+  (original p. 2 | convertido p. 2, donde cayeron las formas)
 - antes-despues-fotos-lado-a-lado.jpg: par de la pagina de las fotos
-  (original p. 2 | convertido p. 4, donde quedaron las dos fotos)
+  (original p. 2 | convertido p. 3, donde quedaron las dos fotos)
 - demo/antes-despues.svg (en el arbol publico): las tres comparaciones
   lado a lado, una debajo de otra, con las imagenes embebidas en base64
   (el push a GitHub es solo texto, sin binarios; mantener < ~1 MB).
@@ -40,8 +40,8 @@ AZUL = (46, 117, 182)
 
 PARES = [
     ("Página 1", "/tmp/r150-orig-1.jpg", "/tmp/r150-conv-1.jpg"),
-    ("Página 2 — formas", "/tmp/r150-orig-2.jpg", "/tmp/r150-conv-3.jpg"),
-    ("Página 2 — fotos", "/tmp/r150-orig-2.jpg", "/tmp/r150-conv-4.jpg"),
+    ("Página 2 — formas", "/tmp/r150-orig-2.jpg", "/tmp/r150-conv-2.jpg"),
+    ("Página 2 — fotos", "/tmp/r150-orig-2.jpg", "/tmp/r150-conv-3.jpg"),
 ]
 
 SALIDAS_JPG = [
@@ -79,7 +79,7 @@ def dibujar_par(fondo, y0, titulo, img_izq, img_der, etiquetas=True):
     d.rectangle([0, y, W2, y + BAR], fill=AZUL_OSCURO)
     d.rectangle([W2 + GAP, y, total_w, y + BAR], fill=AZUL)
     d.text((24, y + 16), "PDF original", font=f_et, fill="white")
-    d.text((W2 + GAP + 24, y + 16), "Word convertido con Nwish v0.54",
+    d.text((W2 + GAP + 24, y + 16), "Word convertido con Nwish v0.55",
            font=f_et, fill="white")
     fondo.paste(Image.open(io.BytesIO(img_izq)), (0, y + BAR))
     fondo.paste(Image.open(io.BytesIO(img_der)), (W2 + GAP, y + BAR))
@@ -115,7 +115,7 @@ def main():
         partes.append(f'<rect x="0" y="{y}" width="{W2}" height="{BAR}" fill="#1F3864"/>')
         partes.append(f'<rect x="{W2 + GAP}" y="{y}" width="{W2}" height="{BAR}" fill="#2E75B6"/>')
         partes.append(f'<text x="24" y="{y + 41}" font-size="28" font-weight="bold" fill="#FFFFFF">PDF original</text>')
-        partes.append(f'<text x="{W2 + GAP + 24}" y="{y + 41}" font-size="28" font-weight="bold" fill="#FFFFFF">Word convertido con Nwish v0.54</text>')
+        partes.append(f'<text x="{W2 + GAP + 24}" y="{y + 41}" font-size="28" font-weight="bold" fill="#FFFFFF">Word convertido con Nwish v0.55</text>')
         partes.append(f'<image x="0" y="{y + BAR}" width="{W2}" height="{H2}" xlink:href="data:image/jpeg;base64,{b64(preparar(r_orig))}"/>')
         partes.append(f'<image x="{W2 + GAP}" y="{y + BAR}" width="{W2}" height="{H2}" xlink:href="data:image/jpeg;base64,{b64(preparar(r_conv))}"/>')
         y += BAR + H2 + GAP

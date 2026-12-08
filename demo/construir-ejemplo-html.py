@@ -6,18 +6,19 @@ El push a GitHub por snapshot es solo texto UTF-8, sin binarios: por eso
 las imagenes van dentro del HTML. Mantener el total por debajo de ~3 MB.
 
 El documento original tiene 3 paginas; el Word convertido, renderizado
-con LibreOffice, sale en 5 paginas (las formas ancladas empujan el
-contenido). Los pares se arman POR CONTENIDO, no por numero de pagina:
+con LibreOffice, sale en 4 paginas (eran 5 hasta la v0.54: el arreglo de
+paginacion de la v0.55 quita un salto). Los pares se arman POR CONTENIDO,
+no por numero de pagina:
 - Pagina 1 del original <-> pagina 1 del convertido.
-- Pagina 2 del original (formas y fotos) <-> paginas 3 (formas) y 4
+- Pagina 2 del original (formas y fotos) <-> paginas 2 (formas) y 3
   (fotos) del convertido.
-- Pagina 3 del original <-> pagina 5 del convertido.
+- Pagina 3 del original <-> pagina 4 del convertido.
 
 Uso:
     python3 construir-ejemplo-html.py [version]
     (por defecto, version 0.49)
 
-Lee original-1..3.jpg y convertido-1..5.jpg del mismo directorio y
+Lee original-1..3.jpg y convertido-1..4.jpg del mismo directorio y
 escribe EJEMPLO.html.
 """
 
@@ -33,9 +34,9 @@ IMAGENES = {
     "orig2": "original-2.jpg",
     "orig3": "original-3.jpg",
     "conv1": "convertido-1.jpg",
+    "conv2": "convertido-2.jpg",
     "conv3": "convertido-3.jpg",
     "conv4": "convertido-4.jpg",
-    "conv5": "convertido-5.jpg",
 }
 
 
@@ -91,8 +92,9 @@ el <strong>antes</strong> (PDF original) y el <strong>despu&eacute;s</strong>
 <p><strong>Esta p&aacute;gina se actualiza con cada versi&oacute;n del motor</strong>,
 con el mismo documento original, para que se vea c&oacute;mo mejora la
 conversi&oacute;n versi&oacute;n a versi&oacute;n.</p>
-<p>El Word convertido, renderizado con LibreOffice, sale en 5 p&aacute;ginas
-(las formas ancladas empujan el contenido), asi que los pares se arman
+<p>El Word convertido, renderizado con LibreOffice, sale en 4 p&aacute;ginas
+(eran 5 hasta la v0.54: el arreglo de paginaci&oacute;n de la v0.55 quita un
+salto), asi que los pares se arman
 <strong>por contenido</strong>, no por n&uacute;mero de p&aacute;gina.</p>
 <div class="nota">
 <strong>Medici&oacute;n v__VERSION__:</strong> 738 palabras en el original,
@@ -102,18 +104,20 @@ Word y en el render); 2 tablas (la de datos, 6 filas
 bordes); 3 im&aacute;genes (diagrama y las dos fotos, con sus medidas
 originales); 3 formas nativas (rect&aacute;ngulo azul, elipse verde,
 l&iacute;nea roja), centradas como en el original, y el texto dentro de
-su cuadro, sin encimarse con el p&aacute;rrafo; similitud visual
-media 99,2% seg&uacute;n el reporte del motor. Aciertos: el pie de la
+su cuadro, sin encimarse con el p&aacute;rrafo. Aciertos: el pie de la
 Figura 1 sale completo; las dos fotos quedan en su sitio, una al lado
 de la otra, con su tama&ntilde;o original, y sus pies ya no se
 entremezclan; las formas salen centradas y el cuadro de texto ya no se
-solapa con el p&aacute;rrafo (v0.53). Defectos honestos a la vista: (1) el
-p&aacute;rrafo de introducci&oacute;n de &laquo;Im&aacute;genes&raquo; se parte con un
-hueco en medio; (2) el convertido pagina en 5 p&aacute;ginas frente a 3
-del original (las formas ancladas reservan su hueco en el flujo);
-(3) los dos p&aacute;rrafos laterales de las fotos bajan a la p. 4 (en la
-v0.52 estaban en la p. 3 con solo la cola en la p. 4): es el coste de
-reservar la altura real de la caja en vez de solaparla. Todo se
+solapa con el p&aacute;rrafo (v0.53); las formas quedan en la misma
+p&aacute;gina que su encabezado (v0.55, antes en la p. 3 con el encabezado
+en la p. 2) y los dos p&aacute;rrafos laterales quedan con sus fotos en la
+p. 3 (v0.55). Defectos honestos a la vista: (1) el p&aacute;rrafo de
+introducci&oacute;n de &laquo;Im&aacute;genes&raquo; se parte con un hueco en
+medio; (2) el convertido pagina en 4 p&aacute;ginas frente a 3 del
+original. Nota: la similitud visual que reporta el motor baja a 63,3%
+(era 99,2%) porque su modelo de p&aacute;gina va por saltos
+expl&iacute;citos y el convertido ya casi no lleva &mdash; el render trae
+las 738 palabras y la comparaci&oacute;n por contenido da 98,4%. Todo se
 arregla en el c&oacute;digo del motor, no retocando el documento.
 </div>
 <div class="pagina">
@@ -137,8 +141,8 @@ arregla en el c&oacute;digo del motor, no retocando el documento.
 <img src="data:image/jpeg;base64,__ORIG2__" alt="Página 2 del PDF original">
 </figure>
 <figure>
-<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido, p&aacute;g. 3 (formas)</span></figcaption>
-<img src="data:image/jpeg;base64,__CONV3__" alt="Formas en el Word convertido">
+<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido, p&aacute;g. 2 (formas)</span></figcaption>
+<img src="data:image/jpeg;base64,__CONV2__" alt="Formas en el Word convertido">
 </figure>
 </div>
 <div class="par" style="margin-top:16px">
@@ -147,8 +151,8 @@ arregla en el c&oacute;digo del motor, no retocando el documento.
 <img src="data:image/jpeg;base64,__ORIG2__" alt="Fotos en el PDF original">
 </figure>
 <figure>
-<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido, p&aacute;g. 4 (fotos)</span></figcaption>
-<img src="data:image/jpeg;base64,__CONV4__" alt="Fotos en el Word convertido">
+<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido, p&aacute;g. 3 (fotos)</span></figcaption>
+<img src="data:image/jpeg;base64,__CONV3__" alt="Fotos en el Word convertido">
 </figure>
 </div>
 </div>
@@ -160,8 +164,8 @@ arregla en el c&oacute;digo del motor, no retocando el documento.
 <img src="data:image/jpeg;base64,__ORIG3__" alt="Página 3 del PDF original">
 </figure>
 <figure>
-<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido (Nwish v__VERSION__), p&aacute;g. 5</span></figcaption>
-<img src="data:image/jpeg;base64,__CONV5__" alt="Página 5 del Word convertido">
+<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido (Nwish v__VERSION__), p&aacute;g. 4</span></figcaption>
+<img src="data:image/jpeg;base64,__CONV4__" alt="Página 4 del Word convertido">
 </figure>
 </div>
 </div>
@@ -181,9 +185,9 @@ personales ni material con copyright.
         .replace("__ORIG2__", datos["orig2"])
         .replace("__ORIG3__", datos["orig3"])
         .replace("__CONV1__", datos["conv1"])
+        .replace("__CONV2__", datos["conv2"])
         .replace("__CONV3__", datos["conv3"])
         .replace("__CONV4__", datos["conv4"])
-        .replace("__CONV5__", datos["conv5"])
     )
     salida = os.path.join(AQUI, "EJEMPLO.html")
     with open(salida, "w", encoding="utf-8") as f:
