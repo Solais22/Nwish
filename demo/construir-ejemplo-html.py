@@ -10,8 +10,9 @@ con LibreOffice, sale en 4 paginas (eran 5 hasta la v0.54: el arreglo de
 paginacion de la v0.55 quita un salto). Los pares se arman POR CONTENIDO,
 no por numero de pagina:
 - Pagina 1 del original <-> pagina 1 del convertido.
-- Pagina 2 del original (formas y fotos) <-> paginas 2 (formas) y 3
-  (fotos) del convertido.
+- Pagina 2 del original (formas y fotos) <-> pagina 2 del convertido
+  (formas y fotos: desde la v0.59 las dos caen en la misma pagina;
+  la pagina 3 del convertido es solo la cola de 16 palabras).
 - Pagina 3 del original <-> pagina 4 del convertido.
 
 Uso:
@@ -110,11 +111,15 @@ de la otra, con su tama&ntilde;o original, y sus pies ya no se
 entremezclan; las formas salen centradas y el cuadro de texto ya no se
 solapa con el p&aacute;rrafo (v0.53); las formas quedan en la misma
 p&aacute;gina que su encabezado (v0.55, antes en la p. 3 con el encabezado
-en la p. 2) y los dos p&aacute;rrafos laterales quedan con sus fotos en la
-p. 3 (v0.55). Defectos honestos a la vista: (1) el p&aacute;rrafo de
-introducci&oacute;n de &laquo;Im&aacute;genes&raquo; se parte con un hueco en
-medio; (2) el convertido pagina en 4 p&aacute;ginas frente a 3 del
-original. Nota: la similitud visual que reporta el motor baja a 63,3%
+en la p. 2); las formas que abren una p&aacute;gina salen en l&iacute;nea y
+se ven (v0.59: en la v0.58 la elipse verde y la l&iacute;nea roja no se
+ve&iacute;an en Word porque flotaban ancladas fuera de la p&aacute;gina);
+la introducci&oacute;n de &laquo;Im&aacute;genes&raquo; ya no se parte
+(v0.59, antes dejaba &laquo;El&raquo; solo en una l&iacute;nea); las dos
+fotos quedan en la p. 2 del convertido junto con las formas (v0.59).
+Defectos honestos a la vista: (1) el convertido pagina en 4
+p&aacute;ginas frente a 3 del original (derrame de 16 palabras en la
+p. 3). Nota: la similitud visual que reporta el motor baja a 63,3%
 (era 99,2%) porque su modelo de p&aacute;gina va por saltos
 expl&iacute;citos y el convertido ya casi no lleva &mdash; el render trae
 las 738 palabras y la comparaci&oacute;n por contenido da 98,4%. Todo se
@@ -151,7 +156,7 @@ arregla en el c&oacute;digo del motor, no retocando el documento.
 <img src="data:image/jpeg;base64,__ORIG2__" alt="Fotos en el PDF original">
 </figure>
 <figure>
-<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido, p&aacute;g. 3 (fotos)</span></figcaption>
+<figcaption><span class="etiqueta-convertido">DESPU&Eacute;S — Word convertido, p&aacute;g. 2 (fotos)</span></figcaption>
 <img src="data:image/jpeg;base64,__CONV3__" alt="Fotos en el Word convertido">
 </figure>
 </div>
