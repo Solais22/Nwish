@@ -814,8 +814,19 @@ pub(crate) fn lineas_a_parrafos(
                 let prev = actual.last().unwrap();
                 // (v0.58) Con tabla siguiente no se topa: el hueco es
                 // hasta la primera fila y lleva su propio ajuste (−1).
+                // (v0.59, R6b) Pero si entre el párrafo y la primera
+                // fila hay una imagen, y su parte superior queda a
+                // más de dos pasos por encima de la primera fila (es
+                // la parte superior visual de la tabla, no una imagen
+                // de celda), el hueco se mide hasta esa imagen.
                 let (hueco_ef, tam_sig_ef, tope) = if es_tabla_sig {
-                    (y_sig - prev.y, tam_sig, false)
+                    let (x0p, x1p) = rango_x_parrafo(&actual);
+                    match hueco_hasta_imagen(bordes_imagen, prev.y, y_sig, x0p, x1p) {
+                        Some(h) if y_sig - (prev.y + h) > 2.0 * paso_prev => {
+                            (h, prev.tamano, true)
+                        }
+                        _ => (y_sig - prev.y, tam_sig, false),
+                    }
                 } else {
                     let (x0p, x1p) = rango_x_parrafo(&actual);
                     match hueco_hasta_imagen(bordes_imagen, prev.y, y_sig, x0p, x1p) {
@@ -947,6 +958,8 @@ pub(crate) fn lineas_a_parrafos(
                             // pase de anclaje la pasa a párrafo fuera
                             // de diapositivas.
                             ancla_parrafo: false,
+                            anclado: true,
+                            espacio_antes_pt: 0.0,
                         },
                         y0,
                     ));

@@ -1499,6 +1499,71 @@ fn xml_forma_anclada(
 /// .docx (capada al ancho útil); `caja_ancho_pt`/`caja_alto_pt` son
 /// la caja original del trazado (normalización del triángulo).
 #[allow(clippy::too_many_arguments)]
+/// Sangría izquierda (twips) para un bloque en línea cuya x del PDF
+/// es `x_pt` (v0.59, R7): reproduce la posición horizontal del PDF
+/// dentro del área de texto. Topada para que sangría + ancho quepa
+/// en el ancho útil: la forma siempre queda visible, nunca recortada
+/// por el margen derecho.
+fn sangria_en_linea(x_pt: f32, ancho_pt: f32, margen_izq_pt: f32, ancho_util_pt: f32) -> i32 {
+    let sangria = (x_pt - margen_izq_pt).max(0.0);
+    let tope = (ancho_util_pt - ancho_pt).max(0.0);
+    (sangria.min(tope) * 20.0).round() as i32
+}
+
+/// pPr de un párrafo con un bloque en línea (forma o cuadro de
+/// texto, v0.59 R7): espaciado de cuerpo, antes medido, sangría
+/// izquierda medida. Sin salto ni paso de cuerpo no hay pPr (como
+/// antes).
+fn ppr_bloque_en_linea(
+    ctx: &Ctx,
+    salto_pendiente: bool,
+    espacio_antes_pt: f32,
+    sangria_twips: i32,
+) -> String {
+    if ctx.paso_cuerpo > 0.0 {
+        let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
+        // (v0.55, R2b) El dibujo o la forma en línea no lleva
+        // después plano: el hueco a lo que sigue lo lleva el antes
+        // medido del párrafo siguiente (ver
+        // `espaciado_alrededor_imagenes`).
+        let despues = 0;
+        // (v0.58) Espacio antes medido (como Imagen).
+        let antes_xml = if espacio_antes_pt > 0.0 {
+            format!(
+                " w:before=\"{}\"",
+                (espacio_antes_pt * 20.0).round() as i32
+            )
+        } else {
+            String::new()
+        };
+        PPr::new()
+            .con_si(
+                salto_pendiente,
+                "w:pageBreakBefore",
+                "<w:pageBreakBefore/>",
+            )
+            .con(
+                "w:spacing",
+                format!(
+                    "<w:spacing w:after=\"{}\"{} w:line=\"{}\" w:lineRule=\"auto\"/>",
+                    despues, antes_xml, linea
+                ),
+            )
+            .con_si(
+                sangria_twips > 0,
+                "w:ind",
+                format!("<w:ind w:left=\"{}\"/>", sangria_twips),
+            )
+            .a_xml()
+    } else if salto_pendiente {
+        PPr::new()
+            .con("w:pageBreakBefore", "<w:pageBreakBefore/>")
+            .a_xml()
+    } else {
+        String::new()
+    }
+}
+
 fn xml_forma_en_linea(
     forma: crate::pdf_entrada::FormaNativa,
     ancho_pt: f32,
@@ -1744,7 +1809,10 @@ fn xml_cuadro_texto_grafico(
             "<a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill>",
             r, g, b
         ),
-        None => String::new(),
+        // (v0.59, R8) Sin relleno, explícito: sin elemento de
+        // relleno Word resuelve el de `wps:style` (tema que este
+        // DOCX no lleva) y la caja queda indefinida.
+        None => "<a:noFill/>".to_string(),
     };
     let linea_xml = match borde {
         Some(((r, g, b), grosor)) => format!(
@@ -1785,7 +1853,7 @@ fn xml_cuadro_texto_grafico(
         }
     }
     format!(
-        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Cuadro de texto {id}"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{relleno}{linea}</wps:spPr><wps:style><a:lnRef idx="0"><a:schemeClr val="tx1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></wps:style><wps:bodyPr/><wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic>"##,
+        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Cuadro de texto {id}"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{relleno}{linea}</wps:spPr><wps:bodyPr/><wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic>"##,
         id = id_dibujo,
         cx = cx,
         cy = cy,
@@ -1831,6 +1899,31 @@ fn xml_cuadro_texto_anclado(
         rel_v = rel_v,
         ox = ox,
         oy = oy,
+        cx = cx,
+        cy = cy,
+        id = id_dibujo,
+        grafico = grafico
+    )
+}
+
+/// Cuadro de texto en línea (v0.59, R7): mismo gráfico que el
+/// anclado, envuelto en `wp:inline` en vez de `wp:anchor` (como
+/// `xml_forma_en_linea`).
+fn xml_cuadro_texto_en_linea(
+    parrafos: &[ParrafoTexto],
+    ancho_pt: f32,
+    alto_pt: f32,
+    borde: Option<((u8, u8, u8), f32)>,
+    relleno: Option<(u8, u8, u8)>,
+    id_dibujo: u32,
+    ctx: &Ctx,
+) -> String {
+    let cx = emu(ancho_pt).max(1);
+    let cy = emu(alto_pt).max(1);
+    let grafico =
+        xml_cuadro_texto_grafico(parrafos, ancho_pt, alto_pt, borde, relleno, id_dibujo, ctx);
+    format!(
+        r#"<w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="Cuadro de texto {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:inline></w:drawing>"#,
         cx = cx,
         cy = cy,
         id = id_dibujo,
@@ -4611,48 +4704,16 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         h = h * max_ancho / a;
                         a = max_ancho;
                     }
-                    // (v0.43, punto 10) pPr por el constructor; sin salto
-                    // ni paso de cuerpo no hay pPr (como antes).
-                    let ppr = if ctx.paso_cuerpo > 0.0 {
-                        let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
-                        // (v0.55, R2b) El dibujo o la forma en línea no
-                        // lleva después plano: el hueco a lo que sigue
-                        // lo lleva el antes medido del párrafo
-                        // siguiente (ver `espaciado_alrededor_imagenes`).
-                        let despues = 0;
-                        // (v0.58) Espacio antes medido (como Imagen):
-                        // el hueco entre el bloque anterior y el
-                        // dibujo; sin él las imágenes en línea salían
-                        // pegadas aunque en el PDF llevaran hueco.
-                        let antes_xml = if *espacio_antes_pt > 0.0 {
-                            format!(
-                                " w:before=\"{}\"",
-                                (*espacio_antes_pt * 20.0).round() as i32
-                            )
-                        } else {
-                            String::new()
-                        };
-                        PPr::new()
-                            .con_si(
-                                salto_pendiente,
-                                "w:pageBreakBefore",
-                                "<w:pageBreakBefore/>",
-                            )
-                            .con(
-                                "w:spacing",
-                                format!(
-                                    "<w:spacing w:after=\"{}\"{} w:line=\"{}\" w:lineRule=\"auto\"/>",
-                                    despues, antes_xml, linea
-                                ),
-                            )
-                            .a_xml()
-                    } else if salto_pendiente {
-                        PPr::new()
-                            .con("w:pageBreakBefore", "<w:pageBreakBefore/>")
-                            .a_xml()
-                    } else {
-                        String::new()
-                    };
+                    // (v0.59, R7) Sangría izquierda medida: reproduce
+                    // la x del PDF dentro del área de texto.
+                    let sangria =
+                        sangria_en_linea(*x_pt, a, doc.margenes.3, ctx.ancho_util_max_pt);
+                    let ppr = ppr_bloque_en_linea(
+                        ctx,
+                        salto_pendiente,
+                        *espacio_antes_pt,
+                        sangria,
+                    );
                     salto_pendiente = false;
                     s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
                     s.push_str(&xml_dibujo_en_linea(&rid, a, h, id_dibujo, None));
@@ -4723,45 +4784,16 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         h = h * max_ancho / a;
                         a = max_ancho;
                     }
-                    // (v0.43, punto 10) pPr por el constructor; sin salto
-                    // ni paso de cuerpo no hay pPr (como antes).
-                    let ppr = if ctx.paso_cuerpo > 0.0 {
-                        let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
-                        // (v0.55, R2b) El dibujo o la forma en línea no
-                        // lleva después plano: el hueco a lo que sigue
-                        // lo lleva el antes medido del párrafo
-                        // siguiente (ver `espaciado_alrededor_imagenes`).
-                        let despues = 0;
-                        // (v0.58) Espacio antes medido (como Imagen).
-                        let antes_xml = if *espacio_antes_pt > 0.0 {
-                            format!(
-                                " w:before=\"{}\"",
-                                (*espacio_antes_pt * 20.0).round() as i32
-                            )
-                        } else {
-                            String::new()
-                        };
-                        PPr::new()
-                            .con_si(
-                                salto_pendiente,
-                                "w:pageBreakBefore",
-                                "<w:pageBreakBefore/>",
-                            )
-                            .con(
-                                "w:spacing",
-                                format!(
-                                    "<w:spacing w:after=\"{}\"{} w:line=\"{}\" w:lineRule=\"auto\"/>",
-                                    despues, antes_xml, linea
-                                ),
-                            )
-                            .a_xml()
-                    } else if salto_pendiente {
-                        PPr::new()
-                            .con("w:pageBreakBefore", "<w:pageBreakBefore/>")
-                            .a_xml()
-                    } else {
-                        String::new()
-                    };
+                    // (v0.59, R7) Sangría izquierda medida: reproduce
+                    // la x del PDF dentro del área de texto.
+                    let sangria =
+                        sangria_en_linea(*x_pt, a, doc.margenes.3, ctx.ancho_util_max_pt);
+                    let ppr = ppr_bloque_en_linea(
+                        ctx,
+                        salto_pendiente,
+                        *espacio_antes_pt,
+                        sangria,
+                    );
                     salto_pendiente = false;
                     s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
                     s.push_str(&xml_forma_en_linea(
@@ -4790,42 +4822,77 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 borde,
                 relleno,
                 ancla_parrafo,
+                anclado,
+                espacio_antes_pt,
                 ..
             } => {
-                // Cuadro de texto anclado (v0.11): el párrafo es solo
-                // el portador del anclaje, sin espaciado (como
-                // Dibujo/Forma). Con ancla_parrafo (v0.53) el ancla es
-                // relativa al portador (el cuadro viaja con su texto);
-                // sin ella, absoluta de página (lo de siempre).
-                // (v0.43, punto 10) Portador por el constructor.
-                let ppr = PPr::new()
-                    .con_si(
+                if *anclado {
+                    // Cuadro de texto anclado (v0.11): el párrafo es solo
+                    // el portador del anclaje, sin espaciado (como
+                    // Dibujo/Forma). Con ancla_parrafo (v0.53) el ancla es
+                    // relativa al portador (el cuadro viaja con su texto);
+                    // sin ella, absoluta de página (lo de siempre).
+                    // (v0.43, punto 10) Portador por el constructor.
+                    let ppr = PPr::new()
+                        .con_si(
+                            salto_pendiente,
+                            "w:pageBreakBefore",
+                            "<w:pageBreakBefore/>",
+                        )
+                        .con(
+                            "w:spacing",
+                            "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
+                        )
+                        .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
+                        .a_xml();
+                    salto_pendiente = false;
+                    s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
+                    s.push_str(&xml_cuadro_texto_anclado(
+                        parrafos,
+                        *x_pt,
+                        *y_pt,
+                        *ancho_pt,
+                        *alto_pt,
+                        *borde,
+                        *relleno,
+                        *ancla_parrafo,
+                        id_dibujo,
+                        ctx,
+                    ));
+                    id_dibujo += 1;
+                    s.push_str("</w:r></w:p>");
+                } else {
+                    // En línea (v0.59, R7): párrafo propio con la
+                    // sangría izquierda medida y el antes medido,
+                    // como una forma en línea.
+                    let (mut a, mut h) = (*ancho_pt, *alto_pt);
+                    let max_ancho = ctx.ancho_util_max_pt;
+                    if a > max_ancho {
+                        h = h * max_ancho / a;
+                        a = max_ancho;
+                    }
+                    let sangria =
+                        sangria_en_linea(*x_pt, a, doc.margenes.3, ctx.ancho_util_max_pt);
+                    let ppr = ppr_bloque_en_linea(
+                        ctx,
                         salto_pendiente,
-                        "w:pageBreakBefore",
-                        "<w:pageBreakBefore/>",
-                    )
-                    .con(
-                        "w:spacing",
-                        "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
-                    )
-                    .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
-                    .a_xml();
-                salto_pendiente = false;
-                s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
-                s.push_str(&xml_cuadro_texto_anclado(
-                    parrafos,
-                    *x_pt,
-                    *y_pt,
-                    *ancho_pt,
-                    *alto_pt,
-                    *borde,
-                    *relleno,
-                    *ancla_parrafo,
-                    id_dibujo,
-                    ctx,
-                ));
-                id_dibujo += 1;
-                s.push_str("</w:r></w:p>");
+                        *espacio_antes_pt,
+                        sangria,
+                    );
+                    salto_pendiente = false;
+                    s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
+                    s.push_str(&xml_cuadro_texto_en_linea(
+                        parrafos,
+                        a,
+                        h,
+                        *borde,
+                        *relleno,
+                        id_dibujo,
+                        ctx,
+                    ));
+                    id_dibujo += 1;
+                    s.push_str("</w:r></w:p>");
+                }
             }
             Bloque::Marcador { nombre } => {
                 // Marcador interno (v0.15, Paquete C): no emite nada

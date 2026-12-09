@@ -654,8 +654,20 @@ pub(crate) fn anclar_a_parrafo(
             Bloque::Forma { anclado: true, .. }
                 | Bloque::Dibujo { anclado: true, .. }
                 | Bloque::ImagenAnclada { .. }
-                | Bloque::CuadroTexto { .. }
+                | Bloque::CuadroTexto { anclado: true, .. }
         )
+    }
+    // (v0.59, R7) Una forma o cuadro ya puesto en línea sigue
+    // siendo «forma» a efectos de abrir la página: la racha que
+    // sigue a una racha en línea también abre la página.
+    fn es_portador_o_en_linea(b: &Bloque) -> bool {
+        es_portador(b)
+            || matches!(
+                b,
+                Bloque::Forma { anclado: false, .. }
+                    | Bloque::Dibujo { anclado: false, .. }
+                    | Bloque::CuadroTexto { anclado: false, .. }
+            )
     }
     fn es_relativa(b: &Bloque) -> bool {
         match b {
@@ -747,6 +759,80 @@ pub(crate) fn anclar_a_parrafo(
             }
         }
         let y_racha = bloques[i].1;
+        // (v0.59, R7) La racha abre la página: ningún bloque de
+        // cuerpo la precede en esta página, así que su portador en
+        // el flujo está en una página anterior del PDF y Word
+        // recortaría las formas ancladas al final de esa página.
+        // Sin fotos ancladas en la racha (su anclaje es propio y no
+        // se toca), las formas y cuadros salen en línea, en su
+        // propio párrafo, sin convertir a dx/dy y sin espaciador:
+        // en línea ocupan su sitio en el flujo y siempre se ven.
+        let abre_pagina = !bloques[..i].iter().any(|(b, _)| {
+            !es_portador_o_en_linea(b) && !matches!(b, Bloque::Espaciador { .. })
+        });
+        let sin_fotos =
+            !(i..j).any(|k| matches!(bloques[k].0, Bloque::ImagenAnclada { .. }));
+        // (v0.59, R7b) Un fondo (detras) que cubre texto de cuerpo
+        // que sigue en la página es un panel, no una figura suelta:
+        // el texto fluye sobre él por diseño y la v0.47 lo re-ancla
+        // a su pie; ponerlo en línea lo sacaría del fondo y rompería
+        // ese mecanismo. Solo se pone en línea la racha cuando
+        // ningún fondo de la racha cubre un párrafo posterior.
+        // Lo mismo vale para una tabla que empieza a la altura del
+        // fondo o por encima de su borde inferior (v0.48, W1): la
+        // banda es el fondo de su pie, que vive dentro de la tabla,
+        // y el flujo de la tabla no respeta el dy medido del PDF.
+        let sin_fondos_con_texto = !(i..j).any(|k| {
+            if let Bloque::Forma {
+                detras: true,
+                y_pt,
+                alto_pt,
+                ..
+            } = &bloques[k].0
+            {
+                let (y0, y1) = (*y_pt, *y_pt + *alto_pt);
+                bloques.iter().skip(j).any(|(b, y)| {
+                    (matches!(b, Bloque::Parrafo { .. }) && *y >= y0 && *y <= y1)
+                        || (matches!(b, Bloque::Tabla { .. }) && *y <= y1)
+                })
+            } else {
+                false
+            }
+        });
+        // (v0.59, R7c) Solo se pone en línea la racha si el flujo ya
+        // reservaría su altura: el bloque siguiente es su pie o
+        // empieza a la altura del pie de la racha o más abajo (la
+        // misma condición del espaciador de abajo). Anclada, la forma
+        // flota y el texto de al lado fluye junto a ella sin reservar
+        // nada; en línea, la forma ocupa su altura completa en el
+        // flujo y empuja ese texto hacia abajo (Cosmos +12 pp en
+        // WordCraft y +9 en LibreOffice; primaria +7 en LibreOffice).
+        // Si el bloque siguiente va al lado (su y cae dentro de la
+        // altura de la racha), la racha conserva su ancla.
+        let pie_racha = (i..j)
+            .filter_map(|k| pie_foto(&bloques[k].0))
+            .fold(None, |a: Option<f32>, p| Some(a.map_or(p, |x: f32| x.max(p))));
+        let reservaria_hueco = match pie_racha {
+            Some(pie) => {
+                j < bloques.len() && (es_pie_figura(&bloques[j].0) || bloques[j].1 >= pie)
+            }
+            None => false,
+        };
+        if abre_pagina && sin_fotos && sin_fondos_con_texto && reservaria_hueco {
+            for k in i..j {
+                match &mut bloques[k].0 {
+                    Bloque::Forma { anclado, .. }
+                    | Bloque::Dibujo { anclado, .. }
+                    | Bloque::CuadroTexto { anclado, .. } => {
+                        *anclado = false;
+                    }
+                    _ => {}
+                }
+                convertidas += 1;
+            }
+            i = j;
+            continue;
+        }
         // 1. Convertir las anclas relativas de la racha: dx desde el
         // margen izquierdo, dy desde la parte superior de la racha
         // (la y del primer portador). dy >= 0 por construcción (la

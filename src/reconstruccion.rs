@@ -1802,6 +1802,8 @@ fn anclar_lado_a_lado(
                     // (v0.53) Ancla absoluta por defecto; el pase de
                     // anclaje la pasa a párrafo fuera de diapositivas.
                     ancla_parrafo: false,
+                    anclado: true,
+                    espacio_antes_pt: 0.0,
                 };
                 for &ck in continuaciones.iter().rev() {
                     bloques.remove(ck);
@@ -2067,6 +2069,13 @@ fn alto_en_linea(b: &Bloque) -> Option<f32> {
             anclado: false,
             ..
         } => Some(*alto_pt),
+        // (v0.59, R7) Un cuadro de texto en línea ocupa su altura
+        // en el flujo, como una forma en línea.
+        Bloque::CuadroTexto {
+            alto_pt,
+            anclado: false,
+            ..
+        } => Some(*alto_pt),
         _ => None,
     }
 }
@@ -2088,6 +2097,12 @@ fn antes_en_linea_mut(b: &mut Bloque) -> Option<&mut f32> {
             ..
         } => Some(espacio_antes_pt),
         Bloque::Forma {
+            espacio_antes_pt,
+            anclado: false,
+            ..
+        } => Some(espacio_antes_pt),
+        // (v0.59, R7) Igual que Forma en línea.
+        Bloque::CuadroTexto {
             espacio_antes_pt,
             anclado: false,
             ..
@@ -3268,13 +3283,28 @@ fn reconstruir_pagina(
             let mut previa: Option<Linea> = None;
             if !texto_pendiente.is_empty() {
                 let ultimo = texto_pendiente.last().unwrap();
-                let es_candidato = segmentos_de_linea(ultimo, config.hueco_segmento_min_pt).len() == 1
+                // (v0.59, R6) La última línea no se aparta como
+                // candidata a título si continúa el párrafo de la
+                // anterior (mismo tamaño, paso normal, misma x):
+                // pertenece a su párrafo, no a la tabla. Tampoco si
+                // no puede ser título (su tamaño no llega a 1,3× el
+                // de la primera fila: el mismo criterio que
+                // `region_a_tabla` usa para aceptarla).
+                let continua_parrafo = texto_pendiente.len() >= 2 && {
+                    let prev = &texto_pendiente[texto_pendiente.len() - 2];
+                    (ultimo.tamano - prev.tamano).abs() <= 2.0
+                        && ultimo.y - prev.y <= 1.6 * prev.tamano.max(8.0)
+                        && (ultimo.x - prev.x).abs() <= 10.0
+                };
+                let es_candidato = !continua_parrafo
+                    && ultimo.tamano >= 1.3 * lineas[i].tamano
+                    && segmentos_de_linea(ultimo, config.hueco_segmento_min_pt).len() == 1
                     && ultimo.fragmentos.iter().all(|f| f.enlace.is_none())
                     && (ultimo.x - lineas[i].x).abs() <= 6.0;
                 let n_vaciar = if es_candidato {
                     titulo_candidato = Some(ultimo.clone());
                     texto_pendiente.len() - 1
-                } else if previa_en_region(
+                } else if !continua_parrafo && previa_en_region(
                     ultimo,
                     &lineas[i],
                     &columnas,
@@ -5761,6 +5791,8 @@ pub fn reconstruir(
                 // (v0.53) Ancla absoluta por defecto; el pase de
                 // anclaje la pasa a párrafo fuera de diapositivas.
                 ancla_parrafo: false,
+                anclado: true,
+                espacio_antes_pt: 0.0,
             };
             let pos = bloques_pagina
                 .iter()
@@ -5853,6 +5885,8 @@ pub fn reconstruir(
                 // (v0.53) Ancla absoluta por defecto; el pase de
                 // anclaje la pasa a párrafo fuera de diapositivas.
                 ancla_parrafo: false,
+                anclado: true,
+                espacio_antes_pt: 0.0,
             };
             let pos = bloques_pagina
                 .iter()
@@ -6065,6 +6099,12 @@ pub fn reconstruir(
             reporte.anclas_a_parrafo += anclas;
             reporte.huecos_fotos += huecos;
             reporte.fondos_reanclados_a_pie += reanclados;
+            // (v0.59, R7) Segunda pasada de huecos: las formas y
+            // cuadros que `anclar_a_parrafo` puso en línea no tenían
+            // antes medido (la primera pasada los vio anclados). La
+            // pasada es idempotente: solo escribe donde el antes es
+            // 0, así que lo ya medido no cambia.
+            espaciado_alrededor_imagenes(&mut bloques_pagina, pagina.es_panel_impuesto);
         }
         // Posiciones de los párrafos de esta página (para anclar los
         // comentarios de texto a su párrafo): se calculan aquí, con
@@ -8296,6 +8336,8 @@ mod pruebas_pagina_capitulo {
             relleno: None,
             sobre_foto: false,
             ancla_parrafo,
+            anclado: true,
+            espacio_antes_pt: 0.0,
         }
     }
 
@@ -10815,6 +10857,8 @@ mod pruebas_w4_duplicado_y_palido {
             relleno,
             sobre_foto: false,
             ancla_parrafo: false,
+            anclado: true,
+            espacio_antes_pt: 0.0,
         }
     }
 
@@ -11556,42 +11600,44 @@ mod pruebas_columnas_n {
             &mut primera, false, &config,
         );
         assert_eq!(reporte.columnas_texto, 1, "la región debe contarse como columnas");
-        // El último renglón del cuerpo de arriba ("entorno.") se aparta
-        // como candidato a título de tabla y sale como párrafo suelto
-        // antes de la región (comportamiento normal del motor).
-        assert_eq!(bloques.len(), 7, "cuerpo arriba (2 párrafos), abrir, 2 párrafos de cuerpo, cerrar, pie: {:?}", bloques.iter().map(|(b, _)| b).collect::<Vec<_>>());
+        // (v0.59, R6) El último renglón del cuerpo de arriba
+        // ("entorno.") ya no se aparta como candidato a título: es
+        // la continuación de su párrafo (mismo tamaño, paso normal,
+        // misma x) y queda dentro de él; antes salía como párrafo
+        // suelto antes de la región.
+        assert_eq!(bloques.len(), 6, "cuerpo arriba (1 párrafo), abrir, 2 párrafos de cuerpo, cerrar, pie: {:?}", bloques.iter().map(|(b, _)| b).collect::<Vec<_>>());
         assert!(
             texto_parrafo(&bloques[0].0).starts_with("pequeñas fluctuaciones"),
             "antes del tramo: cuerpo a 1 columna, texto={:?}",
             texto_parrafo(&bloques[0].0)
         );
         assert!(
-            texto_parrafo(&bloques[1].0).starts_with("entorno."),
-            "renglón suelto antes de la región, texto={:?}",
-            texto_parrafo(&bloques[1].0)
+            texto_parrafo(&bloques[0].0).ends_with("entorno."),
+            "el último renglón queda en su párrafo, texto={:?}",
+            texto_parrafo(&bloques[0].0)
         );
         assert!(
-            matches!(bloques[2].0, Bloque::CambioColumnas { num: 2, .. }),
-            "el tercer bloque debe abrir 2 columnas"
+            matches!(bloques[1].0, Bloque::CambioColumnas { num: 2, .. }),
+            "el segundo bloque debe abrir 2 columnas"
         );
         assert!(
-            texto_parrafo(&bloques[3].0).starts_with("Por ejemplo"),
+            texto_parrafo(&bloques[2].0).starts_with("Por ejemplo"),
             "primer párrafo del tramo: columna izquierda, texto={:?}",
+            texto_parrafo(&bloques[2].0)
+        );
+        assert!(
+            texto_parrafo(&bloques[3].0).starts_with("menos que el resto"),
+            "segundo párrafo del tramo: columna derecha, texto={:?}",
             texto_parrafo(&bloques[3].0)
         );
         assert!(
-            texto_parrafo(&bloques[4].0).starts_with("menos que el resto"),
-            "segundo párrafo del tramo: columna derecha, texto={:?}",
-            texto_parrafo(&bloques[4].0)
-        );
-        assert!(
-            matches!(bloques[5].0, Bloque::CambioColumnas { num: 1, .. }),
+            matches!(bloques[4].0, Bloque::CambioColumnas { num: 1, .. }),
             "tras el tramo se vuelve a 1 columna"
         );
         assert!(
-            texto_parrafo(&bloques[6].0).starts_with("Figura 47.3"),
+            texto_parrafo(&bloques[5].0).starts_with("Figura 47.3"),
             "el pie queda fuera de la sección, texto={:?}",
-            texto_parrafo(&bloques[6].0)
+            texto_parrafo(&bloques[5].0)
         );
     }
 
@@ -14172,10 +14218,12 @@ mod pruebas_anclas {
     #[test]
     fn anclar_a_parrafo_cuadro_texto_propia_racha_y_reserva_hueco() {
         // (v0.53) El demo: rectángulo centrado + cuadro de texto en
-        // una racha de portadores, con el párrafo de cuerpo debajo. El
-        // cuadro es su propia racha (dy=0, dx desde el margen) y se
-        // reserva su altura, para que el párrafo no se encime con él
-        // como en la v0.52; la forma también reserva la suya.
+        // una racha de portadores, con el párrafo de cuerpo debajo.
+        // (v0.59, R7) La racha abre la página (ningún párrafo de
+        // cuerpo la precede), así que forma y cuadro salen en línea,
+        // sin convertir a dx/dy y sin espaciador: en línea ocupan su
+        // sitio en el flujo y Word ya no los recorta ni los deja
+        // invisibles al final de la página del portador.
         let mut bloques: Vec<(Bloque, f32)> = vec![
             (
                 Bloque::Forma {
@@ -14213,6 +14261,8 @@ mod pruebas_anclas {
                     relleno: None,
                     sobre_foto: false,
                     ancla_parrafo: true,
+                    anclado: true,
+                    espacio_antes_pt: 0.0,
                 },
                 280.0,
             ),
@@ -14220,37 +14270,40 @@ mod pruebas_anclas {
         ];
         let (n, huecos, reanclados) =
             anclar_a_parrafo(&mut bloques, (57.0, 57.0, 57.0, 57.0), 595.0, None);
-        assert_eq!(n, 2, "forma + cuadro convertidos");
-        assert_eq!(huecos, 2, "un hueco por racha");
+        assert_eq!(n, 2, "forma + cuadro convertidos a en línea");
+        assert_eq!(huecos, 0, "en línea no se reserva hueco");
         assert_eq!(reanclados, 0, "sin fondos, nada que re-anclar");
-        assert_eq!(bloques.len(), 5, "forma + 2 huecos + cuadro + párrafo");
-        // La forma: dx desde el margen (184-57=127), dy=0 (su racha).
-        if let Bloque::Forma { x_pt, y_pt, .. } = &bloques[0].0 {
-            assert!((*x_pt - 127.0).abs() < 0.1, "dx={}", x_pt);
-            assert!((*y_pt - 0.0).abs() < 0.1, "dy={}", y_pt);
+        assert_eq!(bloques.len(), 3, "forma + cuadro + párrafo");
+        // La forma: en línea, con sus coordenadas del PDF intactas
+        // (la sangría y el antes se miden después, en flujo).
+        if let Bloque::Forma {
+            x_pt,
+            y_pt,
+            anclado,
+            ..
+        } = &bloques[0].0
+        {
+            assert!(!anclado, "la forma sale en línea");
+            assert!((*x_pt - 184.0).abs() < 0.1, "x={}", x_pt);
+            assert!((*y_pt - 100.0).abs() < 0.1, "y={}", y_pt);
         } else {
             panic!("se esperaba Forma, hay {:?}", bloques[0].0);
         }
-        // Hueco de la forma hasta el cuadro: 280-100-1=179.
-        assert!(
-            matches!(&bloques[1].0, Bloque::Espaciador { alto_pt } if (*alto_pt - 179.0).abs() < 0.1),
-            "hueco forma: {:?}",
-            bloques[1].0
-        );
-        // El cuadro: su propia racha, dy=0 (no el doble), dx=128-57=71.
-        if let Bloque::CuadroTexto { x_pt, y_pt, .. } = &bloques[2].0 {
-            assert!((*x_pt - 71.0).abs() < 0.1, "dx={}", x_pt);
-            assert!((*y_pt - 0.0).abs() < 0.1, "dy={}", y_pt);
+        // El cuadro: su propia racha, en línea, con su y intacta.
+        if let Bloque::CuadroTexto {
+            x_pt,
+            y_pt,
+            anclado,
+            ..
+        } = &bloques[1].0
+        {
+            assert!(!anclado, "el cuadro sale en línea");
+            assert!((*x_pt - 128.0).abs() < 0.1, "x={}", x_pt);
+            assert!((*y_pt - 280.0).abs() < 0.1, "y={}", y_pt);
         } else {
-            panic!("se esperaba CuadroTexto, hay {:?}", bloques[2].0);
+            panic!("se esperaba CuadroTexto, hay {:?}", bloques[1].0);
         }
-        // Hueco del cuadro hasta el párrafo: 380-280-1=99.
-        assert!(
-            matches!(&bloques[3].0, Bloque::Espaciador { alto_pt } if (*alto_pt - 99.0).abs() < 0.1),
-            "hueco cuadro: {:?}",
-            bloques[3].0
-        );
-        assert!(matches!(&bloques[4].0, Bloque::Parrafo { .. }));
+        assert!(matches!(&bloques[2].0, Bloque::Parrafo { .. }));
     }
 
     fn fondo_anclado(x: f32, y: f32, ancho: f32, alto: f32, lista_y: f32) -> (Bloque, f32) {

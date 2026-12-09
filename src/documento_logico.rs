@@ -571,6 +571,16 @@ pub enum Bloque {
         /// desplazamientos desde el portador; false = coordenadas
         /// absolutas de página.
         ancla_parrafo: bool,
+        /// (v0.59, R7) El cuadro va anclado (flotante, como antes)
+        /// o en línea (en su propio párrafo del flujo, como una
+        /// imagen): false cuando abre una página PDF sin párrafo de
+        /// cuerpo antes que él en esa página, porque Word recorta
+        /// las formas ancladas al final de la página del portador.
+        anclado: bool,
+        /// (v0.59, R7) Espacio antes medido cuando va en línea (lo
+        /// escribe `espaciado_alrededor_imagenes`, como a las
+        /// imágenes y formas en línea). 0.0 = sin medir.
+        espacio_antes_pt: f32,
     },
     /// Cambio de formato de hoja: la sección que termina aquí tenía
     /// este tamaño (la siguiente empieza con otro). El escritor emite

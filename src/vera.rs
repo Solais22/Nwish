@@ -1296,6 +1296,7 @@ pub enum KindInline {
     Imagen,
     Dibujo,
     Forma,
+    CuadroTexto,
 }
 
 /// Recorre los bloques en orden y separa las cuatro secuencias,
@@ -1395,8 +1396,12 @@ pub fn secuencias_modelo(doc: &DocumentoSalida) -> SecuenciasModelo {
                     sec.inlines.push((idx, 0, KindInline::Forma));
                 }
             }
-            Bloque::CuadroTexto { .. } => {
-                sec.anclas.push((idx, KindAncla::CuadroTexto));
+            Bloque::CuadroTexto { anclado, .. } => {
+                if *anclado {
+                    sec.anclas.push((idx, KindAncla::CuadroTexto));
+                } else {
+                    sec.inlines.push((idx, 0, KindInline::CuadroTexto));
+                }
             }
             Bloque::Parrafo { .. } => {
                 sec.parrafos.push((idx, estado));
@@ -2106,6 +2111,7 @@ fn medir_inlines(
             KindInline::Imagen => word.clase() == "imagen",
             KindInline::Dibujo => word.clase() == "dibujo",
             KindInline::Forma => word.clase() == "forma",
+            KindInline::CuadroTexto => word.clase() == "cuadro",
         };
         if !clase_ok {
             resumen.sin_correspondencia += 1;
@@ -2119,6 +2125,9 @@ fn medir_inlines(
                 ancho_pt, alto_pt, ..
             } => (*ancho_pt, *alto_pt),
             Bloque::Forma {
+                ancho_pt, alto_pt, ..
+            } => (*ancho_pt, *alto_pt),
+            Bloque::CuadroTexto {
                 ancho_pt, alto_pt, ..
             } => (*ancho_pt, *alto_pt),
             Bloque::FilaImagenes { imagenes, .. } => match imagenes.get(*sub) {

@@ -3445,6 +3445,8 @@ pub(crate) fn construir_cuadro(
             // (v0.53) Ancla absoluta por defecto; el pase de anclaje
             // la pasa a párrafo fuera de diapositivas.
             ancla_parrafo: false,
+            anclado: true,
+            espacio_antes_pt: 0.0,
         },
         claves,
     ))
