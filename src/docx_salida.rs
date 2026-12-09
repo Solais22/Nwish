@@ -3833,6 +3833,7 @@ fn xml_dibujo_portador(bloque: &Bloque, ctx: &Ctx, id_dibujo: &mut u32) -> Optio
             alto_pt,
             anclado: true,
             ancla_parrafo,
+            espacio_antes_pt: _,
         } => {
             let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
             let d = xml_dibujo_anclado_cuerpo(
@@ -4570,6 +4571,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 alto_pt,
                 anclado,
                 ancla_parrafo,
+                espacio_antes_pt,
             } => {
                 let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
                 if *anclado {
@@ -4618,6 +4620,18 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         // lo lleva el antes medido del párrafo
                         // siguiente (ver `espaciado_alrededor_imagenes`).
                         let despues = 0;
+                        // (v0.58) Espacio antes medido (como Imagen):
+                        // el hueco entre el bloque anterior y el
+                        // dibujo; sin él las imágenes en línea salían
+                        // pegadas aunque en el PDF llevaran hueco.
+                        let antes_xml = if *espacio_antes_pt > 0.0 {
+                            format!(
+                                " w:before=\"{}\"",
+                                (*espacio_antes_pt * 20.0).round() as i32
+                            )
+                        } else {
+                            String::new()
+                        };
                         PPr::new()
                             .con_si(
                                 salto_pendiente,
@@ -4627,8 +4641,8 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                             .con(
                                 "w:spacing",
                                 format!(
-                                    "<w:spacing w:after=\"{}\" w:line=\"{}\" w:lineRule=\"auto\"/>",
-                                    despues, linea
+                                    "<w:spacing w:after=\"{}\"{} w:line=\"{}\" w:lineRule=\"auto\"/>",
+                                    despues, antes_xml, linea
                                 ),
                             )
                             .a_xml()
@@ -4660,6 +4674,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 detras,
                 ancla_parrafo,
                 polilineas,
+                espacio_antes_pt,
                 ..
             } => {
                 if *anclado {
@@ -4717,6 +4732,15 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         // lo lleva el antes medido del párrafo
                         // siguiente (ver `espaciado_alrededor_imagenes`).
                         let despues = 0;
+                        // (v0.58) Espacio antes medido (como Imagen).
+                        let antes_xml = if *espacio_antes_pt > 0.0 {
+                            format!(
+                                " w:before=\"{}\"",
+                                (*espacio_antes_pt * 20.0).round() as i32
+                            )
+                        } else {
+                            String::new()
+                        };
                         PPr::new()
                             .con_si(
                                 salto_pendiente,
@@ -4726,8 +4750,8 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                             .con(
                                 "w:spacing",
                                 format!(
-                                    "<w:spacing w:after=\"{}\" w:line=\"{}\" w:lineRule=\"auto\"/>",
-                                    despues, linea
+                                    "<w:spacing w:after=\"{}\"{} w:line=\"{}\" w:lineRule=\"auto\"/>",
+                                    despues, antes_xml, linea
                                 ),
                             )
                             .a_xml()
@@ -6021,6 +6045,7 @@ mod pruebas_portadores {
             ancla_parrafo: false,
             rect_original: None,
             polilineas: vec![],
+            espacio_antes_pt: 0.0,
         }
     }
 
@@ -6033,6 +6058,7 @@ mod pruebas_portadores {
             alto_pt: 10.0,
             anclado: true,
             ancla_parrafo: false,
+            espacio_antes_pt: 0.0,
         }
     }
 

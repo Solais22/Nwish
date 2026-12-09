@@ -3035,6 +3035,7 @@ mod pruebas_fondos_pie_w4 {
                 ancla_parrafo: true,
                 rect_original: None,
                 polilineas: vec![],
+                espacio_antes_pt: 0.0,
             },
             y,
         )

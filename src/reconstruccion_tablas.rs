@@ -3110,6 +3110,7 @@ pub(crate) fn bloque_dibujo(
                 ancla_parrafo,
                 rect_original: dib.rect_original,
                 polilineas: dib.polilineas.clone(),
+                espacio_antes_pt: 0.0,
             })
         }
         None => {
@@ -3166,6 +3167,7 @@ pub(crate) fn bloque_dibujo(
                 alto_pt: dib.alto_pt,
                 anclado: diapositiva || agrupado,
                 ancla_parrafo: agrupado && !diapositiva,
+                espacio_antes_pt: 0.0,
             })
         }
     }

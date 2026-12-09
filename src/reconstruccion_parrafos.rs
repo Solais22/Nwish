@@ -377,6 +377,79 @@ fn paso_de_parrafo(b: &Bloque) -> f32 {
     }
 }
 
+/// Traza de diagnóstico (NWISH_DEBUG_DESPURS=1): qué sitio escribe el
+/// espacio-después de un párrafo y con qué hueco. El hueco que atraviesa
+/// una imagen es el error del hueco del diagrama (v0.58): el después se
+/// mide hasta la línea de texto siguiente y la imagen queda dentro.
+fn traza_despues(
+    sitio: &str,
+    hueco: f32,
+    tam_prev: f32,
+    tam_sig: f32,
+    paso_prev: f32,
+    resultado: f32,
+    tope_imagen: bool,
+) {
+    if std::env::var_os("NWISH_DEBUG_DESPURS").is_some() {
+        eprintln!(
+            "DESPUES {} hueco={:.1} tam_prev={:.1} tam_sig={:.1} paso={:.1} -> {:.1}{}",
+            sitio,
+            hueco,
+            tam_prev,
+            tam_sig,
+            paso_prev,
+            resultado,
+            if tope_imagen { " [imagen]" } else { "" }
+        );
+    }
+}
+
+/// Rango horizontal de un párrafo (x de su primera línea a x1 de su
+/// último fragmento), para decidir si una imagen está entre medias.
+fn rango_x_parrafo(lineas: &[Linea]) -> (f32, f32) {
+    let mut x0 = f32::INFINITY;
+    let mut x1 = 0.0f32;
+    for l in lineas {
+        x0 = x0.min(l.x);
+        for f in &l.fragmentos {
+            x1 = x1.max(f.x + f.ancho);
+        }
+    }
+    if x0.is_infinite() {
+        x0 = 0.0;
+    }
+    (x0, x1)
+}
+
+/// Hueco hasta la línea siguiente, topado por la imagen que caiga en
+/// medio (v0.58). REGLA GENERAL: «Cuando una imagen cae entre dos
+/// líneas de texto, el hueco para el espacio-después del párrafo que se
+/// cierra se mide hasta la parte superior de la imagen, no hasta la base
+/// de la línea siguiente.» Sin la corrección, la altura de la imagen
+/// quedaba dentro del hueco y el después salía inflado (topado a 30 pt):
+/// el hueco del diagrama del demo (39 pt frente a 8 pt reales). Solo
+/// vale si la imagen solapa en horizontal con el párrafo (una imagen de
+/// otra columna no está entre medias) y empieza entre la última base del
+/// párrafo y la base siguiente. Devuelve el hueco topado o None.
+fn hueco_hasta_imagen(
+    bordes_imagen: &[(f32, f32, f32, f32)],
+    y_prev: f32,
+    y_sig: f32,
+    x0_parrafo: f32,
+    x1_parrafo: f32,
+) -> Option<f32> {
+    let mut tope: Option<f32> = None;
+    for (x0, x1, y0, _y1) in bordes_imagen {
+        if *y0 > y_prev && *y0 < y_sig && *x0 < x1_parrafo && *x1 > x0_parrafo {
+            tope = Some(match tope {
+                None => *y0,
+                Some(t) => t.min(*y0),
+            });
+        }
+    }
+    tope.map(|y0| y0 - y_prev)
+}
+
 pub(crate) fn lineas_a_parrafos(
     lineas: &[Linea],
     estado: &mut EstadoListas,
@@ -481,7 +554,20 @@ pub(crate) fn lineas_a_parrafos(
                 } = &mut b
                 {
                     let prev = actual.last().unwrap();
-                    *espacio_despues_pt = despues_de(linea.y - prev.y, prev.tamano, linea.tamano, paso_prev, factor_paso, false);
+                    let (x0p, x1p) = rango_x_parrafo(&actual);
+                    let (hueco_ef, tam_sig_ef, tope) = match hueco_hasta_imagen(
+                        bordes_imagen,
+                        prev.y,
+                        linea.y,
+                        x0p,
+                        x1p,
+                    ) {
+                        Some(h) => (h, prev.tamano, true),
+                        None => (linea.y - prev.y, linea.tamano, false),
+                    };
+                    let d = despues_de(hueco_ef, prev.tamano, tam_sig_ef, paso_prev, factor_paso, false);
+                    traza_despues("lista", hueco_ef, prev.tamano, tam_sig_ef, paso_prev, d, tope);
+                    *espacio_despues_pt = d;
                 }
                 // (v0.45, WC) Herencia de alineación derecha (ver
                 // `continua_derecha`): si este párrafo es la
@@ -647,7 +733,20 @@ pub(crate) fn lineas_a_parrafos(
                 espacio_despues_pt, ..
             } = &mut b
             {
-                *espacio_despues_pt = despues_de(hueco, prev.tamano, linea.tamano, paso_prev, factor_paso, false);
+                let (x0p, x1p) = rango_x_parrafo(&actual);
+                let (hueco_ef, tam_sig_ef, tope) = match hueco_hasta_imagen(
+                    bordes_imagen,
+                    prev.y,
+                    linea.y,
+                    x0p,
+                    x1p,
+                ) {
+                    Some(h) => (h, prev.tamano, true),
+                    None => (hueco, linea.tamano, false),
+                };
+                let d = despues_de(hueco_ef, prev.tamano, tam_sig_ef, paso_prev, factor_paso, false);
+                traza_despues("cierre", hueco_ef, prev.tamano, tam_sig_ef, paso_prev, d, tope);
+                *espacio_despues_pt = d;
             }
             // (v0.45, WC) Herencia de alineación derecha (ver
             // `continua_derecha`).
@@ -713,14 +812,27 @@ pub(crate) fn lineas_a_parrafos(
             } = &mut b
             {
                 let prev = actual.last().unwrap();
-                *espacio_despues_pt = despues_de(
-                    y_sig - prev.y,
+                // (v0.58) Con tabla siguiente no se topa: el hueco es
+                // hasta la primera fila y lleva su propio ajuste (−1).
+                let (hueco_ef, tam_sig_ef, tope) = if es_tabla_sig {
+                    (y_sig - prev.y, tam_sig, false)
+                } else {
+                    let (x0p, x1p) = rango_x_parrafo(&actual);
+                    match hueco_hasta_imagen(bordes_imagen, prev.y, y_sig, x0p, x1p) {
+                        Some(h) => (h, prev.tamano, true),
+                        None => (y_sig - prev.y, tam_sig, false),
+                    }
+                };
+                let d = despues_de(
+                    hueco_ef,
                     prev.tamano,
-                    tam_sig,
+                    tam_sig_ef,
                     paso_prev,
                     factor_paso,
                     es_tabla_sig,
                 );
+                traza_despues("lote", hueco_ef, prev.tamano, tam_sig_ef, paso_prev, d, tope);
+                *espacio_despues_pt = d;
             }
         }
         // (v0.45, WC) Herencia de alineación derecha (ver
@@ -4841,5 +4953,41 @@ mod tests {
         assert!(derecha, "va alineado a la derecha");
         let der = der.expect("sangría derecha");
         assert!((der - 8.5).abs() < 0.5, "sangría derecha {der}");
+    }
+
+    #[test]
+    fn hueco_hasta_imagen_topa_en_la_imagen() {
+        // El hueco del diagrama del demo: frase (base 565.5) e imagen
+        // (y0 575.9) antes de «Figura 1» (base 726.4).
+        let bordes = vec![(57.0, 538.0, 575.9, 709.3)];
+        let h = hueco_hasta_imagen(&bordes, 565.5, 726.4, 57.0, 538.0).unwrap();
+        assert!((h - 10.4).abs() < 0.01, "hueco hasta la imagen {h}");
+    }
+
+    #[test]
+    fn hueco_hasta_imagen_sin_imagen_no_topa() {
+        let h = hueco_hasta_imagen(&[], 565.5, 726.4, 57.0, 538.0);
+        assert!(h.is_none());
+        let bordes = vec![(57.0, 538.0, 100.0, 200.0)];
+        let h = hueco_hasta_imagen(&bordes, 565.5, 726.4, 57.0, 538.0);
+        assert!(h.is_none(), "la imagen está por encima del párrafo");
+    }
+
+    #[test]
+    fn hueco_hasta_imagen_ignora_otra_columna() {
+        // Imagen entre medias en vertical, pero en otra columna.
+        let bordes = vec![(300.0, 500.0, 575.9, 709.3)];
+        let h = hueco_hasta_imagen(&bordes, 565.5, 726.4, 57.0, 250.0);
+        assert!(h.is_none(), "sin solape horizontal no está entre medias");
+    }
+
+    #[test]
+    fn hueco_hasta_imagen_toma_la_primera() {
+        let bordes = vec![
+            (57.0, 538.0, 600.0, 650.0),
+            (57.0, 538.0, 575.9, 709.3),
+        ];
+        let h = hueco_hasta_imagen(&bordes, 565.5, 726.4, 57.0, 538.0).unwrap();
+        assert!((h - 10.4).abs() < 0.01, "la primera imagen {h}");
     }
 }

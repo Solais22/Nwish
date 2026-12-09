@@ -91,8 +91,34 @@ pub struct ResumenComparador {
     /// Solapes entre anclas resueltos por el pase de solapes (v0.43,
     /// punto 3): anclas movidas o degradadas a línea por solaparse.
     pub solapes_ancla: usize,
+    /// (v0.58) Huecos verticales medidos en la última pasada:
+    /// pares de elementos consecutivos comparados y desviaciones.
+    pub comparados_hueco: usize,
+    pub desviaciones_hueco: usize,
+    /// (v0.58) Desviaciones de hueco de la última pasada, en orden
+    /// de documento (tope 50).
+    pub huecos: Vec<DesviacionHueco>,
     /// Algo falló y se entregó el borrador sin ajustar (el motivo).
     pub fallo: Option<String>,
+}
+
+/// Una desviación de hueco vertical (v0.58): entre dos elementos
+/// consecutivos, el hueco que pone el DOCX (después + antes +
+/// sintéticos intermedios) difiere del hueco real del PDF en más
+/// de la tolerancia. Solo informe: la corrección pertenece a la
+/// reconstrucción, no a VERA.
+#[derive(Debug, Clone)]
+pub struct DesviacionHueco {
+    /// Fragmento del elemento anterior (o "[imagen]").
+    pub texto_a: String,
+    /// Fragmento del elemento siguiente (o "[imagen]").
+    pub texto_b: String,
+    /// Hueco en el DOCX (pt).
+    pub hueco_docx_pt: f32,
+    /// Hueco real en el PDF (pt).
+    pub hueco_pdf_pt: f32,
+    /// Página del PDF (número original) donde están ambos.
+    pub pagina_pdf: usize,
 }
 
 impl ResumenComparador {
@@ -156,6 +182,16 @@ impl ResumenComparador {
                 self.solapes_ancla
             ));
         }
+        s.push_str(&format!(
+            "; huecos verticales: {} comparados, {} desviaciones",
+            self.comparados_hueco, self.desviaciones_hueco
+        ));
+        for h in self.huecos.iter().take(3) {
+            s.push_str(&format!(
+                "; hueco «{}»→«{}»: DOCX {:.1} pt vs PDF {:.1} pt (p. {})",
+                h.texto_a, h.texto_b, h.hueco_docx_pt, h.hueco_pdf_pt, h.pagina_pdf
+            ));
+        }
         s
     }
 }
@@ -211,15 +247,7 @@ pub struct InlineWord {
 
 impl InlineWord {
     pub fn clase(&self) -> &'static str {
-        if self.nombre.starts_with("Imagen ") {
-            "imagen"
-        } else if self.nombre.starts_with("Dibujo ") {
-            "dibujo"
-        } else if self.nombre.starts_with("Forma ") {
-            "forma"
-        } else {
-            "?"
-        }
+        clase_por_nombre(&self.nombre)
     }
 }
 
@@ -240,6 +268,61 @@ pub struct ParrafoWord {
     pub alineacion_derecha: bool,
 }
 
+/// Clase de un párrafo en la secuencia de flujo del borrador
+/// (v0.58: medir huecos verticales). Texto e Imagen son elementos
+/// reales (se comparan); el resto son sintéticos y su altura se
+/// pliega en el hueco entre los dos reales que los rodean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KindFlujo {
+    /// Párrafo de texto (con texto).
+    Texto,
+    /// Párrafo con imagen en línea (sin texto).
+    Imagen,
+    /// Párrafo mínimo sin texto (espaciador, salto de página).
+    Espaciador,
+    /// Portador de ancla (su corrida es de 1 pt).
+    PortadorAncla,
+    /// Párrafo mínimo con sectPr.
+    Seccion,
+    /// Párrafo mínimo con marcador.
+    Marcador,
+}
+
+/// Un párrafo de cuerpo del borrador en la secuencia de flujo
+/// (v0.58): TODOS los párrafos de cuerpo en orden de documento,
+/// incluidos los que `clasificar_parrafo` salta (imagen, espaciador,
+/// portador, sectPr, marcador). Lleva su espaciado EFECTIVO (el
+/// declarado en w:spacing, o el del estilo cuando no lo trae) para
+/// medir el hueco vertical entre elementos consecutivos comparando
+/// el DOCX con el PDF.
+#[derive(Debug, Clone)]
+pub struct ParrafoFlujo {
+    /// Texto del párrafo (vacío en los sintéticos y en la imagen).
+    pub texto: String,
+    /// Estilo (pStyle): resuelve el espaciado por defecto.
+    pub estilo: Option<String>,
+    /// Espacio antes efectivo (pt): w:before si lo trae, si no el
+    /// del estilo (Normal 0, Heading1 12, Heading2 10, Heading3 8).
+    pub antes_pt: f32,
+    /// Espacio después efectivo (pt): w:after si lo trae, si no el
+    /// del estilo (Normal 6, Heading1 6, Heading2 5, Heading3 4).
+    pub despues_pt: f32,
+    /// Ancho/alto de la imagen en línea (pt), si es Imagen.
+    pub ancho_imagen_pt: f32,
+    pub alto_imagen_pt: f32,
+    /// Clase de la imagen en línea por su docPr ("imagen", "dibujo",
+    /// "forma", "?"): empareja con el candidato del PDF.
+    pub clase_imagen: &'static str,
+    /// Altura de línea (pt) para los sintéticos: la línea exacta si
+    /// la trae (w:line con lineRule="exact"), si no 1.2 pt (la
+    /// corrida de 1 pt de los párrafos mínimos × 1.2).
+    pub altura_linea_pt: f32,
+    pub kind: KindFlujo,
+    /// Índice del hijo de cuerpo (w:p o w:tbl) en orden de
+    /// documento: detecta una tabla entre dos elementos del flujo.
+    pub posicion: usize,
+}
+
 /// Una tabla del borrador: anchos de columna y sangría declarados.
 #[derive(Debug, Clone, Default)]
 pub struct TablaWord {
@@ -249,6 +332,10 @@ pub struct TablaWord {
     pub total_pt: f32,
     /// Sangría de tabla (tblInd), en puntos (0 si no la trae).
     pub ind_pt: f32,
+    /// Índice del hijo de cuerpo (w:p o w:tbl) en orden de
+    /// documento (v0.58: detecta una tabla entre dos elementos del
+    /// flujo al medir huecos).
+    pub posicion: usize,
 }
 
 /// Geometría declarada del borrador, por secuencias en orden de
@@ -261,6 +348,9 @@ pub struct GeometriaWord {
     pub inlines: Vec<InlineWord>,
     pub parrafos: Vec<ParrafoWord>,
     pub tablas: Vec<TablaWord>,
+    /// (v0.58) TODOS los párrafos de cuerpo en orden de documento,
+    /// con su espaciado efectivo: mide los huecos verticales.
+    pub flujo: Vec<ParrafoFlujo>,
 }
 
 /// Lee un atributo de un elemento quick-xml como cadena.
@@ -309,6 +399,20 @@ struct ParrafoEnCurso {
     /// rPr con sz=2 en el pPr (párrafo mínimo de 1 pt: espaciador,
     /// portador, salto): distingue un espaciador de un párrafo vacío.
     ppr_sz2: bool,
+    /// (v0.58, flujo) Espaciado declarado en w:spacing (pt):
+    /// None = no lo trae y se resuelve por el estilo.
+    antes_explicito: Option<f32>,
+    despues_explicito: Option<f32>,
+    /// (v0.58) Altura de línea exacta (pt) si w:line trae
+    /// lineRule="exact".
+    linea_exacta: Option<f32>,
+    /// (v0.58) Tamaño del dibujo en línea del párrafo (pt) y su
+    /// nombre de docPr (clase: "Imagen 12"...).
+    ancho_inline_pt: Option<f32>,
+    alto_inline_pt: Option<f32>,
+    nombre_inline: String,
+    /// (v0.58) Índice del hijo de cuerpo en orden de documento.
+    posicion: usize,
 }
 
 /// Constructor parcial de un ancla mientras se lee.
@@ -341,6 +445,8 @@ struct TablaEnCurso {
     anchos_pt: Vec<f32>,
     total_pt: f32,
     ind_pt: f32,
+    /// (v0.58) Índice del hijo de cuerpo en orden de documento.
+    posicion: usize,
 }
 
 /// Relee el .docx (bytes del ZIP en memoria) y extrae su geometría
@@ -380,6 +486,8 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
     let mut en_inline: Option<InlineEnCurso> = None;
     // Estado dentro de una tabla de cuerpo (profundidad 3).
     let mut tabla: Option<TablaEnCurso> = None;
+    // (v0.58) Hijos de cuerpo (w:p y w:tbl) en orden de documento.
+    let mut posicion_cuerpo: usize = 0;
 
     loop {
         match lector.read_event() {
@@ -388,9 +496,15 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                 let nombre = e.name();
                 let n = nombre.as_ref();
                 if profundidad == 3 && n == b"w:p" {
-                    parrafo = Some(ParrafoEnCurso::default());
+                    let mut p = ParrafoEnCurso::default();
+                    p.posicion = posicion_cuerpo;
+                    posicion_cuerpo += 1;
+                    parrafo = Some(p);
                 } else if profundidad == 3 && n == b"w:tbl" {
-                    tabla = Some(TablaEnCurso::default());
+                    let mut t = TablaEnCurso::default();
+                    t.posicion = posicion_cuerpo;
+                    posicion_cuerpo += 1;
+                    tabla = Some(t);
                 } else if parrafo.is_some() {
                     if n == b"w:pPr" && profundidad == 4 {
                         en_ppr = true;
@@ -484,6 +598,21 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                                     p.ind_der_pt = Some(v / 20.0);
                                 }
                             }
+                        } else if n == b"w:spacing" {
+                            // (v0.58) Espaciado declarado del párrafo.
+                            if let Some(p) = parrafo.as_mut() {
+                                if let Some(v) = atributo_f32(&e, b"w:before") {
+                                    p.antes_explicito = Some(v / 20.0);
+                                }
+                                if let Some(v) = atributo_f32(&e, b"w:after") {
+                                    p.despues_explicito = Some(v / 20.0);
+                                }
+                                if atributo(&e, b"w:lineRule").as_deref() == Some("exact") {
+                                    if let Some(v) = atributo_f32(&e, b"w:line") {
+                                        p.linea_exacta = Some(v / 20.0);
+                                    }
+                                }
+                            }
                         }
                     }
                 } else if tabla.is_some() && profundidad == 5 {
@@ -525,13 +654,28 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                         } else if let Some(i) = en_inline.as_mut() {
                             i.ancho_emu = atributo_i64(&e, b"cx");
                             i.alto_emu = atributo_i64(&e, b"cy");
+                            // (v0.58) El tamaño del inline también va
+                            // al párrafo (flujo): mide su hueco.
+                            if let Some(p) = parrafo.as_mut() {
+                                if let Some(v) = atributo_i64(&e, b"cx") {
+                                    p.ancho_inline_pt = Some(v as f32 / 12700.0);
+                                }
+                                if let Some(v) = atributo_i64(&e, b"cy") {
+                                    p.alto_inline_pt = Some(v as f32 / 12700.0);
+                                }
+                            }
                         }
                     } else if n == b"wp:docPr" {
                         let nombre = atributo(&e, b"name").unwrap_or_default();
                         if let Some(a) = ancla.as_mut() {
                             a.nombre = nombre;
                         } else if let Some(i) = en_inline.as_mut() {
-                            i.nombre = nombre;
+                            i.nombre = nombre.clone();
+                            // (v0.58) La clase del inline también va
+                            // al párrafo (flujo).
+                            if let Some(p) = parrafo.as_mut() {
+                                p.nombre_inline = nombre;
+                            }
                         }
                     } else if n == b"a:srgbClr" {
                         if let Some(a) = ancla.as_mut() {
@@ -571,6 +715,22 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                                 }
                                 if let Some(v) = atributo_f32(&e, b"w:right") {
                                     p.ind_der_pt = Some(v / 20.0);
+                                }
+                            }
+                        } else if n == b"w:spacing" {
+                            // (v0.58) Espaciado declarado del párrafo
+                            // (elemento autocerrado: profundidad 4).
+                            if let Some(p) = parrafo.as_mut() {
+                                if let Some(v) = atributo_f32(&e, b"w:before") {
+                                    p.antes_explicito = Some(v / 20.0);
+                                }
+                                if let Some(v) = atributo_f32(&e, b"w:after") {
+                                    p.despues_explicito = Some(v / 20.0);
+                                }
+                                if atributo(&e, b"w:lineRule").as_deref() == Some("exact") {
+                                    if let Some(v) = atributo_f32(&e, b"w:line") {
+                                        p.linea_exacta = Some(v / 20.0);
+                                    }
                                 }
                             }
                         }
@@ -674,6 +834,7 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                             anchos_pt: t.anchos_pt,
                             total_pt: t.total_pt,
                             ind_pt: t.ind_pt,
+                            posicion: t.posicion,
                         });
                     }
                 }
@@ -687,12 +848,70 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
     Ok(geo)
 }
 
+/// Clase de un dibujo por su nombre de docPr ("Imagen 12",
+/// "Dibujo 3", "Forma 5", "Cuadro de texto 2").
+fn clase_por_nombre(nombre: &str) -> &'static str {
+    if nombre.starts_with("Imagen ") {
+        "imagen"
+    } else if nombre.starts_with("Dibujo ") {
+        "dibujo"
+    } else if nombre.starts_with("Forma ") {
+        "forma"
+    } else if nombre.starts_with("Cuadro de texto ") {
+        "cuadro"
+    } else {
+        "?"
+    }
+}
+
+/// Espaciado por defecto del estilo (docx_salida.rs: los estilos
+/// fijos del escritor): Normal (0, 6), Heading1 (12, 6),
+/// Heading2 (10, 5), Heading3 (8, 4), en puntos (antes, después).
+/// Un párrafo sin w:spacing hereda estos valores en el render.
+fn espaciado_estilo(estilo: &Option<String>) -> (f32, f32) {
+    match estilo.as_deref() {
+        Some("Heading1") => (12.0, 6.0),
+        Some("Heading2") => (10.0, 5.0),
+        Some("Heading3") => (8.0, 4.0),
+        _ => (0.0, 6.0),
+    }
+}
+
 /// Clasifica un párrafo de cuerpo del borrador: o es un párrafo de
 /// texto (va a la secuencia de párrafos) o es un portador / sección /
 /// espaciador / marcador (se salta: su geometría vive en otra
-/// secuencia o no se mide).
+/// secuencia o no se mide). En cualquier caso va a la secuencia de
+/// flujo (v0.58): TODOS los párrafos, con su espaciado efectivo.
 fn clasificar_parrafo(p: ParrafoEnCurso, geo: &mut GeometriaWord) {
     let sin_texto = p.texto.trim().is_empty();
+    // (v0.58) Secuencia de flujo: la clase sigue el mismo orden de
+    // descarte que la clasificación de abajo.
+    let kind = if p.tiene_sectpr && sin_texto && p.ppr_sz2 {
+        KindFlujo::Seccion
+    } else if p.tiene_inline && sin_texto {
+        KindFlujo::Imagen
+    } else if p.tiene_ancla {
+        KindFlujo::PortadorAncla
+    } else if p.tiene_marcador && sin_texto && p.ppr_sz2 {
+        KindFlujo::Marcador
+    } else if sin_texto && p.tiene_runs && p.ppr_sz2 {
+        KindFlujo::Espaciador
+    } else {
+        KindFlujo::Texto
+    };
+    let (def_antes, def_despues) = espaciado_estilo(&p.estilo);
+    geo.flujo.push(ParrafoFlujo {
+        texto: p.texto.clone(),
+        estilo: p.estilo.clone(),
+        antes_pt: p.antes_explicito.unwrap_or(def_antes),
+        despues_pt: p.despues_explicito.unwrap_or(def_despues),
+        ancho_imagen_pt: p.ancho_inline_pt.unwrap_or(0.0),
+        alto_imagen_pt: p.alto_inline_pt.unwrap_or(0.0),
+        clase_imagen: clase_por_nombre(&p.nombre_inline),
+        altura_linea_pt: p.linea_exacta.unwrap_or(1.2),
+        kind,
+        posicion: p.posicion,
+    });
     // Párrafo de sección (sectPr) SIN texto: el párrafo mínimo
     // propio del escritor (ver `cerrar_con_sectpr` en docx_salida.rs),
     // que se reconoce por el sz=2 de su pPr, igual que el espaciador
@@ -755,6 +974,8 @@ pub struct LineaPdf {
     pub y: f32,
     /// Tamaño de fuente mayor de la línea.
     pub tamano: f32,
+    /// (v0.58) Página del PDF (número original) que la contiene.
+    pub pagina: usize,
 }
 
 /// Texto compacto para comparar: minúsculas y sin espacios. Dos
@@ -830,6 +1051,7 @@ pub fn lineas_pdf(paginas: &[PaginaExtraida], config: &Config) -> Vec<LineaPdf> 
                 x1,
                 y: linea[0].y,
                 tamano,
+                pagina: p.numero as usize,
             });
         }
     }
@@ -876,6 +1098,8 @@ pub struct CandidatoPdf {
     pub alto: f32,
     pub color: Option<(u8, u8, u8)>,
     pub kind: KindPdf,
+    /// (v0.58) Página del PDF (número original) que lo contiene.
+    pub pagina: usize,
 }
 
 impl CandidatoPdf {
@@ -897,6 +1121,7 @@ pub fn candidatos_pdf(paginas: &[PaginaExtraida]) -> Vec<CandidatoPdf> {
                 alto: img.alto_pt,
                 color: None,
                 kind: KindPdf::Imagen,
+                pagina: p.numero as usize,
             });
         }
         for d in &p.dibujos {
@@ -907,6 +1132,7 @@ pub fn candidatos_pdf(paginas: &[PaginaExtraida]) -> Vec<CandidatoPdf> {
                 alto: d.alto_pt,
                 color: d.color_relleno,
                 kind: KindPdf::Dibujo,
+                pagina: p.numero as usize,
             });
         }
         for r in &p.rellenos {
@@ -917,6 +1143,7 @@ pub fn candidatos_pdf(paginas: &[PaginaExtraida]) -> Vec<CandidatoPdf> {
                 alto: (r.y1 - r.y0).max(0.0),
                 color: Some(r.color),
                 kind: KindPdf::Relleno,
+                pagina: p.numero as usize,
             });
         }
     }
@@ -1265,13 +1492,18 @@ struct MedidaParrafo {
 /// Mide la sangría de un párrafo: sus líneas del PDF, emparejadas
 /// por texto, contra el borde de su columna. Devuelve None si el
 /// texto no se encuentra, es ambiguo o las líneas no son coherentes.
-fn medir_parrafo(
+/// Consume las líneas del PDF que forman un párrafo del modelo, en
+/// orden (se permiten huecos: en dos columnas las líneas de la otra
+/// columna se intercalan). Devuelve los índices de las líneas
+/// consumidas, o None si el texto es corto, ambiguo (dos primeras
+/// palabras repetidas) o la cobertura es menor del 60%. Lo usan
+/// `medir_parrafo` (sangrías) y `medir_huecos` (v0.58: primera y
+/// última línea del párrafo).
+fn consumir_parrafo(
     texto_modelo: &str,
     lineas: &[LineaPdf],
     indice: &HashMap<String, Vec<usize>>,
-    estado: EstadoSeccion,
-    config: &Config,
-) -> Option<MedidaParrafo> {
+) -> Option<Vec<usize>> {
     let norm = compacto(texto_modelo);
     if norm.chars().count() < 10 {
         return None;
@@ -1285,7 +1517,7 @@ fn medir_parrafo(
     // en dos columnas las líneas de la otra columna se intercalan).
     let mut resto = norm.as_str();
     let total = norm.chars().count();
-    let mut usadas: Vec<&LineaPdf> = Vec::new();
+    let mut usadas: Vec<usize> = Vec::new();
     let mut saltos = 0usize;
     let mut i = inicio;
     while i < lineas.len() && i < inicio + 400 && !resto.is_empty() {
@@ -1296,12 +1528,12 @@ fn medir_parrafo(
         }
         if resto.starts_with(&c) {
             resto = &resto[c.len()..];
-            usadas.push(&lineas[i]);
+            usadas.push(i);
             saltos = 0;
         } else if c.ends_with('-') && resto.starts_with(&c[..c.len() - 1]) {
             // Palabra partida por guión al final del renglón.
             resto = &resto[c.len() - 1..];
-            usadas.push(&lineas[i]);
+            usadas.push(i);
             saltos = 0;
         } else {
             saltos += 1;
@@ -1320,6 +1552,18 @@ fn medir_parrafo(
     if cubierto * 100 < total * 60 {
         return None;
     }
+    Some(usadas)
+}
+
+fn medir_parrafo(
+    texto_modelo: &str,
+    lineas: &[LineaPdf],
+    indice: &HashMap<String, Vec<usize>>,
+    estado: EstadoSeccion,
+    config: &Config,
+) -> Option<MedidaParrafo> {
+    let usadas_idx = consumir_parrafo(texto_modelo, lineas, indice)?;
+    let usadas: Vec<&LineaPdf> = usadas_idx.iter().map(|&i| &lineas[i]).collect();
     // Desplazamientos a izquierda y derecha por línea.
     let mut off_izq: Vec<f32> = Vec::with_capacity(usadas.len());
     let mut off_der: Vec<f32> = Vec::with_capacity(usadas.len());
@@ -2052,6 +2296,227 @@ fn medir_solapes_anclas(
     ajustes
 }
 
+// ---------------------------------------------------------------------
+// Huecos verticales entre elementos consecutivos (v0.58)
+// ---------------------------------------------------------------------
+
+/// Tolerancia de hueco (pt): por debajo, el DOCX y el PDF se dan
+/// por iguales. Es el suelo de ruido de la comparación visual: el
+/// hueco del PDF se mide entre glifos, y el del DOCX (después +
+/// antes) no incluye la holgura de la caja de línea bajo la última
+/// línea del párrafo anterior ((factor − 1) × tamaño: ~4.4 pt con
+/// 11 pt e interlineado 1.40×, ~7 pt con un título de 18 pt). Un
+/// defecto real de espaciado (doble conteo, hueco sin medir) es de
+/// 10 pt o más, así que 8 pt lo separa del ruido sin esconderlo.
+const TOL_HUECO_PT: f32 = 8.0;
+
+/// Fragmento de texto para el informe (máx. 30 caracteres).
+fn recortar(texto: &str) -> String {
+    let t: String = texto.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s: String = t.chars().take(30).collect();
+    if t.chars().count() > 30 {
+        s.push('…');
+    }
+    s
+}
+
+/// Un elemento real del flujo con su correspondencia en el PDF.
+struct ElementoHueco {
+    /// Índice en geo.flujo.
+    idx_flujo: usize,
+    /// Borde superior en el PDF (pt): primera línea − ascenso, o
+    /// y del candidato (imagen).
+    y_arriba: f32,
+    /// Borde inferior en el PDF (pt): última línea + descenso, o
+    /// y + alto del candidato (imagen).
+    y_abajo: f32,
+    /// Página del PDF de la primera línea / del candidato.
+    pagina_arriba: usize,
+    /// Página del PDF de la última línea / del candidato.
+    pagina_abajo: usize,
+    /// Fragmento de texto para el informe ("[imagen]" si es imagen).
+    texto: String,
+}
+
+/// Mide los huecos verticales entre elementos consecutivos del
+/// flujo y reporta las desviaciones (solo informe, sin Ajuste: la
+/// corrección pertenece a la reconstrucción). `hueco_docx =
+/// A.despues + Σ(alturas de sintéticos) + B.antes`, donde un
+/// sintético aporta su antes + su línea + su después;
+/// `hueco_pdf = B.y_arriba − A.y_abajo` (texto: base ∓ 0.8/0.2×
+/// tamaño; imagen: y / y+alto del candidato). Se salta el par si:
+/// no hay correspondencia en algún lado, hay un elemento real sin
+/// emparejar entre medias (su altura no se conoce), hay una tabla
+/// entre medias, están en páginas distintas del PDF, o el hueco
+/// del PDF es < −2 (otra columna o reordenado). Desviación si
+/// |docx − pdf| > TOL_HUECO_PT.
+fn medir_huecos(
+    geo: &GeometriaWord,
+    lineas: &[LineaPdf],
+    indice: &HashMap<String, Vec<usize>>,
+    candidatos: &[CandidatoPdf],
+    resumen: &mut ResumenComparador,
+    config: &Config,
+) {
+    // Traza de diagnóstico (NWISH_DEBUG_HUECOS=1): cobertura por
+    // regla de salto (cuántos pares se miden y por qué se saltan
+    // los demás).
+    let traza = std::env::var_os("NWISH_DEBUG_HUECOS").is_some();
+    let mut n_texto = 0usize;
+    let mut n_imagen = 0usize;
+    let mut salta_real = 0usize;
+    let mut salta_tabla = 0usize;
+    let mut salta_pagina = 0usize;
+    let mut salta_negativo = 0usize;
+    // 1. Correspondencias PDF de los elementos reales, en orden.
+    // Imágenes: emparejamiento voraz por tamaño y orden (sin
+    // posición: un inline no declara dónde cae en la página).
+    let mut usados_cand: Vec<bool> = vec![false; candidatos.len()];
+    let mut reales: Vec<ElementoHueco> = Vec::new();
+    for (i, f) in geo.flujo.iter().enumerate() {
+        match f.kind {
+            KindFlujo::Texto => {
+                let Some(usadas) = consumir_parrafo(&f.texto, lineas, indice) else {
+                    continue;
+                };
+                n_texto += 1;
+                let primera = &lineas[usadas[0]];
+                let ultima = &lineas[usadas[usadas.len() - 1]];
+                reales.push(ElementoHueco {
+                    idx_flujo: i,
+                    y_arriba: primera.y - 0.8 * primera.tamano,
+                    y_abajo: ultima.y + 0.2 * ultima.tamano,
+                    pagina_arriba: primera.pagina,
+                    pagina_abajo: ultima.pagina,
+                    texto: recortar(&f.texto),
+                });
+            }
+            KindFlujo::Imagen => {
+                // La clase del docPr no dice la fuente del PDF: un
+                // dibujo vectorial rasterizado se emite como "Imagen"
+                // pero su candidato es un Dibujo; una forma nativa
+                // también viene de un dibujo. Se busca en Imagen y
+                // Dibujo (nunca en Relleno: un fondo no es figura).
+                // Criterio: tamaño exacto (±tol) o misma proporción
+                // (el escritor escala al ancho de columna sin
+                // deformar). Voraz en orden de documento.
+                let mut elegido: Option<usize> = None;
+                for (ci, c) in candidatos.iter().enumerate() {
+                    if usados_cand[ci] || c.kind == KindPdf::Relleno {
+                        continue;
+                    }
+                    let exacto = (c.ancho - f.ancho_imagen_pt).abs()
+                        <= config.comparador_tol_tam_pt
+                        && (c.alto - f.alto_imagen_pt).abs()
+                            <= config.comparador_tol_tam_pt;
+                    let proporcion = f.ancho_imagen_pt > 0.0
+                        && f.alto_imagen_pt > 0.0
+                        && c.ancho > 0.0
+                        && c.alto > 0.0
+                        && ((c.ancho / c.alto) / (f.ancho_imagen_pt / f.alto_imagen_pt) - 1.0)
+                            .abs()
+                            <= 0.05;
+                    if exacto || proporcion {
+                        elegido = Some(ci);
+                        break;
+                    }
+                }
+                let Some(ci) = elegido else { continue };
+                usados_cand[ci] = true;
+                n_imagen += 1;
+                let c = &candidatos[ci];
+                reales.push(ElementoHueco {
+                    idx_flujo: i,
+                    y_arriba: c.y,
+                    y_abajo: c.y + c.alto,
+                    pagina_arriba: c.pagina,
+                    pagina_abajo: c.pagina,
+                    texto: "[imagen]".to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+    // 2. Recorrido de pares consecutivos.
+    let posiciones_tabla: Vec<usize> = geo.tablas.iter().map(|t| t.posicion).collect();
+    for par in reales.windows(2) {
+        let (a, b) = (&par[0], &par[1]);
+        let (pa, pb) = (
+            geo.flujo[a.idx_flujo].posicion,
+            geo.flujo[b.idx_flujo].posicion,
+        );
+        // Un elemento real sin emparejar entre medias: su altura
+        // no se conoce y el hueco saldría corto (falsa desviación).
+        if geo.flujo[a.idx_flujo + 1..b.idx_flujo]
+            .iter()
+            .any(|f| f.kind == KindFlujo::Texto || f.kind == KindFlujo::Imagen)
+        {
+            salta_real += 1;
+            continue;
+        }
+        // Una tabla entre medias: el hueco lo ocupa la tabla, que
+        // no entra en v0.58 (límite declarado).
+        if posiciones_tabla.iter().any(|&t| t > pa && t < pb) {
+            salta_tabla += 1;
+            continue;
+        }
+        // Páginas distintas del PDF: el salto de página del Word
+        // no es un hueco medible.
+        if a.pagina_abajo != b.pagina_arriba {
+            salta_pagina += 1;
+            continue;
+        }
+        let hueco_pdf = b.y_arriba - a.y_abajo;
+        // Hueco negativo grande: otra columna o reordenado
+        // (límite declarado).
+        if hueco_pdf < -2.0 {
+            salta_negativo += 1;
+            continue;
+        }
+        // Hueco en el DOCX: después de A + sintéticos intermedios
+        // + antes de B. Un sintético aporta su antes + su línea +
+        // su después.
+        let mut hueco_docx =
+            geo.flujo[a.idx_flujo].despues_pt + geo.flujo[b.idx_flujo].antes_pt;
+        for f in &geo.flujo[a.idx_flujo + 1..b.idx_flujo] {
+            hueco_docx += f.antes_pt + f.altura_linea_pt + f.despues_pt;
+        }
+        resumen.comparados_hueco += 1;
+        if (hueco_docx - hueco_pdf).abs() > TOL_HUECO_PT {
+            resumen.desviaciones_hueco += 1;
+            if resumen.huecos.len() < 50 {
+                resumen.huecos.push(DesviacionHueco {
+                    texto_a: a.texto.clone(),
+                    texto_b: b.texto.clone(),
+                    hueco_docx_pt: hueco_docx,
+                    hueco_pdf_pt: hueco_pdf,
+                    pagina_pdf: a.pagina_abajo,
+                });
+            }
+        }
+    }
+    if traza {
+        eprintln!(
+            "HUECOS traza: flujo={} texto={} imagen={} reales={} medidos={} salta_real={} salta_tabla={} salta_pagina={} salta_negativo={}",
+            geo.flujo.len(),
+            n_texto,
+            n_imagen,
+            reales.len(),
+            resumen.comparados_hueco,
+            salta_real,
+            salta_tabla,
+            salta_pagina,
+            salta_negativo
+        );
+        for h in &resumen.huecos {
+            eprintln!(
+                "HUECO dev: «{}» -> «{}»: DOCX {:.1} vs PDF {:.1} (p. {})",
+                h.texto_a, h.texto_b, h.hueco_docx_pt, h.hueco_pdf_pt, h.pagina_pdf
+            );
+        }
+    }
+}
+
 fn medir_ajustes(
     doc: &DocumentoSalida,
     geo: &GeometriaWord,
@@ -2068,6 +2533,9 @@ fn medir_ajustes(
     resumen.ambiguos = 0;
     resumen.sin_correspondencia = 0;
     resumen.desviacion_escritor = 0;
+    resumen.comparados_hueco = 0;
+    resumen.desviaciones_hueco = 0;
+    resumen.huecos.clear();
     let sec = secuencias_modelo(doc);
     let mut ajustes: Vec<Ajuste> = Vec::new();
     ajustes.extend(medir_anclas(doc, geo, &sec, candidatos, lineas, resumen, config));
@@ -2076,6 +2544,8 @@ fn medir_ajustes(
     ajustes.extend(medir_parrafos(doc, geo, &sec, lineas, indice, resumen, config));
     ajustes.extend(medir_tablas(doc, geo, &sec, resumen, config));
     medir_inlines(doc, geo, &sec, resumen, config);
+    // (v0.58) Huecos verticales: solo informe, sin ajuste.
+    medir_huecos(geo, lineas, indice, candidatos, resumen, config);
     ajustes
 }
 
@@ -2358,6 +2828,7 @@ mod pruebas {
             x1: x + 100.0,
             y,
             tamano,
+            pagina: 1,
         }
     }
 
@@ -2369,6 +2840,7 @@ mod pruebas {
             alto,
             color: None,
             kind,
+            pagina: 1,
         }
     }
 
@@ -2669,7 +3141,9 @@ mod pruebas {
                 anchos_pt: vec![200.0, 200.0],
                 total_pt: 400.0,
                 ind_pt: 0.0,
+                posicion: 0,
             }],
+            flujo: vec![],
         };
         let sec = secuencias_modelo(&doc);
         let mut resumen = ResumenComparador::default();
@@ -2715,6 +3189,7 @@ mod pruebas {
                 },
             ],
             tablas: vec![],
+            flujo: vec![],
         };
         let sec = secuencias_modelo(&doc);
         assert_eq!(sec.parrafos.len(), 3);
@@ -3051,5 +3526,163 @@ mod pruebas {
             sec.tablas.len(),
             "las tablas del borrador y del modelo no cuadran"
         );
+    }
+
+    fn flujo(
+        texto: &str,
+        antes: f32,
+        despues: f32,
+        kind: KindFlujo,
+        posicion: usize,
+    ) -> ParrafoFlujo {
+        ParrafoFlujo {
+            texto: texto.to_string(),
+            estilo: None,
+            antes_pt: antes,
+            despues_pt: despues,
+            ancho_imagen_pt: 0.0,
+            alto_imagen_pt: 0.0,
+            clase_imagen: "?",
+            altura_linea_pt: 1.2,
+            kind,
+            posicion,
+        }
+    }
+
+    fn flujo_imagen(ancho: f32, alto: f32, antes: f32, despues: f32, posicion: usize) -> ParrafoFlujo {
+        let mut f = flujo("", antes, despues, KindFlujo::Imagen, posicion);
+        f.ancho_imagen_pt = ancho;
+        f.alto_imagen_pt = alto;
+        f.clase_imagen = "imagen";
+        f
+    }
+
+    fn medir_huecos_geo(
+        flujo: Vec<ParrafoFlujo>,
+        tablas: Vec<TablaWord>,
+        lineas: &[LineaPdf],
+        candidatos: &[CandidatoPdf],
+    ) -> ResumenComparador {
+        let geo = GeometriaWord {
+            flujo,
+            tablas,
+            ..Default::default()
+        };
+        let indice = indice_lineas(lineas);
+        let mut resumen = ResumenComparador::default();
+        medir_huecos(&geo, lineas, &indice, candidatos, &mut resumen, &Config::default());
+        resumen
+    }
+
+    #[test]
+    fn leer_geometria_docx_flujo() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+<w:body>
+<w:p><w:pPr><w:spacing w:before="120" w:after="240"/></w:pPr><w:r><w:t>Texto con espaciado declarado.</w:t></w:r></w:p>
+<w:p><w:pPr><w:spacing w:before="180"/></w:pPr><w:r><w:drawing><wp:inline><wp:extent cx="2286000" cy="1524000"/><wp:docPr id="1" name="Imagen 1"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+<w:p><w:pPr><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr><w:r><w:t xml:space="preserve"> </w:t></w:r></w:p>
+<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>celda</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+</w:body>
+</w:document>"#;
+        let geo = leer_geometria_docx(&docx_minimo(xml)).unwrap();
+        assert_eq!(geo.flujo.len(), 3, "flujo: {:?}", geo.flujo);
+        assert_eq!(geo.flujo[0].kind, KindFlujo::Texto);
+        assert!((geo.flujo[0].antes_pt - 6.0).abs() < 0.01, "antes texto");
+        assert!((geo.flujo[0].despues_pt - 12.0).abs() < 0.01, "después texto");
+        assert_eq!(geo.flujo[0].posicion, 0);
+        assert_eq!(geo.flujo[1].kind, KindFlujo::Imagen);
+        assert!((geo.flujo[1].antes_pt - 9.0).abs() < 0.01, "antes imagen");
+        assert!((geo.flujo[1].despues_pt - 6.0).abs() < 0.01, "después imagen (estilo)");
+        assert!((geo.flujo[1].ancho_imagen_pt - 180.0).abs() < 0.01, "ancho imagen");
+        assert!((geo.flujo[1].alto_imagen_pt - 120.0).abs() < 0.01, "alto imagen");
+        assert_eq!(geo.flujo[1].clase_imagen, "imagen");
+        assert_eq!(geo.flujo[1].posicion, 1);
+        assert_eq!(geo.flujo[2].kind, KindFlujo::Espaciador);
+        assert!((geo.flujo[2].despues_pt - 6.0).abs() < 0.01, "después espaciador (estilo)");
+        assert!((geo.flujo[2].altura_linea_pt - 1.2).abs() < 0.01, "línea espaciador");
+        assert_eq!(geo.flujo[2].posicion, 2);
+        assert_eq!(geo.tablas.len(), 1);
+        assert_eq!(geo.tablas[0].posicion, 3);
+    }
+
+    #[test]
+    fn huecos_demo_sin_desviacion() {
+        // El caso del diagrama del demo: frase (después 0) →
+        // imagen (antes 9) → pie (antes 8). Huecos PDF 8.2 y 8.0.
+        let lineas = vec![
+            linea("El diagrama muestra el recorrido completo", 72.0, 565.5, 11.0),
+            linea("Figura 1. Recorrido de un documento por el motor", 72.0, 724.5, 9.0),
+        ];
+        let candidatos = vec![candidato(100.0, 575.9, 200.0, 133.4, KindPdf::Imagen)];
+        let f = vec![
+            flujo("El diagrama muestra el recorrido completo", 0.0, 0.0, KindFlujo::Texto, 0),
+            flujo_imagen(200.0, 133.4, 9.0, 0.0, 1),
+            flujo("Figura 1. Recorrido de un documento por el motor", 8.0, 0.0, KindFlujo::Texto, 2),
+        ];
+        let r = medir_huecos_geo(f, vec![], &lineas, &candidatos);
+        assert_eq!(r.comparados_hueco, 2, "pares medidos");
+        assert_eq!(r.desviaciones_hueco, 0, "sin desviaciones: {:?}", r.huecos);
+    }
+
+    #[test]
+    fn huecos_demo_con_desviacion() {
+        // El mismo caso con el error de v0.57: frase con después
+        // 30 → total 39 pt frente a 8.2 reales.
+        let lineas = vec![
+            linea("El diagrama muestra el recorrido completo", 72.0, 565.5, 11.0),
+            linea("Figura 1. Recorrido de un documento por el motor", 72.0, 724.5, 9.0),
+        ];
+        let candidatos = vec![candidato(100.0, 575.9, 200.0, 133.4, KindPdf::Imagen)];
+        let f = vec![
+            flujo("El diagrama muestra el recorrido completo", 0.0, 30.0, KindFlujo::Texto, 0),
+            flujo_imagen(200.0, 133.4, 9.0, 0.0, 1),
+            flujo("Figura 1. Recorrido de un documento por el motor", 8.0, 0.0, KindFlujo::Texto, 2),
+        ];
+        let r = medir_huecos_geo(f, vec![], &lineas, &candidatos);
+        assert_eq!(r.comparados_hueco, 2, "pares medidos");
+        assert_eq!(r.desviaciones_hueco, 1, "una desviación: {:?}", r.huecos);
+        assert!((r.huecos[0].hueco_docx_pt - 39.0).abs() < 0.01, "docx 39");
+        assert!((r.huecos[0].hueco_pdf_pt - 8.2).abs() < 0.01, "pdf 8.2");
+        assert_eq!(r.huecos[0].pagina_pdf, 1);
+    }
+
+    #[test]
+    fn huecos_espaciador_se_pliega() {
+        // Espaciador entre dos párrafos: su altura (antes + línea
+        // + después = 0 + 1.2 + 6) se suma al hueco DOCX.
+        let lineas = vec![
+            linea("Primera frase del documento de prueba", 72.0, 500.0, 11.0),
+            linea("Segunda frase del documento de prueba", 72.0, 524.2, 11.0),
+        ];
+        let mut esp = flujo("", 0.0, 6.0, KindFlujo::Espaciador, 1);
+        esp.altura_linea_pt = 1.2;
+        let f = vec![
+            flujo("Primera frase del documento de prueba", 0.0, 0.0, KindFlujo::Texto, 0),
+            esp,
+            flujo("Segunda frase del documento de prueba", 6.0, 0.0, KindFlujo::Texto, 2),
+        ];
+        let r = medir_huecos_geo(f, vec![], &lineas, &[]);
+        assert_eq!(r.comparados_hueco, 1, "par medido");
+        assert_eq!(r.desviaciones_hueco, 0, "sin desviaciones: {:?}", r.huecos);
+    }
+
+    #[test]
+    fn huecos_tabla_entre_medias_se_salta() {
+        let lineas = vec![
+            linea("Primera frase del documento de prueba", 72.0, 500.0, 11.0),
+            linea("Segunda frase del documento de prueba", 72.0, 524.2, 11.0),
+        ];
+        let f = vec![
+            flujo("Primera frase del documento de prueba", 0.0, 0.0, KindFlujo::Texto, 0),
+            flujo("Segunda frase del documento de prueba", 6.0, 0.0, KindFlujo::Texto, 2),
+        ];
+        let tablas = vec![TablaWord {
+            posicion: 1,
+            ..Default::default()
+        }];
+        let r = medir_huecos_geo(f, tablas, &lineas, &[]);
+        assert_eq!(r.comparados_hueco, 0, "el par con tabla no se mide");
+        assert_eq!(r.desviaciones_hueco, 0);
     }
 }

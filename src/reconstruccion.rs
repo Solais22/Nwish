@@ -1996,88 +1996,200 @@ fn anclar_lado_a_lado(
     (ancladas, pies_anclados)
 }
 
-fn espaciado_alrededor_imagenes(bloques: &mut [(Bloque, f32)]) {
+/// (v0.58) El hueco entre dos párrafos se cuenta una sola vez:
+/// el después del primero se midió hasta la base de la primera
+/// línea del segundo (despues_de), y el antes del segundo se suma
+/// encima en el render — con un encabezado (antes de estilo 12/10/8)
+/// el hueco salía 10 pt de más. Este post-pase descuenta del después
+/// del primero el antes efectivo del segundo (explícito, o el del
+/// estilo cuando no lo trae), sin bajar de 0. Solo después medido
+/// (> 0; el −1.0 no medido no se toca) y solo fuera de panel (en
+/// panel la recurrencia reescribe el después después de este pase).
+fn descontar_antes_siguiente(bloques: &mut [(Bloque, f32)], es_panel: bool) {
+    if es_panel {
+        return;
+    }
+    for i in 1..bloques.len() {
+        let antes_sig = match &bloques[i].0 {
+            Bloque::Parrafo {
+                espacio_antes_pt,
+                estilo,
+                ..
+            } => {
+                if *espacio_antes_pt > 0.0 {
+                    *espacio_antes_pt
+                } else {
+                    match estilo {
+                        Estilo::Titulo1 => 12.0,
+                        Estilo::Titulo2 => 10.0,
+                        Estilo::Titulo3 => 8.0,
+                        Estilo::Normal => 0.0,
+                    }
+                }
+            }
+            _ => continue,
+        };
+        if antes_sig <= 0.0 {
+            continue;
+        }
+        if let Bloque::Parrafo {
+            espacio_despues_pt, ..
+        } = &mut bloques[i - 1].0
+        {
+            if *espacio_despues_pt > 0.0 {
+                *espacio_despues_pt = (*espacio_despues_pt - antes_sig).max(0.0);
+            }
+        }
+    }
+}
+
+/// Altura en el flujo de un bloque de imagen en línea (v0.58):
+/// Imagen, FilaImagenes, y Dibujo/Forma NO anclados (un dibujo
+/// vectorial rasterizado o una forma nativa en línea ocupan flujo
+/// igual que una imagen; anclados flotan y no consumen flujo).
+/// None si el bloque no es una imagen en línea.
+fn alto_en_linea(b: &Bloque) -> Option<f32> {
+    match b {
+        Bloque::Imagen { alto_pt, .. } => Some(*alto_pt),
+        Bloque::FilaImagenes { imagenes, .. } => Some(
+            imagenes
+                .iter()
+                .map(|el| el.alto_pt())
+                .fold(0.0f32, f32::max),
+        ),
+        Bloque::Dibujo {
+            alto_pt,
+            anclado: false,
+            ..
+        } => Some(*alto_pt),
+        Bloque::Forma {
+            alto_pt,
+            anclado: false,
+            ..
+        } => Some(*alto_pt),
+        _ => None,
+    }
+}
+
+/// Espacio antes de un bloque de imagen en línea, para escribirlo
+/// (v0.58): el mismo conjunto que `alto_en_linea`. None si el
+/// bloque no es una imagen en línea.
+fn antes_en_linea_mut(b: &mut Bloque) -> Option<&mut f32> {
+    match b {
+        Bloque::Imagen {
+            espacio_antes_pt, ..
+        } => Some(espacio_antes_pt),
+        Bloque::FilaImagenes {
+            espacio_antes_pt, ..
+        } => Some(espacio_antes_pt),
+        Bloque::Dibujo {
+            espacio_antes_pt,
+            anclado: false,
+            ..
+        } => Some(espacio_antes_pt),
+        Bloque::Forma {
+            espacio_antes_pt,
+            anclado: false,
+            ..
+        } => Some(espacio_antes_pt),
+        _ => None,
+    }
+}
+
+/// Huecos verticales alrededor de imágenes (v0.19; v0.58: el hueco se
+/// cuenta una sola vez). `es_panel` = la página es un panel impuesto:
+/// en ese caso el después del párrafo lo reescribe después la
+/// recurrencia del panel (`ajustar_pagina_panel`) y el antes de la
+/// imagen no se descuenta aquí (el panel tiene su propia medición).
+/// «Imagen» aquí es cualquier imagen en línea: Imagen, FilaImagenes,
+/// Dibujo o Forma no anclados (v0.58: antes solo Imagen/FilaImagenes,
+/// así que los dibujos rasterizados — la mayoría de las imágenes del
+/// Chromium — nunca recibían antes y salían pegados).
+fn espaciado_alrededor_imagenes(bloques: &mut [(Bloque, f32)], es_panel: bool) {
     for i in 1..bloques.len() {
         if !bloques[i].1.is_finite() || !bloques[i - 1].1.is_finite() {
             continue;
         }
-        // Hueco ANTES de la imagen (bloque i es imagen, i-1 es
-        // párrafo o tabla): se escribe en la imagen.
-        let antes_imagen = match (&bloques[i - 1].0, &bloques[i].0) {
-            (
+        // Hueco ANTES de la imagen (bloque i es imagen en línea):
+        // se escribe en la imagen.
+        let antes_imagen = if alto_en_linea(&bloques[i].0).is_some() {
+            match &bloques[i - 1].0 {
                 Bloque::Parrafo {
                     fin: (y_fin, tam_fin),
+                    espacio_despues_pt,
                     ..
-                },
-                Bloque::Imagen { .. } | Bloque::FilaImagenes { .. },
-            ) if *y_fin > 0.0 => {
-                redondear_espaciado_amplio(bloques[i].1 - (*y_fin + 0.212 * tam_fin.max(6.0)))
-            }
-            (
-                Bloque::Tabla { medidas_fila, .. },
-                Bloque::Imagen { .. } | Bloque::FilaImagenes { .. },
-            ) => match medidas_fila.last() {
-                Some((y_fila, n_base, tam)) => {
-                    let tam = tam.max(6.0);
-                    let fondo = y_fila
-                        + (*n_base as f32 - 1.0).max(0.0) * tam * 1.2
-                        + tam
-                        + 0.212 * tam;
-                    redondear_espaciado_amplio(bloques[i].1 - fondo)
+                } if *y_fin > 0.0 => {
+                    let hueco =
+                        bloques[i].1 - (*y_fin + 0.212 * tam_fin.max(6.0));
+                    // (v0.58) El hueco se cuenta una sola vez: el párrafo
+                    // ya lleva un después medido hacia esta imagen (la
+                    // regla del hueco-sobre-imagen lo topa en su parte
+                    // superior), así que el antes de la imagen es el
+                    // resto del hueco, no el hueco entero. Sin esto, el
+                    // hueco se pagaba dos veces (después + antes): con un
+                    // hueco real de 100 pt el Word ponía 30 + 100.
+                    let ya_contado = if es_panel || *espacio_despues_pt <= 0.0 {
+                        0.0
+                    } else {
+                        *espacio_despues_pt
+                    };
+                    redondear_espaciado_amplio(hueco - ya_contado)
                 }
-                None => -1.0,
-            },
-            _ => -1.0,
+                Bloque::Tabla { medidas_fila, .. } => match medidas_fila.last() {
+                    Some((y_fila, n_base, tam)) => {
+                        let tam = tam.max(6.0);
+                        let fondo = y_fila
+                            + (*n_base as f32 - 1.0).max(0.0) * tam * 1.2
+                            + tam
+                            + 0.212 * tam;
+                        redondear_espaciado_amplio(bloques[i].1 - fondo)
+                    }
+                    None => -1.0,
+                },
+                // (v0.58) Imagen tras imagen: el hueco entre dos
+                // imágenes en línea nunca se medía (el antes de la
+                // segunda quedaba en 0 y las imágenes salían pegadas
+                // aunque en el PDF llevaran 10–27 pt entre medias).
+                // El hueco es la parte superior de esta menos el fondo
+                // de la anterior; la anterior no lleva después (el
+                // párrafo de imagen escribe after=0), así que no hay
+                // nada que descontar.
+                prev if alto_en_linea(prev).is_some() => {
+                    let alto_prev = alto_en_linea(prev).unwrap_or(0.0);
+                    redondear_espaciado_amplio(bloques[i].1 - (bloques[i - 1].1 + alto_prev))
+                }
+                _ => -1.0,
+            }
+        } else {
+            -1.0
         };
         if antes_imagen > 0.0 {
-            match &mut bloques[i].0 {
-                Bloque::Imagen {
-                    espacio_antes_pt, ..
-                } if *espacio_antes_pt == 0.0 => {
-                    *espacio_antes_pt = antes_imagen;
+            if let Some(a) = antes_en_linea_mut(&mut bloques[i].0) {
+                if *a == 0.0 {
+                    *a = antes_imagen;
                 }
-                Bloque::FilaImagenes {
-                    espacio_antes_pt, ..
-                } if *espacio_antes_pt == 0.0 => {
-                    *espacio_antes_pt = antes_imagen;
-                }
-                _ => {}
             }
         }
         // Hueco ANTES del párrafo que sigue a una imagen (bloque i
-        // es párrafo, i-1 es imagen): se escribe en el párrafo.
-        let antes_parrafo = match (&bloques[i - 1].0, &bloques[i].0) {
-            (
-                Bloque::Imagen { .. },
-                Bloque::Parrafo {
-                    corridas,
-                    espacio_antes_pt,
-                    ..
-                },
-            )
-            | (
-                Bloque::FilaImagenes { .. },
-                Bloque::Parrafo {
-                    corridas,
-                    espacio_antes_pt,
-                    ..
-                },
-            ) if *espacio_antes_pt == 0.0 => {
-                let alto = match &bloques[i - 1].0 {
-                    Bloque::Imagen { alto_pt, .. } => *alto_pt,
-                    Bloque::FilaImagenes { imagenes, .. } => imagenes
-                        .iter()
-                        .map(|el| el.alto_pt())
-                        .fold(0.0f32, f32::max),
-                    _ => 0.0,
-                };
-                let tam = corridas
-                    .iter()
-                    .map(|c| c.tamano)
-                    .fold(0.0f32, f32::max);
-                redondear_espaciado_amplio(
-                    bloques[i].1 - (bloques[i - 1].1 + alto) - 0.905 * tam.max(6.0),
-                )
+        // es párrafo, i-1 es imagen en línea): se escribe en el párrafo.
+        let antes_parrafo = match &bloques[i].0 {
+            Bloque::Parrafo {
+                corridas,
+                espacio_antes_pt,
+                ..
+            } if *espacio_antes_pt == 0.0 => {
+                match alto_en_linea(&bloques[i - 1].0) {
+                    Some(alto) => {
+                        let tam = corridas
+                            .iter()
+                            .map(|c| c.tamano)
+                            .fold(0.0f32, f32::max);
+                        redondear_espaciado_amplio(
+                            bloques[i].1 - (bloques[i - 1].1 + alto) - 0.905 * tam.max(6.0),
+                        )
+                    }
+                    None => -1.0,
+                }
             }
             _ => -1.0,
         };
@@ -2404,6 +2516,7 @@ fn bloque_tarjeta(
             polilineas: vec![],
             // Forma de fondo de diapositiva: queda anclada a página.
             ancla_parrafo: false,
+            espacio_antes_pt: 0.0,
         },
         y0,
     )
@@ -5799,7 +5912,10 @@ pub fn reconstruir(
         // esta página y los escribe como espacio antes (de la
         // imagen o del párrafo que la sigue). Va aquí, con los
         // bloques ya ordenados y antes de pasarlos al documento.
-        espaciado_alrededor_imagenes(&mut bloques_pagina);
+        espaciado_alrededor_imagenes(&mut bloques_pagina, pagina.es_panel_impuesto);
+        // (v0.58) El hueco entre dos párrafos se cuenta una sola
+        // vez: descuenta del después el antes del siguiente.
+        descontar_antes_siguiente(&mut bloques_pagina, pagina.es_panel_impuesto);
         // Página de capítulo (v0.35): banda a sangre + título sobre
         // su borde inferior + cuerpo en columna angosta. Va tras el
         // espaciado (pone a cero el espacio antes del título, que el
@@ -7091,6 +7207,7 @@ mod pruebas_pagina_capitulo {
                     ancla_parrafo: false,
                     rect_original: None,
                     polilineas: vec![],
+                    espacio_antes_pt: 0.0,
                 },
                 -5.2,
             ),
@@ -7189,6 +7306,7 @@ mod pruebas_pagina_capitulo {
                 ancla_parrafo: false,
                 rect_original: None,
                 polilineas: vec![],
+                espacio_antes_pt: 0.0,
             },
             -5.2,
         )
@@ -8882,6 +9000,300 @@ mod pruebas_marco_imagen {
                 assert!(!(anclado && detras), "sin CropBox la franja no es banda");
             }
             otro => panic!("se esperaba Forma en línea, hay {:?}", otro),
+        }
+    }
+
+    fn parrafo_antes_imagen(despues: f32) -> Bloque {
+        Bloque::Parrafo {
+            corridas: vec![],
+            estilo: Estilo::Normal,
+            lista: None,
+            espacio_antes_pt: 0.0,
+            espacio_despues_pt: despues,
+            centrado: false,
+            sangria_derecha_pt: None,
+            alineacion_derecha: false,
+            sombreado: None,
+            capitular: None,
+            sangria_izquierda_pt: None,
+            keep_next: false,
+            titulo_por_rol: false,
+            fin: (565.5, 11.0),
+            paso_linea_pt: 15.5,
+            borde_inferior: false,
+            linea_exacta_panel: false,
+        }
+    }
+
+    fn imagen_en_linea() -> Bloque {
+        imagen_alto(133.4)
+    }
+
+    fn imagen_alto(alto: f32) -> Bloque {
+        Bloque::Imagen {
+            medio: 0,
+            ancho_pt: 100.0,
+            alto_pt: alto,
+            descripcion: None,
+            alineacion: crate::modelo::Alineacion::Centro,
+            espacio_antes_pt: 0.0,
+            sombreado: None,
+            sangria_izquierda_pt: None,
+            sangria_derecha_pt: None,
+            keep_next: false,
+        }
+    }
+
+    fn dibujo_en_linea(alto: f32) -> Bloque {
+        Bloque::Dibujo {
+            medio: 0,
+            x_pt: 0.0,
+            y_pt: 0.0,
+            ancho_pt: 100.0,
+            alto_pt: alto,
+            anclado: false,
+            ancla_parrafo: false,
+            espacio_antes_pt: 0.0,
+        }
+    }
+
+    #[test]
+    fn antes_imagen_descuenta_el_despues_del_parrafo() {
+        // Hueco real párrafo→imagen: 575.9 − (565.5 + 0.212×11) = 8.1.
+        // El párrafo ya lleva después 5.0 hacia esta imagen: el antes
+        // es el resto (3.0), no el hueco entero (8.0).
+        let mut bloques = vec![
+            (parrafo_antes_imagen(5.0), 100.0),
+            (imagen_en_linea(), 575.9),
+        ];
+        espaciado_alrededor_imagenes(&mut bloques, false);
+        match &bloques[1].0 {
+            Bloque::Imagen {
+                espacio_antes_pt, ..
+            } => assert!(
+                (*espacio_antes_pt - 3.0).abs() < 0.01,
+                "antes = hueco − después: {espacio_antes_pt}"
+            ),
+            otro => panic!("se esperaba Imagen, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn antes_imagen_sin_despues_es_el_hueco_entero() {
+        let mut bloques = vec![
+            (parrafo_antes_imagen(0.0), 100.0),
+            (imagen_en_linea(), 575.9),
+        ];
+        espaciado_alrededor_imagenes(&mut bloques, false);
+        match &bloques[1].0 {
+            Bloque::Imagen {
+                espacio_antes_pt, ..
+            } => assert!(
+                (*espacio_antes_pt - 8.0).abs() < 0.01,
+                "antes = hueco entero: {espacio_antes_pt}"
+            ),
+            otro => panic!("se esperaba Imagen, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn antes_imagen_en_panel_no_descuenta() {
+        // En panel impuesto el después lo reescribe la recurrencia
+        // después de este pase: no se descuenta aquí.
+        let mut bloques = vec![
+            (parrafo_antes_imagen(5.0), 100.0),
+            (imagen_en_linea(), 575.9),
+        ];
+        espaciado_alrededor_imagenes(&mut bloques, true);
+        match &bloques[1].0 {
+            Bloque::Imagen {
+                espacio_antes_pt, ..
+            } => assert!(
+                (*espacio_antes_pt - 8.0).abs() < 0.01,
+                "en panel el antes es el hueco entero: {espacio_antes_pt}"
+            ),
+            otro => panic!("se esperaba Imagen, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn antes_imagen_tras_imagen_mide_el_hueco() {
+        // Dos imágenes en línea seguidas: la segunda llevaba antes
+        // 0 (pegada) aunque en el PDF llevaran 20 pt entre medias.
+        let mut bloques = vec![
+            (imagen_alto(50.0), 100.0),
+            (imagen_alto(30.0), 170.0),
+        ];
+        espaciado_alrededor_imagenes(&mut bloques, false);
+        match &bloques[1].0 {
+            Bloque::Imagen {
+                espacio_antes_pt, ..
+            } => assert!(
+                (*espacio_antes_pt - 20.0).abs() < 0.01,
+                "antes = fondo anterior a parte superior: {espacio_antes_pt}"
+            ),
+            otro => panic!("se esperaba Imagen, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn antes_imagen_tras_imagen_pegada_queda_en_cero() {
+        let mut bloques = vec![
+            (imagen_alto(50.0), 100.0),
+            (imagen_alto(30.0), 150.0),
+        ];
+        espaciado_alrededor_imagenes(&mut bloques, false);
+        match &bloques[1].0 {
+            Bloque::Imagen {
+                espacio_antes_pt, ..
+            } => assert!(
+                (*espacio_antes_pt - 0.0).abs() < 0.01,
+                "pegadas: antes 0: {espacio_antes_pt}"
+            ),
+            otro => panic!("se esperaba Imagen, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn antes_dibujo_tras_dibujo_mide_el_hueco() {
+        // Un dibujo rasterizado en línea es imagen en línea: el
+        // hueco entre dos dibujos se mide igual que entre imágenes.
+        let mut bloques = vec![
+            (dibujo_en_linea(50.0), 100.0),
+            (dibujo_en_linea(30.0), 170.0),
+        ];
+        espaciado_alrededor_imagenes(&mut bloques, false);
+        match &bloques[1].0 {
+            Bloque::Dibujo {
+                espacio_antes_pt, ..
+            } => assert!(
+                (*espacio_antes_pt - 20.0).abs() < 0.01,
+                "antes dibujo = 20: {espacio_antes_pt}"
+            ),
+            otro => panic!("se esperaba Dibujo, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn antes_dibujo_tras_parrafo_descuenta_el_despues() {
+        // Párrafo con después 5 seguido de dibujo con hueco 8.1:
+        // el antes del dibujo es el resto (3.0), no el hueco entero.
+        let mut bloques = vec![
+            (parrafo_antes_imagen(5.0), 100.0),
+            (dibujo_en_linea(133.4), 575.9),
+        ];
+        espaciado_alrededor_imagenes(&mut bloques, false);
+        match &bloques[1].0 {
+            Bloque::Dibujo {
+                espacio_antes_pt, ..
+            } => assert!(
+                (*espacio_antes_pt - 3.0).abs() < 0.01,
+                "antes dibujo = hueco − después: {espacio_antes_pt}"
+            ),
+            otro => panic!("se esperaba Dibujo, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn dibujo_anclado_no_recibe_antes() {
+        // Un dibujo anclado flota: no consume flujo y su antes no
+        // se mide (aunque vaya tras una imagen en línea).
+        let mut anclado = dibujo_en_linea(30.0);
+        if let Bloque::Dibujo { anclado: a, .. } = &mut anclado {
+            *a = true;
+        }
+        let mut bloques = vec![(imagen_alto(50.0), 100.0), (anclado, 170.0)];
+        espaciado_alrededor_imagenes(&mut bloques, false);
+        match &bloques[1].0 {
+            Bloque::Dibujo {
+                espacio_antes_pt, ..
+            } => assert!(
+                (*espacio_antes_pt - 0.0).abs() < 0.01,
+                "anclado: antes 0: {espacio_antes_pt}"
+            ),
+            otro => panic!("se esperaba Dibujo, hay {:?}", otro),
+        }
+    }
+
+    fn parrafo_estilo(despues: f32, estilo: Estilo) -> Bloque {
+        let mut b = parrafo_antes_imagen(despues);
+        if let Bloque::Parrafo { estilo: e, .. } = &mut b {
+            *e = estilo;
+        }
+        b
+    }
+
+    #[test]
+    fn despues_descuenta_el_antes_del_encabezado_siguiente() {
+        // Párrafo con después 7 seguido de Heading2 (antes de
+        // estilo 10): el después queda en 0 y el hueco lo pone el
+        // antes del encabezado (7 + 10 = 17 era contar dos veces).
+        let mut bloques = vec![
+            (parrafo_estilo(7.0, Estilo::Normal), 100.0),
+            (parrafo_estilo(0.0, Estilo::Titulo2), 200.0),
+        ];
+        descontar_antes_siguiente(&mut bloques, false);
+        match &bloques[0].0 {
+            Bloque::Parrafo {
+                espacio_despues_pt, ..
+            } => assert!(
+                (*espacio_despues_pt - 0.0).abs() < 0.01,
+                "después descontado: {espacio_despues_pt}"
+            ),
+            otro => panic!("se esperaba Parrafo, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn despues_descuenta_solo_lo_que_sobra() {
+        let mut bloques = vec![
+            (parrafo_estilo(15.0, Estilo::Normal), 100.0),
+            (parrafo_estilo(0.0, Estilo::Titulo2), 200.0),
+        ];
+        descontar_antes_siguiente(&mut bloques, false);
+        match &bloques[0].0 {
+            Bloque::Parrafo {
+                espacio_despues_pt, ..
+            } => assert!(
+                (*espacio_despues_pt - 5.0).abs() < 0.01,
+                "después 15 − 10 = 5: {espacio_despues_pt}"
+            ),
+            otro => panic!("se esperaba Parrafo, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn despues_no_medido_y_panel_no_se_tocan() {
+        // Después −1.0 (no medido): no se descuenta nada.
+        let mut bloques = vec![
+            (parrafo_estilo(-1.0, Estilo::Normal), 100.0),
+            (parrafo_estilo(0.0, Estilo::Titulo2), 200.0),
+        ];
+        descontar_antes_siguiente(&mut bloques, false);
+        match &bloques[0].0 {
+            Bloque::Parrafo {
+                espacio_despues_pt, ..
+            } => assert!(
+                (*espacio_despues_pt - -1.0).abs() < 0.01,
+                "no medido intacto: {espacio_despues_pt}"
+            ),
+            otro => panic!("se esperaba Parrafo, hay {:?}", otro),
+        }
+        // En panel no se descuenta (la recurrencia reescribe el
+        // después después de este pase).
+        let mut bloques = vec![
+            (parrafo_estilo(15.0, Estilo::Normal), 100.0),
+            (parrafo_estilo(0.0, Estilo::Titulo2), 200.0),
+        ];
+        descontar_antes_siguiente(&mut bloques, true);
+        match &bloques[0].0 {
+            Bloque::Parrafo {
+                espacio_despues_pt, ..
+            } => assert!(
+                (*espacio_despues_pt - 15.0).abs() < 0.01,
+                "en panel intacto: {espacio_despues_pt}"
+            ),
+            otro => panic!("se esperaba Parrafo, hay {:?}", otro),
         }
     }
 }
@@ -12355,6 +12767,7 @@ mod pruebas_pie_columna {
                     ancla_parrafo: false,
                     rect_original: None,
                     polilineas: vec![],
+                    espacio_antes_pt: 0.0,
                 },
                 73.6,
             ),
@@ -12424,6 +12837,7 @@ mod pruebas_pie_columna {
                     ancla_parrafo: false,
                     rect_original: Some((0.0, 73.6, 205.9, 548.8)),
                     polilineas: vec![],
+                    espacio_antes_pt: 0.0,
                 },
                 180.0,
             ),
@@ -12604,6 +13018,7 @@ mod pruebas_anclas {
                 ancla_parrafo: false,
                 rect_original: None,
                 polilineas: vec![],
+                espacio_antes_pt: 0.0,
             },
             -5.2,
         )
@@ -13255,6 +13670,7 @@ mod pruebas_anclas {
                 ancla_parrafo: false,
                 rect_original: pintado,
                 polilineas: vec![],
+                espacio_antes_pt: 0.0,
             },
             y,
         )
@@ -13777,6 +14193,7 @@ mod pruebas_anclas {
                     ancla_parrafo: true,
                     rect_original: None,
                     polilineas: vec![],
+                    espacio_antes_pt: 0.0,
                 },
                 100.0,
             ),
@@ -13853,6 +14270,7 @@ mod pruebas_anclas {
                 ancla_parrafo: true,
                 rect_original: None,
                 polilineas: vec![],
+                espacio_antes_pt: 0.0,
             },
             lista_y,
         )
@@ -14208,6 +14626,7 @@ mod pruebas_anclas {
                 alto_pt: alto,
                 anclado: true,
                 ancla_parrafo: true,
+                espacio_antes_pt: 0.0,
             },
             y,
         )
@@ -14267,6 +14686,7 @@ mod pruebas_anclas {
                     alto_pt: 255.0,
                     anclado: false,
                     ancla_parrafo: false,
+                    espacio_antes_pt: 0.0,
                 },
                 352.0,
             ),

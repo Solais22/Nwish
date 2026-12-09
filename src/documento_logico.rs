@@ -477,6 +477,12 @@ pub enum Bloque {
         alto_pt: f32,
         anclado: bool,
         ancla_parrafo: bool,
+        /// Espacio antes medido del PDF (v0.58): el hueco entre el
+        /// bloque anterior y la parte superior del dibujo, como el
+        /// de Imagen. Solo vale en línea (anclado=false); lo fija el
+        /// post-pase de huecos alrededor de imágenes; 0.0 = no
+        /// medido (el párrafo del dibujo no lleva antes).
+        espacio_antes_pt: f32,
     },
     /// Forma nativa de Word (v0.10, regla híbrida): un dibujo de
     /// vectores que es una figura simple — línea recta, rectángulo,
@@ -523,6 +529,11 @@ pub enum Bloque {
         /// ancho_pt/alto_pt, la parte visible.
         rect_original: Option<(f32, f32, f32, f32)>,
         polilineas: Vec<Vec<(f32, f32)>>,
+        /// Espacio antes medido del PDF (v0.58): igual que en
+        /// Dibujo. Solo vale en línea (anclado=false); lo fija el
+        /// post-pase de huecos alrededor de imágenes; 0.0 = no
+        /// medido.
+        espacio_antes_pt: f32,
     },
     /// Cuadro de texto real de Word (v0.11): el texto de un rectángulo
     /// dibujado del PDF (o de una anotación /FreeText) va dentro de un
