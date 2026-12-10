@@ -620,10 +620,11 @@ struct Ctx {
     hay_portada: bool,
     /// El documento trae comentarios de anotaciones /Text (v0.11).
     hay_comentarios: bool,
-    /// Listas numeradas del documento: (numId, inicio del primer
-    /// marcador) — el inicio va como startOverride (v0.18). None =
-    /// viñetas o lista que empieza en 1 sin override explícito.
-    num_ids: Vec<(u32, Option<u32>)>,
+    /// Listas numeradas del documento: (numId, primer valor de cada
+    /// nivel) — cada inicio va como startOverride de su nivel
+    /// (v0.18, v0.60 R13). None = viñetas o nivel que empieza en 1
+    /// sin override explícito.
+    num_ids: Vec<(u32, [Option<u32>; 3])>,
     /// Formato del número de las listas que son solo títulos
     /// (v0.37): (numId, color RRGGBB o None, tamaño en medios
     /// puntos, fuente). El número de un título de capítulo hereda
@@ -679,19 +680,32 @@ fn construir_ctx(doc: &DocumentoSalida) -> Ctx {
     let hay_comentarios = !doc.comentarios.is_empty();
     let hay_fondo = !doc.fondos.is_empty();
     let hay_portada = tiene_portada(doc);
-    let mut num_ids: Vec<(u32, Option<u32>)> = Vec::new();
+    // (v0.60, R13) Los inicios se fusionan por numId: el primer
+    // ítem de cada nivel lleva su inicio, y el primer ítem del grupo
+    // (nivel 0) no trae los de los niveles hondos, que llegan en
+    // ítems posteriores. Se toma el primer Some de cada nivel en
+    // orden de documento.
+    let mut num_ids: Vec<(u32, [Option<u32>; 3])> = Vec::new();
+    let agregar = |num_ids: &mut Vec<(u32, [Option<u32>; 3])>, l: &Lista| {
+        match num_ids.iter_mut().find(|(id, _)| *id == l.num_id) {
+            Some((_, inicios)) => {
+                for n in 0..3 {
+                    if inicios[n].is_none() {
+                        inicios[n] = l.inicios[n];
+                    }
+                }
+            }
+            None => num_ids.push((l.num_id, l.inicios)),
+        }
+    };
     for b in &doc.bloques {
         if let Bloque::Parrafo { lista: Some(l), .. } = b {
-            if !num_ids.iter().any(|(id, _)| *id == l.num_id) {
-                num_ids.push((l.num_id, l.inicio));
-            }
+            agregar(&mut num_ids, l);
         }
         if let Bloque::CuadroTexto { parrafos, .. } = b {
             for par in parrafos {
                 if let Some(l) = par.lista {
-                    if !num_ids.iter().any(|(id, _)| *id == l.num_id) {
-                        num_ids.push((l.num_id, l.inicio));
-                    }
+                    agregar(&mut num_ids, &l);
                 }
             }
         }
@@ -1238,6 +1252,38 @@ fn extension_linea(
     }
 }
 
+/// Contenido de un w:txbxContent con los párrafos de texto dentro
+/// de una forma (v0.60, R12): los mismos argumentos de xml_parrafo
+/// que xml_cuadro_texto_grafico (sin antes/después ni sangrías: el
+/// texto vive dentro de la forma). Vacío si no hay párrafos.
+fn xml_texto_dentro(parrafos: &[ParrafoTexto], ctx: &Ctx) -> String {
+    let mut contenido = String::new();
+    for par in parrafos {
+        contenido.push_str(&xml_parrafo(
+            &par.corridas,
+            par.estilo,
+            par.lista,
+            0.0,
+            -1.0,
+            par.centrado,
+            None,
+            false,
+            None,
+            None,
+            None,
+            false,
+            0.0,
+            false,
+            ctx,
+            false,
+            &[],
+            &[],
+            false,
+        ));
+    }
+    contenido
+}
+
 /// Gráfico DrawingML de una forma nativa de Word (v0.10):
 /// WordProcessingShape (wps:wsp) con su geometría, su línea y su
 /// relleno. `id_dibujo` es el identificador único del dibujo.
@@ -1252,6 +1298,9 @@ fn extension_linea(
 /// una línea es horizontal o vertical. Para una línea, el lado nulo
 /// de la extensión va con el grosor del trazo (ver
 /// extension_linea), no con 1 EMU.
+/// `contenido` (v0.60, R12) es el texto dentro de la forma, ya
+/// renderizado (ver xml_texto_dentro): si no está vacío, la forma
+/// lleva txBox="1" y un wps:txbx con ese contenido tras bodyPr.
 fn xml_forma_grafico(
     forma: crate::pdf_entrada::FormaNativa,
     ext_ancho_pt: f32,
@@ -1264,6 +1313,7 @@ fn xml_forma_grafico(
     con_trazo: bool,
     polilineas: &[Vec<(f32, f32)>],
     id_dibujo: u32,
+    contenido: &str,
 ) -> String {
     use crate::pdf_entrada::FormaNativa;
     let (cx, cy, flip, geom) = match forma {
@@ -1386,15 +1436,28 @@ fn xml_forma_grafico(
     } else {
         "<a:ln><a:noFill/></a:ln>".to_string()
     };
+    // (v0.60, R12) Texto dentro de la forma: con contenido, la
+    // forma es un cuadro de texto (txBox="1") y lleva el wps:txbx
+    // tras el bodyPr; sin contenido, como antes.
+    let (cnv_sp_pr, txbx) = if contenido.is_empty() {
+        ("<wps:cNvSpPr/>", String::new())
+    } else {
+        (
+            "<wps:cNvSpPr txBox=\"1\"/>",
+            format!("<wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx>"),
+        )
+    };
     format!(
-        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Forma {id}"/><wps:cNvSpPr/><wps:spPr><a:xfrm{flip}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>{geom}{relleno}{linea}</wps:spPr><wps:style><a:lnRef idx="0"><a:schemeClr val="tx1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></wps:style><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>"##,
+        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Forma {id}"/>{cnv_sp_pr}<wps:spPr><a:xfrm{flip}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>{geom}{relleno}{linea}</wps:spPr><wps:style><a:lnRef idx="0"><a:schemeClr val="tx1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></wps:style><wps:bodyPr/>{txbx}</wps:wsp></a:graphicData></a:graphic>"##,
         id = id_dibujo,
         cx = cx,
         cy = cy,
         flip = flip,
         geom = geom,
         relleno = relleno,
-        linea = linea
+        linea = linea,
+        cnv_sp_pr = cnv_sp_pr,
+        txbx = txbx
     )
 }
 
@@ -1431,6 +1494,7 @@ fn xml_forma_anclada(
     ancla_parrafo: bool,
     polilineas: &[Vec<(f32, f32)>],
     id_dibujo: u32,
+    contenido: &str,
 ) -> String {
     let (y_pt, alto_pt) = if y_pt < 0.0 && !ancla_parrafo {
         (0.0, (alto_pt + y_pt).max(1.0))
@@ -1459,6 +1523,7 @@ fn xml_forma_anclada(
         con_trazo,
         polilineas,
         id_dibujo,
+        contenido,
     );
     let detras_xml = if detras { "1" } else { "0" };
     // (v0.46, WF) REGLA 4: un rectángulo de color detrás del texto
@@ -1576,6 +1641,7 @@ fn xml_forma_en_linea(
     con_trazo: bool,
     polilineas: &[Vec<(f32, f32)>],
     id_dibujo: u32,
+    contenido: &str,
 ) -> String {
     // Misma regla que en el ancla: para una línea, el lado nulo de
     // la extensión va con el grosor (ver extension_linea).
@@ -1601,6 +1667,7 @@ fn xml_forma_en_linea(
         con_trazo,
         polilineas,
         id_dibujo,
+        contenido,
     );
     format!(
         r#"<w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="Forma {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:inline></w:drawing>"#,
@@ -3108,11 +3175,16 @@ fn xml_nivel_lista(
 ) -> String {
     let indent = 720 + 360 * ilvl as i32;
     let (num_fmt, texto_nivel, fuente) = if es_numerada {
-        (
-            "decimal",
-            format!("%{}.", ilvl + 1),
-            String::new(),
-        )
+        // (v0.60, R13) Texto compuesto por nivel: ilvl 0 → "%1.",
+        // ilvl 1 → "%1.%2.", ilvl 2 → "%1.%2.%3." — Word muestra el
+        // contador del nivel con los de sus padres (1.1, 1.2.3) y
+        // reinicia los contadores hondos al cambiar el padre.
+        let compuesto = (1..=ilvl + 1)
+            .map(|n| format!("%{n}"))
+            .collect::<Vec<_>>()
+            .join(".")
+            + ".";
+        ("decimal", compuesto, String::new())
     } else {
         let marca = match ilvl % 3 {
             0 => "•",
@@ -3213,7 +3285,7 @@ fn xml_numbering(ctx: &Ctx) -> String {
         }
         s.push_str("</w:abstractNum>");
     }
-    for (num_id, inicio) in &ctx.num_ids {
+    for (num_id, inicios) in &ctx.num_ids {
         // (v0.37) Formato del número si la lista es solo de títulos
         // (solo en listas numeradas: el numId 1 son viñetas).
         let formato = if *num_id == 1 {
@@ -3236,19 +3308,30 @@ fn xml_numbering(ctx: &Ctx) -> String {
         };
         // Cada lista numerada nueva reinicia en su primer marcador
         // (v0.18): sin startOverride, Word continúa la numeración
-        // del numId anterior que comparte el abstractNum. El
-        // lvlOverride lleva SOLO el startOverride: el formato del
-        // número vive en el abstractNum del título (v0.37, ver
-        // arriba) y un nivel completo en el override lo taparía
-        // para LibreOffice.
-        let tiene_override = inicio.is_some() && *num_id != 1;
-        if tiene_override {
+        // del numId anterior que comparte el abstractNum. Cada nivel
+        // cuyo primer valor no es 1 lleva su propio lvlOverride con
+        // el startOverride (v0.60, R13); el lvlOverride lleva SOLO
+        // el startOverride: el formato del número vive en el
+        // abstractNum del título (v0.37, ver arriba) y un nivel
+        // completo en el override lo taparía para LibreOffice.
+        let overrides: Vec<(u32, u32)> = inicios
+            .iter()
+            .enumerate()
+            .filter_map(|(n, v)| match v {
+                Some(v) if *v != 1 && *num_id != 1 => Some((n as u32, *v)),
+                _ => None,
+            })
+            .collect();
+        if !overrides.is_empty() {
             let mut inner = String::new();
-            if let Some(v) = inicio {
-                inner.push_str(&format!(r#"<w:startOverride w:val="{}"/>"#, v));
+            for (ilvl, v) in &overrides {
+                inner.push_str(&format!(
+                    r#"<w:lvlOverride w:ilvl="{}"><w:startOverride w:val="{}"/></w:lvlOverride>"#,
+                    ilvl, v
+                ));
             }
             s.push_str(&format!(
-                r#"<w:num w:numId="{}"><w:abstractNumId w:val="{}"/><w:lvlOverride w:ilvl="0">{}</w:lvlOverride></w:num>"#,
+                r#"<w:num w:numId="{}"><w:abstractNumId w:val="{}"/>{}</w:num>"#,
                 num_id, abstract_id, inner
             ));
         } else {
@@ -3898,6 +3981,7 @@ fn xml_dibujo_portador(bloque: &Bloque, ctx: &Ctx, id_dibujo: &mut u32) -> Optio
             detras,
             ancla_parrafo,
             polilineas,
+            texto_dentro,
             ..
         } => {
             let d = xml_forma_anclada(
@@ -3914,6 +3998,7 @@ fn xml_dibujo_portador(bloque: &Bloque, ctx: &Ctx, id_dibujo: &mut u32) -> Optio
                 *ancla_parrafo,
                 polilineas,
                 *id_dibujo,
+                &xml_texto_dentro(texto_dentro, ctx),
             );
             *id_dibujo += 1;
             Some(d)
@@ -4630,6 +4715,10 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         } => {
                             // Forma en línea dentro de la fila (v0.22):
                             // mismo tope de ancho que las imágenes.
+                            // (v0.60, R12) Una forma con texto dentro no
+                            // se fusiona en la fila: ElementoFila no
+                            // lleva texto y se perdería (ver
+                            // fusionar_forma_en_banda).
                             let (mut a, mut h) = (*ancho_pt, *alto_pt);
                             if a > ctx.ancho_util_max_pt {
                                 h = h * ctx.ancho_util_max_pt / a;
@@ -4648,6 +4737,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                                 *con_trazo,
                                 polilineas,
                                 id_dibujo,
+                                "",
                             ));
                             id_dibujo += 1;
                             s.push_str("</w:r>");
@@ -4736,8 +4826,12 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 ancla_parrafo,
                 polilineas,
                 espacio_antes_pt,
+                texto_dentro,
                 ..
             } => {
+                // (v0.60, R12) Texto dentro de la forma, ya
+                // renderizado (vacío si la forma no contiene texto).
+                let contenido = xml_texto_dentro(texto_dentro, ctx);
                 if *anclado {
                     // Anclada en su posición absoluta de la página
                     // (diapositiva, o banda de página detrás del
@@ -4772,6 +4866,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         *ancla_parrafo,
                         polilineas,
                         id_dibujo,
+                        &contenido,
                     ));
                     id_dibujo += 1;
                     s.push_str("</w:r></w:p>");
@@ -4808,6 +4903,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         *con_trazo,
                         polilineas,
                         id_dibujo,
+                        &contenido,
                     ));
                     id_dibujo += 1;
                     s.push_str("</w:r></w:p>");
@@ -5617,8 +5713,11 @@ pub fn escribir_docx(doc: &DocumentoSalida) -> Result<Vec<u8>, Box<dyn Error>> {
 #[cfg(test)]
 mod pruebas {
     use super::validar_xml;
-    use super::{ajustar_ancho_celdas, construir_ctx, formato_numero_titulo, xml_celda, xml_nivel_lista};
-    use crate::documento_logico::{Celda, DocumentoSalida};
+    use super::{
+        ajustar_ancho_celdas, construir_ctx, formato_numero_titulo, xml_celda,
+        xml_nivel_lista, xml_numbering,
+    };
+    use crate::documento_logico::{Bloque, Celda, DocumentoSalida, Estilo, Lista};
     use crate::lineas::Corrida;
 
     fn corrida(texto: &str, tamano: f32, color: Option<(u8, u8, u8)>, fuente: &str) -> Corrida {
@@ -5657,6 +5756,70 @@ mod pruebas {
         malo.push(0x0E);
         malo.extend_from_slice(b"</w:t></w:p>");
         assert!(validar_xml("a.xml", &malo).is_err());
+    }
+
+    #[test]
+    fn numbering_con_override_por_nivel_es_xml_valido() {
+        // (v0.60, R13) Regresión: el <w:num> con lvlOverride por
+        // nivel (lista que empieza en 3. con sub-nivel en 3.2.) debe
+        // ser XML bien formado — sin la barra de
+        // <w:abstractNumId .../> el Cosmos rompía con E010.
+        fn item_lista(num_id: u32, nivel: u32, inicios: [Option<u32>; 3]) -> Bloque {
+            Bloque::Parrafo {
+                corridas: vec![],
+                estilo: Estilo::Normal,
+                lista: Some(Lista {
+                    num_id,
+                    nivel,
+                    inicios,
+                }),
+                espacio_antes_pt: 0.0,
+                espacio_despues_pt: -1.0,
+                centrado: false,
+                sangria_derecha_pt: None,
+                alineacion_derecha: false,
+                sombreado: None,
+                capitular: None,
+                sangria_izquierda_pt: None,
+                keep_next: false,
+                titulo_por_rol: false,
+                fin: (0.0, 0.0),
+                paso_linea_pt: 0.0,
+                borde_inferior: false,
+                linea_exacta_panel: false,
+            }
+        }
+        let mut doc = DocumentoSalida::default();
+        doc.bloques = vec![
+            item_lista(2, 0, [Some(3), None, None]),
+            item_lista(2, 1, [None, Some(2), None]),
+        ];
+        let ctx = construir_ctx(&doc);
+        let xml = xml_numbering(&ctx);
+        assert!(
+            validar_xml("numbering.xml", xml.as_bytes()).is_ok(),
+            "numbering con overrides debe ser válido: {}",
+            xml
+        );
+        assert!(
+            xml.contains(
+                "<w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"3\"/></w:lvlOverride>"
+            ),
+            "override del nivel 0: {}",
+            xml
+        );
+        assert!(
+            xml.contains(
+                "<w:lvlOverride w:ilvl=\"1\"><w:startOverride w:val=\"2\"/></w:lvlOverride>"
+            ),
+            "override del nivel 1: {}",
+            xml
+        );
+        assert!(
+            xml.contains("<w:lvlText w:val=\"%1.%2.\"/>"),
+            "lvlText compuesto del nivel 1: {}",
+            xml
+        );
     }
 
     #[test]
@@ -6113,6 +6276,7 @@ mod pruebas_portadores {
             rect_original: None,
             polilineas: vec![],
             espacio_antes_pt: 0.0,
+            texto_dentro: Vec::new(),
         }
     }
 
@@ -6548,7 +6712,7 @@ mod pruebas_portadores {
             lista: Some(crate::documento_logico::Lista {
                 num_id: 1,
                 nivel: 0,
-                inicio: None,
+                inicios: [None; 3],
             }),
             espacio_antes_pt: 6.0,
             espacio_despues_pt: 6.0,
@@ -6707,5 +6871,44 @@ mod pruebas_portadores {
             1,
             "solo el Normal sin marca lleva línea auto (el título sin marca no lleva línea)"
         );
+    }
+
+    #[test]
+    fn forma_con_contenido_lleva_txbx_y_sin_contenido_no() {
+        // (v0.60, R12) Con texto dentro, la forma lleva txBox="1"
+        // y el wps:txbx con el contenido; sin texto, ni uno ni otro.
+        let con = xml_forma_grafico(
+            FormaNativa::Elipse,
+            100.0,
+            50.0,
+            100.0,
+            50.0,
+            1.0,
+            (0, 0, 0),
+            Some((255, 242, 204)),
+            true,
+            &[],
+            1,
+            "<w:p><w:r><w:t>Texto dentro</w:t></w:r></w:p>",
+        );
+        assert!(con.contains("txBox=\"1\""), "con contenido lleva txBox: {}", con);
+        assert!(con.contains("<wps:txbx>"), "con contenido lleva txbx: {}", con);
+        assert!(con.contains("Texto dentro"), "el contenido va dentro: {}", con);
+        let sin = xml_forma_grafico(
+            FormaNativa::Elipse,
+            100.0,
+            50.0,
+            100.0,
+            50.0,
+            1.0,
+            (0, 0, 0),
+            Some((255, 242, 204)),
+            true,
+            &[],
+            1,
+            "",
+        );
+        assert!(!sin.contains("txBox"), "sin contenido no lleva txBox: {}", sin);
+        assert!(!sin.contains("<wps:txbx>"), "sin contenido no lleva txbx: {}", sin);
     }
 }

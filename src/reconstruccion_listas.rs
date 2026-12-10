@@ -37,7 +37,17 @@ pub(crate) fn fila_con_huecos(
 /// Marcador de lista al inicio de una línea.
 pub(crate) struct Marcador {
     pub(crate) numerada: bool,
+    /// Último componente (v0.60, R13: queda por compatibilidad con
+    /// el código que solo mira un número; la continuidad usa
+    /// `componentes`). Solo lo leen los tests.
+    #[allow(dead_code)]
     pub(crate) valor: Option<u32>,
+    /// Componentes de una numeración compuesta («2.1» → [2, 1];
+    /// «1.2.3» → [1, 2, 3]). Vacío en viñetas; un solo elemento en
+    /// marcadores simples. `valor` es siempre el último componente,
+    /// por compatibilidad con el código que solo mira un número.
+    /// (v0.60, R13)
+    pub(crate) componentes: Vec<u32>,
     /// Caracteres del marcador (sin el espacio posterior).
     pub(crate) ancho: usize,
 }
@@ -161,10 +171,78 @@ pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcad
             return Some(Marcador {
                 numerada: false,
                 valor: None,
+                componentes: Vec::new(),
                 ancho: 1,
             });
         }
         return None;
+    }
+    // Numerada compuesta (v0.60, R13): «2.1.» / «1.2.3)» — hasta 3
+    // componentes de ≤3 dígitos, separados por '.', terminados en '.'
+    // o ')' y seguidos de espacio o fin de línea. Antes de la rama
+    // simple: sin ella, «2.1 Subpunto» se leía como dígitos 2 y el
+    // resto «.1 Subpunto» no era vacío, así que devolvía None y el
+    // sub-ítem caía a párrafo normal con el número como texto
+    // literal. Guardas: tamaño de cuerpo (<13 pt; un «2.1» a tamaño
+    // de título es un número de sección, no un sub-ítem) y etiqueta
+    // seguida de espacio y texto. Un decimal («3.14 metros») no
+    // casa: tras el segundo componente no viene '.' ni ')'.
+    if linea.tamano < 13.0 {
+        let b = t.as_bytes();
+        let mut idx = 0usize;
+        let mut componentes: Vec<u32> = Vec::new();
+        let mut compuesto: Option<Marcador> = None;
+        while idx < b.len() && componentes.len() < 3 {
+            let ini = idx;
+            while idx < b.len() && b[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            let n_dig = idx - ini;
+            if n_dig == 0 || n_dig > 3 {
+                break;
+            }
+            let valor: u32 = match t[ini..idx].parse() {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            componentes.push(valor);
+            if idx < b.len() && b[idx] == b'.' {
+                if idx + 1 < b.len() && b[idx + 1].is_ascii_digit() {
+                    idx += 1;
+                    continue;
+                }
+                if componentes.len() >= 2 {
+                    let resto = &t[idx + 1..];
+                    if resto.is_empty() || resto.starts_with(char::is_whitespace) {
+                        compuesto = Some(Marcador {
+                            numerada: true,
+                            valor: componentes.last().copied(),
+                            componentes: componentes.clone(),
+                            ancho: idx + 1,
+                        });
+                    }
+                }
+                break;
+            }
+            if idx < b.len() && b[idx] == b')' {
+                if componentes.len() >= 2 {
+                    let resto = &t[idx + 1..];
+                    if resto.is_empty() || resto.starts_with(char::is_whitespace) {
+                        compuesto = Some(Marcador {
+                            numerada: true,
+                            valor: componentes.last().copied(),
+                            componentes: componentes.clone(),
+                            ancho: idx + 1,
+                        });
+                    }
+                }
+                break;
+            }
+            break;
+        }
+        if let Some(m) = compuesto {
+            return Some(m);
+        }
     }
     // Numerada: dígitos + '.' o ')'.
     let mut digitos = String::new();
@@ -187,6 +265,7 @@ pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcad
                 return Some(Marcador {
                     numerada: true,
                     valor: digitos.parse().ok(),
+                    componentes: digitos.parse().ok().into_iter().collect(),
                     ancho: i + 1,
                 });
             }
@@ -205,6 +284,7 @@ pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcad
                 return Some(Marcador {
                     numerada: true,
                     valor: Some(valor),
+                    componentes: vec![valor],
                     ancho: 2,
                 });
             }
@@ -231,6 +311,7 @@ pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcad
                 return Some(Marcador {
                     numerada: true,
                     valor: romano_a_numero(&romano),
+                    componentes: romano_a_numero(&romano).into_iter().collect(),
                     ancho: romano.len() + 1,
                 });
             }
@@ -342,11 +423,54 @@ pub(crate) enum TipoLista {
 #[derive(Debug, Default)]
 pub(crate) struct EstadoListas {
     pub(crate) ultimo_tipo: Option<TipoLista>,
-    pub(crate) ultimo_valor: u32,
+    /// Componentes del último ítem numerado del grupo actual
+    /// (vacío = no hay grupo numerado activo). (v0.60, R13)
+    pub(crate) ultimo_comp: Vec<u32>,
+    /// Último valor visto en cada nivel del grupo actual (para
+    /// comprobar que el prefijo padre de un sub-ítem existe y para
+    /// la continuidad al volver a un nivel superior). Los niveles
+    /// más hondos que el ítem actual se ponen a None: sus valores
+    /// quedaron obsoletos. (v0.60, R13)
+    pub(crate) ultimos_nivel: [Option<u32>; 3],
+    /// Primer valor visto en cada nivel del grupo actual (para el
+    /// startOverride por nivel). Se reinicia al empezar un grupo
+    /// nuevo. (v0.60, R13)
+    pub(crate) primeros: [Option<u32>; 3],
     /// Siguiente numId para un grupo numerado nuevo (1 = viñetas).
     pub(crate) siguiente_num_id: u32,
     /// x del marcador del primer ítem del grupo actual (para niveles).
     pub(crate) x_base: f32,
+}
+
+/// ¿Es este marcador un ítem de lista real? (v0.60, R13) Las
+/// viñetas y los marcadores simples siempre lo son. Un marcador
+/// compuesto («2.1») solo lo es si su prefijo padre existe en el
+/// grupo numerado actual (un «2.1» sin un «2.» previo no es
+/// sub-ítem) y si el nivel de la etiqueta no discrepa del de la
+/// sangría en más de 1 (si discrepan más, es un número de sección
+/// o un decimal con pinta de lista, no un sub-ítem). En ambos casos
+/// la línea se deja como texto normal.
+pub(crate) fn es_item_valido(
+    marcador: &Marcador,
+    linea: &Linea,
+    estado: &EstadoListas,
+) -> bool {
+    if !marcador.numerada || marcador.componentes.len() < 2 {
+        return true;
+    }
+    let c = &marcador.componentes;
+    if estado.ultimo_tipo != Some(TipoLista::Numerada) {
+        return false;
+    }
+    for (n, v) in c[..c.len() - 1].iter().enumerate() {
+        if estado.ultimos_nivel[n] != Some(*v) {
+            return false;
+        }
+    }
+    let nivel_etiqueta = c.len() - 1;
+    let nivel_sangria =
+        (((linea.x - estado.x_base) / 36.0).round() as i32).clamp(0, 8) as usize;
+    nivel_etiqueta.abs_diff(nivel_sangria) <= 1
 }
 
 /// Espacio después de un párrafo que termina: el hueco hasta la
@@ -632,6 +756,103 @@ mod pruebas_listas {
         let m = marcador_de_linea(&real, &config).expect("IV. es marcador");
         assert!(m.numerada);
         assert_eq!(m.valor, Some(4));
+    }
+
+    #[test]
+    fn marcador_compuesto_dos_y_tres_niveles() {
+        // (v0.60, R13) «2.1» y «1.2.3» son marcadores con sus
+        // componentes y su ancho; el valor es el último componente.
+        let config = Config::default();
+        let l = linea(
+            vec![fragmento("2.1. Subpunto", 72.0, 100.0, 11.0, 80.0)],
+            100.0,
+            11.0,
+        );
+        let m = marcador_de_linea(&l, &config).expect("2.1. es marcador");
+        assert!(m.numerada);
+        assert_eq!(m.valor, Some(1));
+        assert_eq!(m.componentes, vec![2, 1]);
+        assert_eq!(m.ancho, 4);
+        let l = linea(
+            vec![fragmento("1.2.3) Texto", 72.0, 100.0, 11.0, 80.0)],
+            100.0,
+            11.0,
+        );
+        let m = marcador_de_linea(&l, &config).expect("1.2.3) es marcador");
+        assert_eq!(m.componentes, vec![1, 2, 3]);
+        assert_eq!(m.ancho, 6);
+        // Simple sigue siendo de un componente.
+        let l = linea(
+            vec![fragmento("2. Punto", 36.0, 100.0, 11.0, 60.0)],
+            100.0,
+            11.0,
+        );
+        let m = marcador_de_linea(&l, &config).expect("2. es marcador");
+        assert_eq!(m.componentes, vec![2]);
+        assert_eq!(m.ancho, 2);
+    }
+
+    #[test]
+    fn decimal_y_ano_no_son_marcador_compuesto() {
+        // «3.14 metros» es un decimal (tras el segundo componente
+        // no viene '.' ni ')') y «2026.» tiene 4 dígitos: ninguno
+        // es sub-ítem de lista.
+        let config = Config::default();
+        for texto in ["3.14 metros", "2026. Año nuevo", "1.25 kg"] {
+            let l = linea(
+                vec![fragmento(texto, 36.0, 100.0, 11.0, 80.0)],
+                100.0,
+                11.0,
+            );
+            assert!(
+                marcador_de_linea(&l, &config).is_none(),
+                "{texto} no es marcador"
+            );
+        }
+    }
+
+    #[test]
+    fn compuesto_a_tamano_titulo_no_es_marcador() {
+        // (v0.60, R13) Un «2.1» a 13 pt es un número de sección,
+        // no un sub-ítem: la sonda compuesta exige cuerpo <13 pt.
+        let config = Config::default();
+        let l = linea(
+            vec![fragmento("2.1 Sección", 36.0, 100.0, 13.0, 80.0)],
+            100.0,
+            13.0,
+        );
+        assert!(marcador_de_linea(&l, &config).is_none());
+    }
+
+    #[test]
+    fn es_item_valido_exige_padre_y_acuerdo_con_la_sangria() {
+        // (v0.60, R13) Grupo actual «2.» (x_base 36): «2.1» a +36
+        // es válido; «3.1» no tiene padre; «2.1.1» a x=36 discrepa
+        // del nivel de la etiqueta en 2 y tampoco vale.
+        let config = Config::default();
+        let mut estado = EstadoListas {
+            ultimo_tipo: Some(TipoLista::Numerada),
+            ultimo_comp: vec![2],
+            ultimos_nivel: [Some(2), None, None],
+            primeros: [Some(2), None, None],
+            siguiente_num_id: 3,
+            x_base: 36.0,
+        };
+        let valido = |texto: &str, x: f32, estado: &EstadoListas| {
+            let l = linea(
+                vec![fragmento(texto, x, 100.0, 11.0, 80.0)],
+                100.0,
+                11.0,
+            );
+            let m = marcador_de_linea(&l, &config).expect("hay marcador");
+            es_item_valido(&m, &l, estado)
+        };
+        assert!(valido("2.1. Subpunto", 72.0, &estado));
+        assert!(!valido("3.1. Subpunto", 72.0, &estado));
+        assert!(!valido("2.1.1. Subpunto", 36.0, &estado));
+        // Sin grupo numerado activo, un compuesto nunca es ítem.
+        estado.ultimo_tipo = None;
+        assert!(!valido("2.1. Subpunto", 72.0, &estado));
     }
 
     #[test]

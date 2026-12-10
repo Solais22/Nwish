@@ -20,7 +20,7 @@ use crate::documento_logico::{
     ReporteReconstruccion, VMerge,
 };
 use crate::config::{Config, ModoSalida};
-use crate::reconstruccion_figuras::{anclar_a_parrafo, buscar_pie_anclada, cajas_fondos_anclados, es_pie_figura, fondos_detras, recoger_figuras_en_columna, unir_figura_con_pie, unir_pie_partido};
+use crate::reconstruccion_figuras::{anclar_a_parrafo, buscar_pie_anclada, cajas_fondos_anclados, es_pie_figura, fondos_detras, recoger_figuras_en_columna, recoger_texto_en_formas, unir_figura_con_pie, unir_pie_partido};
 pub(crate) use crate::reconstruccion_parrafos::guion_final_partido;
 use crate::reconstruccion_parrafos::{
     fusionar_fragmentos, lineas_a_parrafos, oscurecer_texto_claro_sin_fondo,
@@ -2532,6 +2532,7 @@ fn bloque_tarjeta(
             // Forma de fondo de diapositiva: queda anclada a página.
             ancla_parrafo: false,
             espacio_antes_pt: 0.0,
+            texto_dentro: Vec::new(),
         },
         y0,
     )
@@ -5932,6 +5933,15 @@ pub fn reconstruir(
                 doc.margenes,
             );
         }
+        // (v0.60, R12) Texto dentro de una forma: los párrafos cuyos
+        // fragmentos caen enteramente dentro de una forma en línea
+        // (elipse, rectángulo o triángulo) se emiten dentro de la
+        // forma, no como párrafos sueltos bajo ella. Va antes del
+        // espaciado, para que el hueco se recalcule sin esos
+        // párrafos (el hueco pasa a ser forma → siguiente bloque).
+        if config.modo == ModoSalida::Fiel {
+            recoger_texto_en_formas(&mut bloques_pagina, &pagina.fragmentos);
+        }
         // (v0.39) Pies partidos por etiquetas o por un cambio de
         // sección: se unen en un solo párrafo antes de que
         // unir_figura_con_pie ponga el keepNext en la imagen (que
@@ -7248,6 +7258,7 @@ mod pruebas_pagina_capitulo {
                     rect_original: None,
                     polilineas: vec![],
                     espacio_antes_pt: 0.0,
+                    texto_dentro: Vec::new(),
                 },
                 -5.2,
             ),
@@ -7347,6 +7358,7 @@ mod pruebas_pagina_capitulo {
                 rect_original: None,
                 polilineas: vec![],
                 espacio_antes_pt: 0.0,
+                texto_dentro: Vec::new(),
             },
             -5.2,
         )
@@ -8793,6 +8805,93 @@ mod pruebas_marco_imagen {
         let mut reporte = ReporteReconstruccion::default();
         let b = bloque_dibujo(&dib, false, false, &[], 612.0, 0.0, &[], f32::INFINITY, &mut doc, &mut reporte, &Config::default());
         assert!(b.is_some(), "un marco sin foto es contenido propio");
+    }
+
+    #[test]
+    fn panel_corto_con_relleno_y_texto_es_fondo() {
+        // (v0.60, R11) Panel corto del doc 2: rectángulo 482×46 pt,
+        // relleno DDEBF7, sin trazo propio (el BOX son 4 trazos
+        // sueltos), texto dentro. Antes pedía >60 pt de alto y salía
+        // en línea con detras inerte; ahora es fondo anclado a su
+        // párrafo portador y detrás del texto.
+        let dib = rectangulo(56.7, 200.0, 481.9, 46.0, false, Some((0xDD, 0xEB, 0xF7)));
+        let mut f = fragmento_en(70.0, 220.0, "Resumen del mes: las ventas crecieron 12%.");
+        f.tamano = 11.0;
+        f.ancho = 400.0;
+        let mut doc = DocumentoSalida::default();
+        let mut reporte = ReporteReconstruccion::default();
+        let b = bloque_dibujo(&dib, false, false, &[], 595.28, 0.0, &[f], f32::INFINITY, &mut doc, &mut reporte, &Config::default());
+        match b {
+            Some(Bloque::Forma {
+                anclado,
+                detras,
+                ancla_parrafo,
+                ..
+            }) => {
+                assert!(
+                    anclado && detras && ancla_parrafo,
+                    "el panel corto es fondo anclado detrás"
+                );
+            }
+            otro => panic!("el panel corto debe emitirse como forma, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn panel_corto_estrecho_no_es_fondo() {
+        // (v0.60, R11) Negativo: mismo panel corto pero estrecho
+        // (200 pt < 0,6×595,28): no es fondo de su texto, queda en
+        // línea como antes.
+        let dib = rectangulo(56.7, 200.0, 200.0, 46.0, false, Some((0xDD, 0xEB, 0xF7)));
+        let mut f = fragmento_en(70.0, 220.0, "Resumen del mes: las ventas crecieron 12%.");
+        f.tamano = 11.0;
+        f.ancho = 150.0;
+        let mut doc = DocumentoSalida::default();
+        let mut reporte = ReporteReconstruccion::default();
+        let b = bloque_dibujo(&dib, false, false, &[], 595.28, 0.0, &[f], f32::INFINITY, &mut doc, &mut reporte, &Config::default());
+        match b {
+            Some(Bloque::Forma {
+                anclado,
+                ancla_parrafo,
+                ..
+            }) => {
+                assert!(
+                    !anclado && !ancla_parrafo,
+                    "el panel corto estrecho no se ancla como fondo"
+                );
+            }
+            otro => panic!("el panel corto debe emitirse como forma, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn panel_corto_blanco_o_vacio_no_es_fondo() {
+        // (v0.60, R11) Negativos: relleno blanco, o sin contenido
+        // dentro, no abren la vía del panel corto. El panel blanco
+        // va con pagina_con_fondo=true: sobre página blanca y sin
+        // trazo la regla v0.21 lo descarta por invisible, y aquí lo
+        // que se comprueba es el gate de R11, no ese descarte.
+        let mut doc = DocumentoSalida::default();
+        let mut reporte = ReporteReconstruccion::default();
+        let dib_blanco = rectangulo(56.7, 200.0, 481.9, 46.0, false, Some((255, 255, 255)));
+        let mut f = fragmento_en(70.0, 220.0, "Texto dentro del panel blanco.");
+        f.tamano = 11.0;
+        f.ancho = 200.0;
+        let b = bloque_dibujo(&dib_blanco, false, true, &[], 595.28, 0.0, &[f], f32::INFINITY, &mut doc, &mut reporte, &Config::default());
+        match b {
+            Some(Bloque::Forma { anclado, .. }) => {
+                assert!(!anclado, "el panel corto blanco no se ancla como fondo");
+            }
+            otro => panic!("el panel blanco debe emitirse como forma, hay {:?}", otro),
+        }
+        let dib_vacio = rectangulo(56.7, 200.0, 481.9, 46.0, false, Some((0xDD, 0xEB, 0xF7)));
+        let b = bloque_dibujo(&dib_vacio, false, false, &[], 595.28, 0.0, &[], f32::INFINITY, &mut doc, &mut reporte, &Config::default());
+        match b {
+            Some(Bloque::Forma { anclado, .. }) => {
+                assert!(!anclado, "el panel corto vacío no se ancla como fondo");
+            }
+            otro => panic!("el panel vacío debe emitirse como forma, hay {:?}", otro),
+        }
     }
 
     #[test]
@@ -12814,6 +12913,7 @@ mod pruebas_pie_columna {
                     rect_original: None,
                     polilineas: vec![],
                     espacio_antes_pt: 0.0,
+                    texto_dentro: Vec::new(),
                 },
                 73.6,
             ),
@@ -12884,6 +12984,7 @@ mod pruebas_pie_columna {
                     rect_original: Some((0.0, 73.6, 205.9, 548.8)),
                     polilineas: vec![],
                     espacio_antes_pt: 0.0,
+                    texto_dentro: Vec::new(),
                 },
                 180.0,
             ),
@@ -13065,6 +13166,7 @@ mod pruebas_anclas {
                 rect_original: None,
                 polilineas: vec![],
                 espacio_antes_pt: 0.0,
+                texto_dentro: Vec::new(),
             },
             -5.2,
         )
@@ -13717,6 +13819,7 @@ mod pruebas_anclas {
                 rect_original: pintado,
                 polilineas: vec![],
                 espacio_antes_pt: 0.0,
+                texto_dentro: Vec::new(),
             },
             y,
         )
@@ -14242,6 +14345,7 @@ mod pruebas_anclas {
                     rect_original: None,
                     polilineas: vec![],
                     espacio_antes_pt: 0.0,
+                    texto_dentro: Vec::new(),
                 },
                 100.0,
             ),
@@ -14324,6 +14428,7 @@ mod pruebas_anclas {
                 rect_original: None,
                 polilineas: vec![],
                 espacio_antes_pt: 0.0,
+                texto_dentro: Vec::new(),
             },
             lista_y,
         )

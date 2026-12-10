@@ -28,12 +28,14 @@ pub enum Estilo {
 pub struct Lista {
     pub num_id: u32,
     pub nivel: u32,
-    /// Valor del primer marcador de la lista (v0.18): Word continúa
-    /// la numeración entre numId que comparten abstractNum, así que
-    /// cada lista nueva lleva su inicio como startOverride. Solo el
-    /// primer ítem de la lista lo trae (None en los demás y en las
-    /// viñetas).
-    pub inicio: Option<u32>,
+    /// Primer valor visto en cada nivel del grupo (v0.60, R13):
+    /// Word continúa la numeración entre numId que comparten
+    /// abstractNum, así que cada nivel cuyo primer valor no es 1
+    /// lleva su inicio como startOverride (un lvlOverride por
+    /// nivel). Solo el primer ítem de cada nivel lo trae (None en
+    /// los demás y en las viñetas). Antes era un solo Option<u32>
+    /// para el nivel 0 (v0.18).
+    pub inicios: [Option<u32>; 3],
 }
 
 /// Fusión vertical de celda.
@@ -534,6 +536,13 @@ pub enum Bloque {
         /// post-pase de huecos alrededor de imágenes; 0.0 = no
         /// medido.
         espacio_antes_pt: f32,
+        /// Texto dentro de la forma (v0.60, R12): párrafos del flujo
+        /// cuyos fragmentos caen enteramente dentro de la forma
+        /// (elipse, rectángulo o triángulo en línea) y que el pase
+        /// recoger_texto_en_formas movió aquí. Se emite dentro de
+        /// la forma (wps:txbxContent), no como párrafos sueltos.
+        /// Vacío = la forma no contiene texto.
+        texto_dentro: Vec<ParrafoTexto>,
     },
     /// Cuadro de texto real de Word (v0.11): el texto de un rectángulo
     /// dibujado del PDF (o de una anotación /FreeText) va dentro de un

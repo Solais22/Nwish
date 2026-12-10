@@ -3,7 +3,7 @@
 //! Código movido sin cambios desde src/reconstruccion.rs; solo
 //! cambia la visibilidad a `pub(crate)` y los imports.
 
-use crate::documento_logico::{Bloque, ElementoFila, Estilo};
+use crate::documento_logico::{Bloque, ElementoFila, Estilo, ParrafoTexto};
 use crate::pdf_entrada::{Fragmento, ImagenExtraida};
 use crate::reconstruccion_listas::fila_con_huecos;
 
@@ -642,6 +642,319 @@ pub(crate) fn cajas_fondos_anclados(bloques: &[(Bloque, f32)]) -> Vec<(f32, f32,
 /// docx mínimo (dy=-100 dibuja el rectángulo 100 pt por encima de
 /// su portador, detrás del texto) y el escritor lo emite tal cual
 /// (no lo topa a 0 cuando `ancla_parrafo` es true).
+/// Palabras de un texto, con las partidas por guión pegadas: una
+/// palabra que termina en '-' se une a la siguiente sin espacio (el
+/// párrafo ya trae la palabra unida; el fragmento aún trae el guión
+/// al final del renglón).
+fn palabras_pegadas(texto: &str) -> Vec<String> {
+    let mut palabras: Vec<String> = Vec::new();
+    let mut pega = String::new();
+    for p in texto.split_whitespace() {
+        if let Some(sin_guion) = p.strip_suffix('-') {
+            pega.push_str(sin_guion);
+        } else if !pega.is_empty() {
+            pega.push_str(p);
+            palabras.push(std::mem::take(&mut pega));
+        } else {
+            palabras.push(p.to_string());
+        }
+    }
+    if !pega.is_empty() {
+        palabras.push(pega);
+    }
+    palabras
+}
+
+/// Fragmentos del PDF que forman un párrafo: los de sus baselines
+/// (primera base, paso medido, última base) cuyo texto, en orden de
+/// x, reproduce las palabras del párrafo. Sin coincidencia exacta
+/// de palabras no se devuelve nada: un fragmento de otra columna a
+/// la misma altura no se cuela. Solo texto horizontal.
+fn fragmentos_de_parrafo<'a>(
+    texto_parrafo: &str,
+    y_inicio: f32,
+    fin: (f32, f32),
+    paso_linea_pt: f32,
+    fragmentos: &'a [Fragmento],
+) -> Option<Vec<&'a Fragmento>> {
+    if fin.0 <= 0.0 {
+        return None;
+    }
+    let palabras = palabras_pegadas(texto_parrafo);
+    if palabras.is_empty() {
+        return None;
+    }
+    let mut bases: Vec<f32> = vec![y_inicio];
+    if paso_linea_pt > 0.0 {
+        let mut b = y_inicio + paso_linea_pt;
+        while b < fin.0 - 0.5 {
+            bases.push(b);
+            b += paso_linea_pt;
+        }
+        if (fin.0 - y_inicio).abs() > 0.5 {
+            bases.push(fin.0);
+        }
+    }
+    let mut hallados: Vec<&Fragmento> = Vec::new();
+    for base in bases {
+        let mut linea: Vec<&Fragmento> = fragmentos
+            .iter()
+            .filter(|f| {
+                !f.texto.trim().is_empty()
+                    && f.angulo == 0.0
+                    && !f.vertical
+                    && (f.y - base).abs() <= 1.0
+            })
+            .collect();
+        linea.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        if linea.is_empty() {
+            return None;
+        }
+        hallados.extend(linea);
+    }
+    let texto_frags: String = hallados
+        .iter()
+        .map(|f| f.texto.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if palabras_pegadas(&texto_frags) == palabras {
+        Some(hallados)
+    } else {
+        None
+    }
+}
+
+/// ¿Caen todos los centros de `fragmentos` dentro de la forma (caja
+/// x_pt/y_pt/ancho_pt/alto_pt, y hacia abajo)? Rectángulo: dentro de
+/// la caja. Elipse: la caja ES la elipse. Triángulo: test
+/// baricéntrico con los vértices de la primera polilínea (en
+/// coordenadas locales a la caja). Una línea no tiene interior.
+fn centros_dentro_de_forma(
+    forma: crate::pdf_entrada::FormaNativa,
+    x_pt: f32,
+    y_pt: f32,
+    ancho_pt: f32,
+    alto_pt: f32,
+    polilineas: &[Vec<(f32, f32)>],
+    fragmentos: &[&Fragmento],
+) -> bool {
+    use crate::pdf_entrada::FormaNativa;
+    if fragmentos.is_empty() {
+        return false;
+    }
+    let dentro = |cx: f32, cy: f32| -> bool {
+        match forma {
+            FormaNativa::Rectangulo => {
+                cx >= x_pt
+                    && cx <= x_pt + ancho_pt
+                    && cy >= y_pt
+                    && cy <= y_pt + alto_pt
+            }
+            FormaNativa::Elipse => {
+                if ancho_pt <= 0.0 || alto_pt <= 0.0 {
+                    return false;
+                }
+                let ex = x_pt + ancho_pt / 2.0;
+                let ey = y_pt + alto_pt / 2.0;
+                let rx = ancho_pt / 2.0;
+                let ry = alto_pt / 2.0;
+                ((cx - ex) / rx).powi(2) + ((cy - ey) / ry).powi(2) <= 1.0
+            }
+            FormaNativa::Triangulo => {
+                let Some(pts) = polilineas.first() else {
+                    return false;
+                };
+                if pts.len() < 3 {
+                    return false;
+                }
+                let v = [
+                    (x_pt + pts[0].0, y_pt + pts[0].1),
+                    (x_pt + pts[1].0, y_pt + pts[1].1),
+                    (x_pt + pts[2].0, y_pt + pts[2].1),
+                ];
+                let signo = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
+                    (a.0 - c.0) * (b.1 - c.1) - (b.0 - c.0) * (a.1 - c.1)
+                };
+                let d1 = signo((cx, cy), v[0], v[1]);
+                let d2 = signo((cx, cy), v[1], v[2]);
+                let d3 = signo((cx, cy), v[2], v[0]);
+                let neg = d1 < -0.01 || d2 < -0.01 || d3 < -0.01;
+                let pos = d1 > 0.01 || d2 > 0.01 || d3 > 0.01;
+                !(neg && pos)
+            }
+            FormaNativa::Linea => false,
+        }
+    };
+    fragmentos.iter().all(|f| {
+        let cx = f.x + f.ancho / 2.0;
+        let cy = f.y - f.tamano / 2.0;
+        dentro(cx, cy)
+    })
+}
+
+/// Texto dentro de una forma (v0.60, R12): una forma en línea con
+/// fragmentos de texto cuyo centro cae dentro de ella debe emitir
+/// esos fragmentos dentro de la forma (txbxContent), porque en el
+/// PDF el texto está dentro por geometría y en el DOCX esa relación
+/// no se conserva en ningún otro sitio. Solo modo fiel. Para cada
+/// forma en línea que no sea fondo (anclado==false &&
+/// detras==false) y cada párrafo posterior, se recuperan sus
+/// fragmentos del PDF (por baselines + texto) y, si TODOS sus
+/// centros caen dentro de la forma, el párrafo se mueve a
+/// `texto_dentro` de la forma y se elimina del flujo. Si solo parte
+/// cae dentro, o es pie de figura, o es un título por rol de
+/// estructura, se deja (límite declarado, no se mueven parciales).
+/// Un título por tamaño (sin rol) sí se mueve: el rótulo de una
+/// elipse es texto de la forma aunque salga como Heading por su
+/// tamaño y su negrita — pero solo si comparte la alineación del
+/// texto ya recogido en la forma (mismo borde izquierdo, mismo
+/// centro o mismo borde derecho, ±10 pt): un título de sección que
+/// solapa la curva de una elipse grande por debajo (doc 2, «Ventas
+/// por región» bajo la elipse) no comparte alineación con los dos
+/// rótulos centrados y se queda en el flujo. Si el título es lo
+/// primero que recoge la forma, entra sin contraste (límite
+/// declarado: un título de flujo que solapara la forma antes que su
+/// propio texto se lo tragaría). Devuelve cuántos párrafos se
+/// recogieron.
+pub(crate) fn recoger_texto_en_formas(
+    bloques: &mut Vec<(Bloque, f32)>,
+    fragmentos: &[Fragmento],
+) -> usize {
+    let mut movimientos: Vec<(usize, usize, ParrafoTexto)> = Vec::new();
+    let mut reclamados: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for i in 0..bloques.len() {
+        let (forma, x_pt, y_pt, ancho_pt, alto_pt, polilineas) = match &bloques[i].0 {
+            Bloque::Forma {
+                forma,
+                x_pt,
+                y_pt,
+                ancho_pt,
+                alto_pt,
+                polilineas,
+                anclado: false,
+                detras: false,
+                ..
+            } => (
+                *forma,
+                *x_pt,
+                *y_pt,
+                *ancho_pt,
+                *alto_pt,
+                polilineas.clone(),
+            ),
+            _ => continue,
+        };
+        // Vanos (x0, x1) del texto ya recogido en esta forma: el
+        // texto de una forma es un solo bloque con una alineación;
+        // un título que no la comparte es texto de flujo que la
+        // solapa, no texto de la forma (ver el comentario de la fn).
+        let mut recogidos: Vec<(f32, f32)> = Vec::new();
+        for j in (i + 1)..bloques.len() {
+            if reclamados.contains(&j) {
+                continue;
+            }
+            let (corridas, estilo, lista, centrado, titulo_por_rol, fin, paso_linea_pt) =
+                match &bloques[j].0 {
+                    Bloque::Parrafo {
+                        corridas,
+                        estilo,
+                        lista,
+                        centrado,
+                        titulo_por_rol,
+                        fin,
+                        paso_linea_pt,
+                        ..
+                    } => (
+                        corridas,
+                        *estilo,
+                        *lista,
+                        *centrado,
+                        *titulo_por_rol,
+                        *fin,
+                        *paso_linea_pt,
+                    ),
+                    _ => continue,
+                };
+            if es_pie_figura(&bloques[j].0) || titulo_por_rol {
+                continue;
+            }
+            let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+            let Some(frags) = fragmentos_de_parrafo(
+                &texto,
+                bloques[j].1,
+                fin,
+                paso_linea_pt,
+                fragmentos,
+            ) else {
+                continue;
+            };
+            if !centros_dentro_de_forma(
+                forma,
+                x_pt,
+                y_pt,
+                ancho_pt,
+                alto_pt,
+                &polilineas,
+                &frags,
+            ) {
+                continue;
+            }
+            // (v0.60, R12) Un título por tamaño solo entra si
+            // comparte la alineación del texto ya recogido en la
+            // forma (mismo borde izquierdo, centro o borde derecho,
+            // ±10 pt); si la forma aún no recogió nada, entra.
+            let x0 = frags.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
+            let x1 = frags
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if matches!(
+                estilo,
+                Estilo::Titulo1 | Estilo::Titulo2 | Estilo::Titulo3
+            ) && !recogidos.is_empty()
+            {
+                let centro = (x0 + x1) / 2.0;
+                let comparte = recogidos.iter().any(|(c0, c1)| {
+                    (x0 - c0).abs() <= 10.0
+                        || (centro - (c0 + c1) / 2.0).abs() <= 10.0
+                        || (x1 - c1).abs() <= 10.0
+                });
+                if !comparte {
+                    continue;
+                }
+            }
+            recogidos.push((x0, x1));
+            movimientos.push((
+                i,
+                j,
+                ParrafoTexto {
+                    corridas: corridas.clone(),
+                    estilo,
+                    lista,
+                    centrado,
+                },
+            ));
+            reclamados.insert(j);
+        }
+    }
+    if movimientos.is_empty() {
+        return 0;
+    }
+    let n = movimientos.len();
+    for (i, _, par) in &movimientos {
+        if let Bloque::Forma { texto_dentro, .. } = &mut bloques[*i].0 {
+            texto_dentro.push(par.clone());
+        }
+    }
+    let mut a_borrar: Vec<usize> = movimientos.iter().map(|(_, j, _)| *j).collect();
+    a_borrar.sort_unstable();
+    a_borrar.dedup();
+    for j in a_borrar.into_iter().rev() {
+        bloques.remove(j);
+    }
+    n
+}
+
 pub(crate) fn anclar_a_parrafo(
     bloques: &mut Vec<(Bloque, f32)>,
     margenes: (f32, f32, f32, f32),
@@ -2526,15 +2839,23 @@ pub(crate) fn fusionar_forma_en_banda(
             color_relleno,
             con_trazo,
             polilineas,
+            texto_dentro,
             ..
-        } => (
-            *forma,
-            *grosor_pt,
-            *color_trazo,
-            *color_relleno,
-            *con_trazo,
-            polilineas,
-        ),
+        } => {
+            // (v0.60, R12) Una forma con texto dentro no se fusiona
+            // en la banda: ElementoFila no lleva texto y se perdería.
+            if !texto_dentro.is_empty() {
+                return false;
+            }
+            (
+                *forma,
+                *grosor_pt,
+                *color_trazo,
+                *color_relleno,
+                *con_trazo,
+                polilineas,
+            )
+        }
         _ => return false,
     };
     for (y0, lista) in bandas {
@@ -3122,6 +3443,7 @@ mod pruebas_fondos_pie_w4 {
                 rect_original: None,
                 polilineas: vec![],
                 espacio_antes_pt: 0.0,
+                texto_dentro: Vec::new(),
             },
             y,
         )
@@ -3263,5 +3585,324 @@ mod pruebas_fondos_pie_w4 {
         assert!((dy - 7.84).abs() < 0.01, "dy={}", dy);
         let (_, dy2, _) = dy_reanclado(8.0);
         assert!((dy2 - 6.76).abs() < 0.01, "dy={}", dy2);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_texto_en_formas {
+    use super::*;
+    use crate::lineas::{Corrida, VertAlign};
+    use crate::pdf_entrada::FormaNativa;
+
+    fn frag(texto: &str, x: f32, y: f32, tamano: f32, ancho: f32) -> Fragmento {
+        Fragmento {
+            texto: texto.to_string(),
+            x,
+            y,
+            tamano,
+            negrita: false,
+            cursiva: false,
+            ancho,
+            color: None,
+            fuente: String::new(),
+            enlace: None,
+            enlace_interno: None,
+            angulo: 0.0,
+            vertical: false,
+            nota_pie: None,
+            subrayado: false,
+            tachado: false,
+            orden: 0,
+            desplazamiento: 0.0,
+            resaltado: None,
+            mcid: None,
+            orden_estructura: None,
+            rol_estructura: None,
+            lang: None,
+            campo_formulario: None,
+            de_ocr: false,
+        }
+    }
+
+    fn corrida(texto: &str, tamano: f32) -> Corrida {
+        Corrida {
+            texto: texto.to_string(),
+            negrita: false,
+            cursiva: false,
+            subrayado: false,
+            tachado: false,
+            vert_align: VertAlign::Ninguno,
+            resaltado: None,
+            tamano,
+            fuente: String::new(),
+            color: None,
+            enlace: None,
+            enlace_interno: None,
+            nota_pie: None,
+            campo_formulario: None,
+            lang: None,
+        }
+    }
+
+    fn parrafo(texto: &str, y: f32, tam: f32) -> (Bloque, f32) {
+        parrafo_estilo(texto, y, tam, Estilo::Normal)
+    }
+
+    fn parrafo_estilo(texto: &str, y: f32, tam: f32, estilo: Estilo) -> (Bloque, f32) {
+        (
+            Bloque::Parrafo {
+                corridas: vec![corrida(texto, tam)],
+                estilo,
+                lista: None,
+                espacio_antes_pt: 0.0,
+                espacio_despues_pt: 0.0,
+                centrado: false,
+                sangria_derecha_pt: None,
+                alineacion_derecha: false,
+                sombreado: None,
+                capitular: None,
+                sangria_izquierda_pt: None,
+                keep_next: false,
+                titulo_por_rol: false,
+                linea_exacta_panel: false,
+                fin: (y, tam),
+                paso_linea_pt: 0.0,
+                borde_inferior: false,
+            },
+            y,
+        )
+    }
+
+    fn forma(
+        forma: FormaNativa,
+        x: f32,
+        y: f32,
+        ancho: f32,
+        alto: f32,
+        anclado: bool,
+        detras: bool,
+        polilineas: Vec<Vec<(f32, f32)>>,
+    ) -> (Bloque, f32) {
+        (
+            Bloque::Forma {
+                forma,
+                x_pt: x,
+                y_pt: y,
+                ancho_pt: ancho,
+                alto_pt: alto,
+                grosor_pt: 1.0,
+                color_trazo: (0, 0, 0),
+                color_relleno: Some((255, 242, 204)),
+                con_trazo: true,
+                anclado,
+                detras,
+                ancla_parrafo: false,
+                rect_original: None,
+                polilineas,
+                espacio_antes_pt: 0.0,
+                texto_dentro: Vec::new(),
+            },
+            y,
+        )
+    }
+
+    fn textos_en(b: &Bloque) -> Vec<String> {
+        match b {
+            Bloque::Forma { texto_dentro, .. } => texto_dentro
+                .iter()
+                .map(|p| p.corridas.iter().map(|c| c.texto.as_str()).collect())
+                .collect(),
+            _ => panic!("se esperaba una Forma"),
+        }
+    }
+
+    #[test]
+    fn elipse_doc2_mueve_sus_dos_textos() {
+        // (v0.60, R12) Elipse 312×99 en (150, 320) con sus dos líneas
+        // centradas dentro: ambas se mueven a texto_dentro.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(FormaNativa::Elipse, 150.0, 320.0, 312.0, 99.0, false, false, vec![]),
+            parrafo("¡Meta del mes superada!", 360.0, 13.0),
+            parrafo("112% del objetivo", 385.0, 11.0),
+            parrafo("Ventas por región", 470.0, 13.0),
+        ];
+        let fragmentos = vec![
+            frag("¡Meta del mes superada!", 210.0, 360.0, 13.0, 180.0),
+            frag("112% del objetivo", 250.0, 385.0, 11.0, 110.0),
+            frag("Ventas por región", 36.0, 470.0, 13.0, 120.0),
+        ];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 2);
+        assert_eq!(bloques.len(), 2, "quedan la elipse y el título siguiente");
+        assert_eq!(
+            textos_en(&bloques[0].0),
+            vec![
+                "¡Meta del mes superada!".to_string(),
+                "112% del objetivo".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn titulo_de_seccion_que_solapa_la_elipse_no_se_mueve() {
+        // (v0.60, R12) Geometría real del doc 2: elipse de 623,6×
+        // 198,4 pt con centro (76,9; 306,5), sus dos rótulos
+        // centrados en x≈232 y el título «Ventas por región» a
+        // x=62,7 con centro 120,2: sus centros caen dentro de la
+        // curva (0,26 ≤ 1) pero no comparte alineación con los
+        // rótulos, así que se queda en el flujo.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(
+                FormaNativa::Elipse,
+                -234.9,
+                207.3,
+                623.6,
+                198.4,
+                false,
+                false,
+                vec![],
+            ),
+            parrafo_estilo("¡Meta del mes superada!", 241.4, 13.0, Estilo::Titulo2),
+            parrafo("112% del objetivo", 275.4, 11.0),
+            parrafo_estilo("Ventas por región", 362.1, 13.0, Estilo::Titulo2),
+        ];
+        let fragmentos = vec![
+            frag("¡Meta del mes superada!", 156.9, 241.4, 13.0, 150.0),
+            frag("112% del objetivo", 189.4, 275.4, 11.0, 85.0),
+            frag("Ventas por región", 62.7, 362.1, 13.0, 115.0),
+        ];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 2);
+        assert_eq!(bloques.len(), 2, "quedan la elipse y el título");
+        assert_eq!(
+            textos_en(&bloques[0].0),
+            vec![
+                "¡Meta del mes superada!".to_string(),
+                "112% del objetivo".to_string()
+            ]
+        );
+        if let Bloque::Parrafo { corridas, .. } = &bloques[1].0 {
+            let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+            assert_eq!(texto, "Ventas por región");
+        } else {
+            panic!("el segundo bloque debe ser el título en el flujo");
+        }
+    }
+
+    #[test]
+    fn rectangulo_mueve_texto_dentro() {
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(FormaNativa::Rectangulo, 100.0, 100.0, 200.0, 60.0, false, false, vec![]),
+            parrafo("Nota dentro", 130.0, 10.0),
+            parrafo("Fuera del rectángulo", 200.0, 10.0),
+        ];
+        let fragmentos = vec![
+            frag("Nota dentro", 120.0, 130.0, 10.0, 80.0),
+            frag("Fuera del rectángulo", 100.0, 200.0, 10.0, 120.0),
+        ];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 1);
+        assert_eq!(bloques.len(), 2);
+        assert_eq!(textos_en(&bloques[0].0), vec!["Nota dentro".to_string()]);
+    }
+
+    #[test]
+    fn triangulo_centro_dentro_borde_fuera() {
+        // Triángulo con vértice arriba al centro y base abajo:
+        // (200,100), (300,200), (100,200). Centro (200,170) dentro,
+        // (120,120) fuera (a esa altura el borde izquierdo está en
+        // x=180).
+        let puntos = vec![vec![(100.0, 0.0), (200.0, 100.0), (0.0, 100.0)]];
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(
+                FormaNativa::Triangulo,
+                100.0,
+                100.0,
+                200.0,
+                100.0,
+                false,
+                false,
+                puntos.clone(),
+            ),
+            parrafo("Centro", 175.0, 10.0),
+            parrafo("Esquina", 120.0, 10.0),
+        ];
+        let fragmentos = vec![
+            frag("Centro", 180.0, 175.0, 10.0, 40.0),
+            frag("Esquina", 110.0, 120.0, 10.0, 40.0),
+        ];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 1);
+        assert_eq!(textos_en(&bloques[0].0), vec!["Centro".to_string()]);
+        assert_eq!(bloques.len(), 2, "«Esquina» queda en el flujo");
+    }
+
+    #[test]
+    fn solo_parte_dentro_no_se_mueve() {
+        // La segunda línea de la elipse está fuera de ella: solo la
+        // primera se mueve, la segunda queda en el flujo.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(FormaNativa::Elipse, 150.0, 320.0, 312.0, 99.0, false, false, vec![]),
+            parrafo("¡Meta del mes superada!", 360.0, 13.0),
+            parrafo("112% del objetivo", 385.0, 11.0),
+        ];
+        let fragmentos = vec![
+            frag("¡Meta del mes superada!", 210.0, 360.0, 13.0, 180.0),
+            frag("112% del objetivo", 500.0, 385.0, 11.0, 110.0),
+        ];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 1);
+        assert_eq!(bloques.len(), 2);
+        assert_eq!(
+            textos_en(&bloques[0].0),
+            vec!["¡Meta del mes superada!".to_string()]
+        );
+    }
+
+    #[test]
+    fn pie_de_figura_dentro_no_se_mueve() {
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(FormaNativa::Rectangulo, 100.0, 100.0, 200.0, 60.0, false, false, vec![]),
+            parrafo("Figura 1. Texto dentro", 130.0, 10.0),
+        ];
+        let fragmentos = vec![frag("Figura 1. Texto dentro", 120.0, 130.0, 10.0, 140.0)];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 0);
+        assert_eq!(bloques.len(), 2);
+    }
+
+    #[test]
+    fn titulo_por_rol_dentro_no_se_mueve() {
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(FormaNativa::Rectangulo, 100.0, 100.0, 200.0, 60.0, false, false, vec![]),
+            parrafo("Título dentro", 130.0, 10.0),
+        ];
+        if let Bloque::Parrafo {
+            titulo_por_rol, ..
+        } = &mut bloques[1].0
+        {
+            *titulo_por_rol = true;
+        }
+        let fragmentos = vec![frag("Título dentro", 120.0, 130.0, 10.0, 100.0)];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 0);
+        assert_eq!(bloques.len(), 2);
+    }
+
+    #[test]
+    fn fondo_ya_anclado_no_recoge_texto() {
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(FormaNativa::Rectangulo, 100.0, 100.0, 200.0, 60.0, true, true, vec![]),
+            parrafo("Texto del fondo", 130.0, 10.0),
+        ];
+        let fragmentos = vec![frag("Texto del fondo", 120.0, 130.0, 10.0, 100.0)];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 0);
+        assert_eq!(bloques.len(), 2);
+    }
+
+    #[test]
+    fn fragmentos_que_no_coinciden_no_mueven() {
+        // El párrafo dice otra cosa que los fragmentos de esa zona:
+        // es texto de otra columna, no se mueve.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(FormaNativa::Rectangulo, 100.0, 100.0, 200.0, 60.0, false, false, vec![]),
+            parrafo("Otro texto", 130.0, 10.0),
+        ];
+        let fragmentos = vec![frag("Texto dentro", 120.0, 130.0, 10.0, 100.0)];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 0);
+        assert_eq!(bloques.len(), 2);
     }
 }

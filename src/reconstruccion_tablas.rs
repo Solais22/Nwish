@@ -3035,45 +3035,56 @@ pub(crate) fn bloque_dibujo(
             // rectángulos altos con contenido dentro: una tarjeta
             // ceñida a su texto, una banda y un panel a sangre no
             // se tocan.
+            // (v0.60, R11) Panel corto con borde como fondo: el
+            // umbral de 60 pt se escribió para paneles altos y deja
+            // fuera los paneles cortos de una o dos líneas (el del
+            // doc 2 mide 46,0 pt). Un rectángulo ancho con relleno
+            // de color (no blanco) y contenido dentro es el fondo
+            // de ese texto aunque mida menos de 60 pt de alto.
+            // Tramo vertical medido del contenido dentro del
+            // rectángulo (texto por su centro, figuras por su
+            // centro): arriba = base menos ascendente, abajo =
+            // base más descendente. Misma prueba de centro que
+            // es_tarjeta_blanca y tiene_texto_dentro.
+            let mut sup = f32::INFINITY;
+            let mut inf = f32::NEG_INFINITY;
+            let mut n_contenido = 0usize;
+            for f in fragmentos {
+                if f.texto.trim().is_empty() {
+                    continue;
+                }
+                let cx = f.x + f.ancho / 2.0;
+                let cy = f.y - f.tamano / 2.0;
+                if cx >= px0 && cx <= px1 && cy >= py0 && cy <= py1 {
+                    sup = sup.min(f.y - f.tamano);
+                    inf = inf.max(f.y + 0.3 * f.tamano);
+                    n_contenido += 1;
+                }
+            }
+            for img in imagenes {
+                let (ix0, iy0, ix1, iy1) = rect_pintado_imagen(img);
+                let cx = (ix0 + ix1) / 2.0;
+                let cy = (iy0 + iy1) / 2.0;
+                if cx >= px0 && cx <= px1 && cy >= py0 && cy <= py1 {
+                    sup = sup.min(iy0);
+                    inf = inf.max(iy1);
+                    n_contenido += 1;
+                }
+            }
             let mut anclar_fondo = false;
             let fondo_es_relleno = dib.color_relleno.is_some();
+            let panel_corto = matches!(
+                dib.color_relleno,
+                Some((r, g, b)) if (r, g, b) != (255, 255, 255)
+            ) && n_contenido > 0
+                && (bx1 - bx0) >= 0.6 * ancho_pagina_pt;
             if forma == crate::pdf_entrada::FormaNativa::Rectangulo
                 && config.modo == ModoSalida::Fiel
                 && !diapositiva
                 && !es_banda_pagina
-                && (by1 - by0) > 60.0
+                && ((by1 - by0) > 60.0 || panel_corto)
                 && !(p_ancho >= 0.9 * ancho_pagina_pt && (by1 - by0) > 400.0)
             {
-                // Tramo vertical medido del contenido dentro del
-                // rectángulo (texto por su centro, figuras por su
-                // centro): arriba = base menos ascendente, abajo =
-                // base más descendente. Misma prueba de centro que
-                // es_tarjeta_blanca y tiene_texto_dentro.
-                let mut sup = f32::INFINITY;
-                let mut inf = f32::NEG_INFINITY;
-                let mut n_contenido = 0usize;
-                for f in fragmentos {
-                    if f.texto.trim().is_empty() {
-                        continue;
-                    }
-                    let cx = f.x + f.ancho / 2.0;
-                    let cy = f.y - f.tamano / 2.0;
-                    if cx >= px0 && cx <= px1 && cy >= py0 && cy <= py1 {
-                        sup = sup.min(f.y - f.tamano);
-                        inf = inf.max(f.y + 0.3 * f.tamano);
-                        n_contenido += 1;
-                    }
-                }
-                for img in imagenes {
-                    let (ix0, iy0, ix1, iy1) = rect_pintado_imagen(img);
-                    let cx = (ix0 + ix1) / 2.0;
-                    let cy = (iy0 + iy1) / 2.0;
-                    if cx >= px0 && cx <= px1 && cy >= py0 && cy <= py1 {
-                        sup = sup.min(iy0);
-                        inf = inf.max(iy1);
-                        n_contenido += 1;
-                    }
-                }
                 if n_contenido > 0 && sup.is_finite() {
                     // El fondo viaja con su contenido: su texto y
                     // sus figuras ya viven en el flujo, así que el
@@ -3111,6 +3122,7 @@ pub(crate) fn bloque_dibujo(
                 rect_original: dib.rect_original,
                 polilineas: dib.polilineas.clone(),
                 espacio_antes_pt: 0.0,
+                texto_dentro: Vec::new(),
             })
         }
         None => {

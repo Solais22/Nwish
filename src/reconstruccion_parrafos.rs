@@ -10,7 +10,7 @@ use crate::reconstruccion::canal_dos_columnas;
 use crate::reconstruccion_figuras::alineacion_imagen;
 use crate::config::Config;
 use crate::reconstruccion_listas::{
-    EstadoListas, TipoLista, despues_de, marcador_de_linea,
+    EstadoListas, TipoLista, despues_de, es_item_valido, marcador_de_linea,
     partir_lineas_lista_multisegmento, quitar_marcador,
 };
 
@@ -538,7 +538,9 @@ pub(crate) fn lineas_a_parrafos(
             rotulos.push((idx_img, linea.clone()));
             continue;
         }
-        if let Some(marcador) = marcador_de_linea(linea, config) {
+        if let Some(marcador) = marcador_de_linea(linea, config)
+            .filter(|m| es_item_valido(m, linea, estado))
+        {
             // Cierra el párrafo anterior y abre un ítem de lista.
             if !actual.is_empty() {
                 // Ítem de lista -> ítem de lista: el hueco entre ambos
@@ -611,54 +613,74 @@ pub(crate) fn lineas_a_parrafos(
                 }
                 actual.clear();
             }
-            let tipo = if marcador.numerada {
-                TipoLista::Numerada
-            } else {
-                TipoLista::Vineta
-            };
-            let continua = match (estado.ultimo_tipo, tipo) {
-                (Some(TipoLista::Numerada), TipoLista::Numerada) => marcador
-                    .valor
-                    .map(|v| v == estado.ultimo_valor + 1)
-                    .unwrap_or(false),
-                (Some(TipoLista::Vineta), TipoLista::Vineta) => true,
-                _ => false,
-            };
-            if !continua {
-                estado.x_base = linea.x;
-            }
-            let num_id = if marcador.numerada {
-                if continua {
+            // (v0.60, R13) Continuidad POR NIVEL y nivel por la
+            // etiqueta: un ítem numerado continúa el grupo si su
+            // prefijo coincide con el del ítem anterior y su último
+            // componente es el anterior+1; un nivel más hondo
+            // continúa si el padre es el ítem anterior y empieza en
+            // 1. El nivel es nº componentes − 1: la sangría sola
+            // nunca crea un sub-nivel (el caso evolución, lista
+            // indentada 1.–6. de un solo nivel, sigue en ilvl 0).
+            // Las viñetas siguen como antes (nivel por sangría,
+            // numId 1).
+            let (nivel, num_id, inicios) = if marcador.numerada {
+                let c: &[u32] = &marcador.componentes;
+                let prev: &[u32] = &estado.ultimo_comp;
+                let continua = estado.ultimo_tipo == Some(TipoLista::Numerada)
+                    && !prev.is_empty()
+                    && if c.len() <= prev.len() {
+                        c[..c.len() - 1] == prev[..c.len() - 1]
+                            && c[c.len() - 1] == prev[c.len() - 1] + 1
+                    } else {
+                        c.len() == prev.len() + 1
+                            && c[..c.len() - 1] == prev[..]
+                            && c[c.len() - 1] == 1
+                    };
+                let num_id = if continua {
                     estado.siguiente_num_id - 1
                 } else {
                     let id = estado.siguiente_num_id;
                     estado.siguiente_num_id += 1;
                     id
+                };
+                if !continua {
+                    estado.primeros = [None; 3];
+                    estado.x_base = linea.x;
                 }
+                let mut inicios = [None; 3];
+                for (n, v) in c.iter().enumerate() {
+                    if estado.primeros[n].is_none() {
+                        estado.primeros[n] = Some(*v);
+                        inicios[n] = Some(*v);
+                    }
+                    estado.ultimos_nivel[n] = Some(*v);
+                }
+                for n in c.len()..3 {
+                    estado.ultimos_nivel[n] = None;
+                }
+                estado.ultimo_comp = c.to_vec();
+                estado.ultimo_tipo = Some(TipoLista::Numerada);
+                ((c.len() - 1) as u32, num_id, inicios)
             } else {
-                1
+                let continua = estado.ultimo_tipo == Some(TipoLista::Vineta);
+                if !continua {
+                    estado.x_base = linea.x;
+                }
+                estado.ultimo_tipo = Some(TipoLista::Vineta);
+                (
+                    (((linea.x - estado.x_base) / 36.0).round() as i32)
+                        .clamp(0, 8) as u32,
+                    1,
+                    [None; 3],
+                )
             };
-            if marcador.numerada {
-                estado.ultimo_valor = marcador.valor.unwrap_or(estado.ultimo_valor + 1);
-            }
-            estado.ultimo_tipo = Some(tipo);
-            let nivel = (((linea.x - estado.x_base) / 36.0).round() as i32)
-                .clamp(0, 8) as u32;
             let limpia = quitar_marcador(linea, marcador.ancho);
             actual_x_texto = limpia.x;
             y_inicio = linea.y;
-            // El primer ítem de una lista numerada nueva guarda el
-            // valor de su marcador: es el startOverride que hace que
-            // Word reinicie la numeración ahí (v0.18).
-            let inicio = if marcador.numerada && !continua {
-                marcador.valor
-            } else {
-                None
-            };
             actual_lista = Some(Lista {
                 num_id,
                 nivel,
-                inicio,
+                inicios,
             });
             actual.push(limpia);
             continue;
@@ -690,7 +712,13 @@ pub(crate) fn lineas_a_parrafos(
             let hueco = linea.y - prev.y;
             let mismo_tamano = (linea.tamano - prev.tamano).abs() <= 2.0;
             let cerca = hueco <= 1.6 * prev.tamano.max(8.0);
-            if actual_lista.is_some() {
+            // (v0.60, R10) Título suelto: no se fusiona con el
+            // cuerpo que le sigue (ver es_titulo_suelto): si es
+            // verdad, ninguna de las tres fusiones dispara y el
+            // párrafo se cierra en el camino de abajo.
+            let titulo_suelto =
+                es_titulo_suelto(&actual, linea, tam_cuerpo_pagina, config);
+            if !titulo_suelto && actual_lista.is_some() {
                 // Continuación de un ítem: mismo x de texto y cerca.
                 if mismo_tamano && cerca && (linea.x - actual_x_texto).abs() <= 10.0 {
                     if es_normal(&actual) {
@@ -702,7 +730,11 @@ pub(crate) fn lineas_a_parrafos(
                     actual.push(linea.clone());
                     continue;
                 }
-            } else if mismo_tamano && cerca && (linea.x - actual[0].x).abs() <= 10.0 {
+            } else if !titulo_suelto
+                && mismo_tamano
+                && cerca
+                && (linea.x - actual[0].x).abs() <= 10.0
+            {
                 // Muestra de paso: el hueco entre dos baselines seguidas
                 // del mismo párrafo es su interlineado real en el PDF.
                 if es_normal(&actual) {
@@ -713,7 +745,9 @@ pub(crate) fn lineas_a_parrafos(
                 }
                 actual.push(linea.clone());
                 continue;
-            } else if es_continuacion_titulo(&actual, linea, tam_cuerpo_pagina, config) {
+            } else if !titulo_suelto
+                && es_continuacion_titulo(&actual, linea, tam_cuerpo_pagina, config)
+            {
                 // (v0.43, punto 6) Continuación de un título envuelto:
                 // la línea no se une por x (título centrado: cada
                 // renglón empieza en otra x), pero es el mismo título
@@ -1304,6 +1338,42 @@ pub(crate) fn fusionar_lineas_fragmento(
 /// v0.42 (sin pérdida, solo sin fusionar). Un título real corto que
 /// sigue a otro título ('La pista' tras 'El final') empieza en
 /// mayúscula y no se une.
+/// (v0.60, R10) Título suelto: una línea (o dos, título envuelto)
+/// toda en negrita y mayor que el cuerpo no se fusiona con la línea
+/// de cuerpo que le sigue aunque el hueco y la x coincidan: el título
+/// es su propio párrafo. La entrante es cuerpo si es ≥1,5 pt menor
+/// que el título o no va en negrita; una segunda línea del título
+/// envuelto es del mismo tamaño y en negrita, y no dispara. Sin
+/// cuerpo medido (0.0) no se aplica.
+fn es_titulo_suelto(
+    actual: &[Linea],
+    linea: &Linea,
+    tam_cuerpo_pagina: f32,
+    config: &Config,
+) -> bool {
+    if actual.is_empty() || actual.len() > 2 || tam_cuerpo_pagina <= 0.0 {
+        return false;
+    }
+    let tam_max_actual = actual
+        .iter()
+        .map(|l| l.tamano)
+        .fold(0.0f32, f32::max);
+    if tam_max_actual < tam_cuerpo_pagina + 1.5 {
+        return false;
+    }
+    let todo_negrita = |l: &Linea| {
+        let cs = l.corridas(config);
+        !cs.is_empty()
+            && cs.iter()
+                .filter(|c| !c.texto.trim().is_empty())
+                .all(|c| c.negrita)
+    };
+    if !actual.iter().all(|l| todo_negrita(l)) {
+        return false;
+    }
+    tam_max_actual - linea.tamano >= 1.5 || !todo_negrita(linea)
+}
+
 fn es_continuacion_titulo(
     actual: &[Linea],
     linea: &Linea,
@@ -2643,7 +2713,20 @@ pub(crate) fn parrafo_de_lineas(
             .flat_map(|l| l.fragmentos.iter().map(|f| f.texto.as_str()))
             .collect();
         let palabras = texto.split_whitespace().count();
-        if lista.is_none()
+        // (v0.60, R10) Título numerado como ítem de lista: el
+        // marcador es puramente textual («1. ¿Qué es…?»), así que
+        // un título de una sola línea, todo en negrita, corto y
+        // ≥1,5 pt por encima del cuerpo sigue siendo título
+        // (Heading) aunque conserve su numPr. Un ítem de cuerpo
+        // (11 pt sobre cuerpo de 11) no cumple el +1,5 y no sube.
+        let lista_titulo = lista.is_some()
+            && lineas.len() == 1
+            && todo_negrita
+            && palabras <= 10
+            && palabras > 0
+            && tam_max >= tam_cuerpo_pagina + 1.5
+            && tam_cuerpo_pagina > 0.0;
+        if (lista.is_none() || lista_titulo)
             && lineas.len() <= 2
             && todo_negrita
             && palabras <= 10
@@ -3788,7 +3871,7 @@ mod tests {
             *lista = Some(Lista {
                 nivel: 0,
                 num_id: 1,
-                inicio: None,
+                inicios: [None; 3],
             });
         }
         assert_eq!(partir_capitular(b, 100.0).len(), 1);
@@ -4026,7 +4109,9 @@ mod tests {
         let lineas = vec![l1, l2];
         let mut estado = EstadoListas {
             ultimo_tipo: None,
-            ultimo_valor: 0,
+            ultimo_comp: Vec::new(),
+            ultimos_nivel: [None; 3],
+            primeros: [None; 3],
             siguiente_num_id: 2,
             x_base: 0.0,
         };
@@ -4066,6 +4151,131 @@ mod tests {
         );
     }
 
+    // ---- (v0.60, R13) Listas multinivel ----
+
+    fn lista_de(b: &Bloque) -> Option<Lista> {
+        match b {
+            Bloque::Parrafo { lista, .. } => *lista,
+            _ => None,
+        }
+    }
+
+    fn bloques_multinivel(lineas: &[Linea]) -> Vec<(Bloque, f32)> {
+        let mut estado = EstadoListas {
+            ultimo_tipo: None,
+            ultimo_comp: Vec::new(),
+            ultimos_nivel: [None; 3],
+            primeros: [None; 3],
+            siguiente_num_id: 2,
+            x_base: 0.0,
+        };
+        let mut muestras_paso = Vec::new();
+        let mut muestras_despues = Vec::new();
+        let mut muestras_despues_lista = Vec::new();
+        let mut primera_info = None;
+        lineas_a_parrafos(
+            lineas,
+            &mut estado,
+            &mut muestras_paso,
+            &mut muestras_despues,
+            &mut muestras_despues_lista,
+            &mut primera_info,
+            None,
+            306.0,
+            1.2,
+            0.0,
+            &[],
+            &[],
+            &[],
+            (53.0, 51.0, 53.0, 53.0),
+            &Config::default(),
+            10.29,
+        )
+    }
+
+    #[test]
+    fn lista_multinivel_mismo_numid_y_niveles() {
+        // (v0.60, R13) Fixture 1., 1.1, 1.2, 2., 2.1, 3. (sub-ítems
+        // a +36 pt): 6 párrafos, mismo numId, ilvl 0/1/1/0/1/0, y el
+        // primer valor de cada nivel en su primer ítem.
+        let lineas = vec![
+            linea_frag("1. Primer punto", 36.0, 100.0, 11.0, 90.0, false),
+            linea_frag("1.1. Subpunto uno", 72.0, 114.0, 11.0, 100.0, false),
+            linea_frag("1.2. Subpunto dos", 72.0, 128.0, 11.0, 100.0, false),
+            linea_frag("2. Segundo punto", 36.0, 142.0, 11.0, 90.0, false),
+            linea_frag("2.1. Subpunto", 72.0, 156.0, 11.0, 80.0, false),
+            linea_frag("3. Tercer punto", 36.0, 170.0, 11.0, 90.0, false),
+        ];
+        let bloques = bloques_multinivel(&lineas);
+        assert_eq!(bloques.len(), 6, "bloques={:?}", bloques.len());
+        let textos: Vec<String> = bloques.iter().map(|(b, _)| texto_bloque(b)).collect();
+        assert_eq!(
+            textos,
+            vec![
+                "Primer punto",
+                "Subpunto uno",
+                "Subpunto dos",
+                "Segundo punto",
+                "Subpunto",
+                "Tercer punto",
+            ]
+        );
+        let listas: Vec<Lista> = bloques
+            .iter()
+            .map(|(b, _)| lista_de(b).expect("cada ítem es lista"))
+            .collect();
+        assert!(
+            listas.iter().all(|l| l.num_id == 2),
+            "mismo numId: {:?}",
+            listas
+        );
+        let niveles: Vec<u32> = listas.iter().map(|l| l.nivel).collect();
+        assert_eq!(niveles, vec![0, 1, 1, 0, 1, 0], "niveles={:?}", niveles);
+        assert_eq!(listas[0].inicios, [Some(1), None, None]);
+        assert_eq!(listas[1].inicios, [None, Some(1), None]);
+        assert_eq!(listas[2].inicios, [None; 3]);
+    }
+
+    #[test]
+    fn subitem_huerfano_queda_como_texto() {
+        // (v0.60, R13) «2.1.» sin un «2.» previo no es sub-ítem: se
+        // deja como párrafo normal con el número como texto literal.
+        let lineas = vec![
+            linea_frag("1. Primer punto", 36.0, 100.0, 11.0, 90.0, false),
+            linea_frag("2.1. Subpunto huérfano", 72.0, 114.0, 11.0, 130.0, false),
+        ];
+        let bloques = bloques_multinivel(&lineas);
+        assert_eq!(bloques.len(), 2, "bloques={:?}", bloques.len());
+        assert!(lista_de(&bloques[0].0).is_some());
+        assert!(lista_de(&bloques[1].0).is_none(), "el huérfano no es lista");
+        assert!(texto_bloque(&bloques[1].0).starts_with("2.1."));
+    }
+
+    #[test]
+    fn simple_indentado_no_sube_de_nivel() {
+        // (v0.60, R13) El caso evolución: «3.» indentado (+36 pt)
+        // sigue en ilvl 0 con el mismo numId; antes salía ilvl 1 y
+        // Word lo mostraba como «1.». La sangría sola nunca crea
+        // un sub-nivel sin etiqueta compuesta.
+        let lineas = vec![
+            linea_frag("1. A", 36.0, 100.0, 11.0, 40.0, false),
+            linea_frag("2. B", 36.0, 114.0, 11.0, 40.0, false),
+            linea_frag("3. C", 72.0, 128.0, 11.0, 40.0, false),
+        ];
+        let bloques = bloques_multinivel(&lineas);
+        assert_eq!(bloques.len(), 3, "bloques={:?}", bloques.len());
+        let listas: Vec<Lista> = bloques
+            .iter()
+            .map(|(b, _)| lista_de(b).expect("cada ítem es lista"))
+            .collect();
+        assert!(listas.iter().all(|l| l.num_id == 2));
+        assert_eq!(
+            listas.iter().map(|l| l.nivel).collect::<Vec<_>>(),
+            vec![0, 0, 0],
+            "el indentado sigue en nivel 0"
+        );
+    }
+
     #[test]
     fn titulo_envuelto_no_se_une_si_la_continuacion_es_mayuscula() {
         // Dos títulos reales seguidos ('El final' tras 'La pista')
@@ -4074,7 +4284,9 @@ mod tests {
         let l2 = linea_frag("El final", 140.0, 114.0, 11.5, 60.0, true);
         let mut estado = EstadoListas {
             ultimo_tipo: None,
-            ultimo_valor: 0,
+            ultimo_comp: Vec::new(),
+            ultimos_nivel: [None; 3],
+            primeros: [None; 3],
             siguiente_num_id: 2,
             x_base: 0.0,
         };
@@ -4135,7 +4347,9 @@ mod tests {
         for (l1, l2, cuerpo) in casos {
             let mut estado = EstadoListas {
                 ultimo_tipo: None,
-                ultimo_valor: 0,
+                ultimo_comp: Vec::new(),
+            ultimos_nivel: [None; 3],
+            primeros: [None; 3],
                 siguiente_num_id: 2,
                 x_base: 0.0,
             };
@@ -4171,6 +4385,140 @@ mod tests {
         }
     }
 
+    /// Ejecuta lineas_a_parrafos sobre unas líneas con un cuerpo dado
+    /// (v0.60, R10): el andamiaje que repiten los tests de títulos.
+    fn bloques_r10(lineas: &[Linea], cuerpo: f32) -> Vec<(Bloque, f32)> {
+        let mut estado = EstadoListas {
+            ultimo_tipo: None,
+            ultimo_comp: Vec::new(),
+            ultimos_nivel: [None; 3],
+            primeros: [None; 3],
+            siguiente_num_id: 2,
+            x_base: 0.0,
+        };
+        let mut muestras_paso = Vec::new();
+        let mut muestras_despues = Vec::new();
+        let mut muestras_despues_lista = Vec::new();
+        let mut primera_info = None;
+        lineas_a_parrafos(
+            lineas,
+            &mut estado,
+            &mut muestras_paso,
+            &mut muestras_despues,
+            &mut muestras_despues_lista,
+            &mut primera_info,
+            None,
+            306.0,
+            1.2,
+            0.0,
+            &[],
+            &[],
+            &[],
+            (53.0, 51.0, 53.0, 53.0),
+            &Config::default(),
+            cuerpo,
+        )
+    }
+
+    fn estilo_bloque(b: &Bloque) -> Estilo {
+        match b {
+            Bloque::Parrafo { estilo, .. } => *estilo,
+            _ => Estilo::Normal,
+        }
+    }
+
+    fn es_lista_bloque(b: &Bloque) -> bool {
+        matches!(b, Bloque::Parrafo { lista: Some(_), .. })
+    }
+
+    #[test]
+    fn titulo_suelto_numerado_no_se_funde_con_el_cuerpo() {
+        // (v0.60, R10) (a) «1. ¿Qué es…?» 13 pt negrita + cuerpo
+        // 11 pt misma x, hueco 19,7 pt: antes se tragaba el título
+        // (fusión simple: hueco ≤ 1,6×13 y |11−13| ≤ 2) y salía
+        // como ítem de lista Normal. Ahora son 2 bloques y el
+        // título es ítem suelto con Heading.
+        let l1 = linea_frag("1. ¿Qué es la fotosíntesis?", 72.0, 100.0, 13.0, 200.0, true);
+        let l2 = linea_frag(
+            "La fotosíntesis es el proceso mediante el cual las plantas convierten la luz.",
+            72.0,
+            119.7,
+            11.0,
+            400.0,
+            false,
+        );
+        let bloques = bloques_r10(&[l1, l2], 11.0);
+        assert_eq!(bloques.len(), 2);
+        assert_eq!(estilo_bloque(&bloques[0].0), Estilo::Titulo2);
+        assert!(es_lista_bloque(&bloques[0].0));
+        assert_eq!(texto_bloque(&bloques[0].0), "¿Qué es la fotosíntesis?");
+        assert_eq!(estilo_bloque(&bloques[1].0), Estilo::Normal);
+    }
+
+    #[test]
+    fn titulo_suelto_sin_numero_no_se_funde_con_el_cuerpo() {
+        // (v0.60, R10) (b) «Análisis por región» 13 pt negrita +
+        // cuerpo 11 pt misma x: 2 bloques, el título Heading.
+        let l1 = linea_frag("Análisis por región", 72.0, 100.0, 13.0, 150.0, true);
+        let l2 = linea_frag(
+            "La región norte concentró el mayor crecimiento gracias a la campaña.",
+            72.0,
+            119.7,
+            11.0,
+            400.0,
+            false,
+        );
+        let bloques = bloques_r10(&[l1, l2], 11.0);
+        assert_eq!(bloques.len(), 2);
+        assert_eq!(estilo_bloque(&bloques[0].0), Estilo::Titulo2);
+        assert!(!es_lista_bloque(&bloques[0].0));
+        assert_eq!(estilo_bloque(&bloques[1].0), Estilo::Normal);
+    }
+
+    #[test]
+    fn item_de_cuerpo_en_negrita_si_se_funde_con_su_continuacion() {
+        // (v0.60, R10) (c) Negativo: ítem 11 pt negrita +
+        // continuación 11 pt regular misma x → 1 bloque Normal.
+        // El +1,5 pt sobre el cuerpo no se cumple (11 < 12,5).
+        let l1 = linea_frag("1. Primer punto del tema", 72.0, 100.0, 11.0, 180.0, true);
+        let l2 = linea_frag(
+            "continuación del mismo punto en el renglón siguiente.",
+            72.0,
+            113.2,
+            11.0,
+            400.0,
+            false,
+        );
+        let bloques = bloques_r10(&[l1, l2], 11.0);
+        assert_eq!(bloques.len(), 1);
+        assert_eq!(estilo_bloque(&bloques[0].0), Estilo::Normal);
+    }
+
+    #[test]
+    fn titulo_envuelto_en_dos_lineas_no_se_funde_con_el_cuerpo() {
+        // (v0.60, R10) (d) Negativo: título envuelto en 2 líneas
+        // negrita del mismo tamaño + cuerpo → el título es 1 bloque
+        // Heading y el cuerpo va aparte.
+        let l1 = linea_frag("Análisis por región", 72.0, 100.0, 13.0, 150.0, true);
+        let l2 = linea_frag("en el norte del país", 72.0, 113.0, 13.0, 150.0, true);
+        let l3 = linea_frag(
+            "La región norte concentró el mayor crecimiento gracias a la campaña.",
+            72.0,
+            126.0,
+            11.0,
+            400.0,
+            false,
+        );
+        let bloques = bloques_r10(&[l1, l2, l3], 11.0);
+        assert_eq!(bloques.len(), 2);
+        assert_eq!(estilo_bloque(&bloques[0].0), Estilo::Titulo2);
+        assert_eq!(
+            texto_bloque(&bloques[0].0),
+            "Análisis por región en el norte del país"
+        );
+        assert_eq!(estilo_bloque(&bloques[1].0), Estilo::Normal);
+    }
+
     #[test]
     fn rotulo_derecha_envuelto_hereda_la_alineacion() {
         // Padrón: «PADRÓN ACTUALIZADO» / «AL 31/05/23» son dos
@@ -4186,7 +4534,9 @@ mod tests {
         let l3 = linea_frag("AL 31/05/23", 684.4, 194.6, 10.4, 53.7, true);
         let mut estado = EstadoListas {
             ultimo_tipo: None,
-            ultimo_valor: 0,
+            ultimo_comp: Vec::new(),
+            ultimos_nivel: [None; 3],
+            primeros: [None; 3],
             siguiente_num_id: 2,
             x_base: 0.0,
         };
@@ -4244,7 +4594,9 @@ mod tests {
         let l2 = linea_frag("1998 and 1999", 130.0, 110.0, 8.0, 90.0, true);
         let mut estado = EstadoListas {
             ultimo_tipo: None,
-            ultimo_valor: 0,
+            ultimo_comp: Vec::new(),
+            ultimos_nivel: [None; 3],
+            primeros: [None; 3],
             siguiente_num_id: 2,
             x_base: 0.0,
         };
@@ -4792,7 +5144,9 @@ mod tests {
     fn parrafos_de(lineas: &[Linea]) -> Vec<(Bloque, f32)> {
         let mut estado = EstadoListas {
             ultimo_tipo: None,
-            ultimo_valor: 0,
+            ultimo_comp: Vec::new(),
+            ultimos_nivel: [None; 3],
+            primeros: [None; 3],
             siguiente_num_id: 2,
             x_base: 0.0,
         };

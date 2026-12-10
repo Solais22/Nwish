@@ -111,25 +111,6 @@ fn normalizar(texto: &str) -> String {
     texto.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Valores de numId de todos los `<w:numPr>` del documento.
-fn num_ids(xml: &str) -> Vec<u32> {
-    let mut out = Vec::new();
-    let mut resto = xml;
-    while let Some(i) = resto.find("<w:numId") {
-        let despues = &resto[i..];
-        let Some(v) = despues.find("w:val=\"") else {
-            break;
-        };
-        let num = &despues[v + 7..];
-        let fin = num.find('"').unwrap_or(num.len());
-        if let Ok(n) = num[..fin].parse::<u32>() {
-            out.push(n);
-        }
-        resto = &despues[v + 7 + fin..];
-    }
-    out
-}
-
 /// ¿El texto parece llevar un número de página literal? Dígitos al
 /// final ("... 6"), "Página N" o "N de M" sin campo.
 fn parece_numero_literal(texto: &str) -> bool {
@@ -281,8 +262,12 @@ fn check_campo_pagina(pies: &[(String, String)], xml_pies: &[(String, String)]) 
 }
 
 /// E3: borrar un ítem renumera (varios numPr comparten un numId).
+/// (v0.60, R13) Además comprueba el ilvl: un numId multinivel debe
+/// tener ítems en más de un nivel, y el informe lista los niveles
+/// de cada numId.
 fn check_listas_renumeran(document: &str, hay_numbering: bool) -> Check {
-    let ids = num_ids(document);
+    let pares = numprs(document);
+    let ids: Vec<u32> = pares.iter().map(|(id, _)| *id).collect();
     if ids.is_empty() {
         return check(
             "E3",
@@ -308,16 +293,55 @@ fn check_listas_renumeran(document: &str, hay_numbering: bool) -> Check {
         }
     }
     let max = conteo.iter().map(|(_, n)| *n).max().unwrap_or(0);
+    // Niveles por numId, en orden de aparición.
+    let mut niveles: Vec<(u32, Vec<u32>)> = Vec::new();
+    for (id, ilvl) in &pares {
+        match niveles.iter_mut().find(|(v, _)| v == id) {
+            Some((_, ls)) => {
+                if !ls.contains(ilvl) {
+                    ls.push(*ilvl);
+                }
+            }
+            None => niveles.push((*id, vec![*ilvl])),
+        }
+    }
+    let detalle_niveles = niveles
+        .iter()
+        .map(|(id, ls)| {
+            let mut ls = ls.clone();
+            ls.sort_unstable();
+            format!(
+                "numId {}: ilvl {}",
+                id,
+                ls.iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let multi: Vec<u32> = niveles
+        .iter()
+        .filter(|(_, ls)| ls.len() > 1)
+        .map(|(id, _)| *id)
+        .collect();
     if max >= 2 {
         check(
             "E3",
             "listas renumeran (numId compartido)",
             Estado::Pasa,
             format!(
-                "{} numPr, {} numId distintos, el más compartido {} veces",
+                "{} numPr, {} numId distintos, el más compartido {} veces; {}; multinivel: {}",
                 conteo.iter().map(|(_, n)| *n).sum::<usize>(),
                 conteo.len(),
-                max
+                max,
+                detalle_niveles,
+                if multi.is_empty() {
+                    "ningún numId en varios niveles".to_string()
+                } else {
+                    format!("numId {} en varios niveles", multi.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
+                },
             ),
         )
     } else {
@@ -325,9 +349,47 @@ fn check_listas_renumeran(document: &str, hay_numbering: bool) -> Check {
             "E3",
             "listas renumeran (numId compartido)",
             Estado::Falla,
-            "cada numPr tiene su propio numId: borrar un ítem no renumera".to_string(),
+            format!(
+                "cada numPr tiene su propio numId: borrar un ítem no renumera; {}",
+                detalle_niveles
+            ),
         )
     }
+}
+
+/// Pares (numId, ilvl) de cada `<w:numPr>` del document.xml (sin
+/// ilvl explícito vale 0, el nivel por defecto de Word).
+fn numprs(xml: &str) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut resto = xml;
+    while let Some(i) = resto.find("<w:numPr>") {
+        let despues = &resto[i..];
+        let fin = despues.find("</w:numPr>").unwrap_or(despues.len());
+        let bloque = &despues[..fin];
+        let id = bloque
+            .find("<w:numId")
+            .and_then(|j| {
+                let d = &bloque[j..];
+                let v = d.find("w:val=\"")?;
+                let num = &d[v + 7..];
+                let f = num.find('"').unwrap_or(num.len());
+                num[..f].parse::<u32>().ok()
+            })
+            .unwrap_or(0);
+        let ilvl = bloque
+            .find("<w:ilvl")
+            .and_then(|j| {
+                let d = &bloque[j..];
+                let v = d.find("w:val=\"")?;
+                let num = &d[v + 7..];
+                let f = num.find('"').unwrap_or(num.len());
+                num[..f].parse::<u32>().ok()
+            })
+            .unwrap_or(0);
+        out.push((id, ilvl));
+        resto = &despues[fin..];
+    }
+    out
 }
 
 /// Cuenta los párrafos con estilo Heading1/2/3 o Title.
