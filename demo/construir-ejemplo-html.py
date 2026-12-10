@@ -117,6 +117,10 @@ ve&iacute;an en Word porque flotaban ancladas fuera de la p&aacute;gina);
 la introducci&oacute;n de &laquo;Im&aacute;genes&raquo; ya no se parte
 (v0.59, antes dejaba &laquo;El&raquo; solo en una l&iacute;nea); las dos
 fotos quedan en la p. 2 del convertido junto con las formas (v0.59).
+En la v0.60 el demo sale id&eacute;ntico al de la v0.59 (mismo document.xml):
+lo nuevo son los t&iacute;tulos que ya no se funden con el p&aacute;rrafo siguiente,
+los paneles cortos con borde como fondo, el texto dentro de las formas y
+las listas multinivel con renumeraci&oacute;n (ver TESTS.md).
 Defectos honestos a la vista: (1) el convertido pagina en 4
 p&aacute;ginas frente a 3 del original (derrame de 16 palabras en la
 p. 3). Nota: la similitud visual que reporta el motor baja a 63,3%

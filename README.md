@@ -1,10 +1,10 @@
 # Nwish — motor offline de conversión PDF ⇄ Word, en Rust
 
 
-![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.59](demo/antes-despues.svg)
+![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.60](demo/antes-despues.svg)
 
 
-**Qué muestra la comparación (v0.59, documento de ejemplo de 3 páginas):** el Word trae las 738 palabras (las 738 están en el Word y en el render), las 2 tablas (la de datos, 6 filas × 4 columnas con las 24 celdas exactas, y la de las fotos, sin bordes), las 3 formas nativas (rectángulo azul, elipse verde, línea roja) en su página y visibles como en el original (en la v0.58 la elipse y la línea no se veían en Word porque flotaban ancladas fuera de la página; desde la v0.59 las formas que abren una página salen en línea, en su propio párrafo), y el texto dentro de su cuadro, sin encimarse con el párrafo, la figura y las dos fotos en su sitio, con su tamaño original. El párrafo de introducción de «Imágenes» ya no se parte (en la v0.58 dejaba «El» solo en una línea). El convertido pagina en 4 páginas frente a 3 del original (eran 5 en la v0.54): queda un derrame de 16 palabras en la página 3. Nota: la similitud visual que reporta el motor baja a 63,3% (era 99,2%) porque su modelo de página va por saltos explícitos y el convertido ya casi no lleva — el render trae las 738 palabras y la comparación por contenido da 98,4%.
+**Qué muestra la comparación (v0.60, documento de ejemplo de 3 páginas):** el Word trae las 738 palabras (las 738 están en el Word y en el render), las 2 tablas (la de datos, 6 filas × 4 columnas con las 24 celdas exactas, y la de las fotos, sin bordes), las 3 formas nativas (rectángulo azul, elipse verde, línea roja) en su página y visibles como en el original (en la v0.58 la elipse y la línea no se veían en Word porque flotaban ancladas fuera de la página; desde la v0.59 las formas que abren una página salen en línea, en su propio párrafo), y el texto dentro de su cuadro, sin encimarse con el párrafo, la figura y las dos fotos en su sitio, con su tamaño original. El párrafo de introducción de «Imágenes» ya no se parte (en la v0.58 dejaba «El» solo en una línea). El convertido pagina en 4 páginas frente a 3 del original (eran 5 en la v0.54): queda un derrame de 16 palabras en la página 3. En la v0.60 el demo sale idéntico al de la v0.59 (mismo document.xml): lo nuevo son los títulos que ya no se funden con el párrafo siguiente, los paneles cortos con borde como fondo, el texto dentro de las formas y las listas multinivel con renumeración (ver TESTS.md). Nota: la similitud visual que reporta el motor baja a 63,3% (era 99,2%) porque su modelo de página va por saltos explícitos y el convertido ya casi no lleva — el render trae las 738 palabras y la comparación por contenido da 98,4%.
 
 
 Nwish es el motor de conversión de documentos de [Amaranto](https://github.com/Solais22/amaranto):
@@ -15,7 +15,7 @@ servidor y sin ningún SDK rentado**. Todo el código —lectura de PDF y de
 escritura de PDF y de `.docx`— está escrito en Rust en este repositorio.
 
 
-Versión actual: **0.59.0**. Licencia: **Apache License 2.0** (ver `LICENSE`).
+Versión actual: **0.60.0**. Licencia: **Apache License 2.0** (ver `LICENSE`).
 
 
 ## Qué hace
@@ -145,7 +145,7 @@ Los permisos del documento (`/Perms`) se leen pero no se imponen.
 cargo test --release
 ```
 
-La suite tiene **623 pruebas de biblioteca + 11 del binario** (v0.59,
+La suite tiene **648 pruebas de biblioteca + 11 del binario** (v0.60,
 0 fallos). La mayoría son pruebas unitarias autocontenidas; unas pocas
 necesitan archivos de prueba que **no forman parte de este repositorio**
 y se saltan si no están:
@@ -196,7 +196,7 @@ credenciales de ningún servicio.
 
 ## Documentación
 
-- `TESTS.md` — resultados de pruebas anonimizados (v0.59): suite,
+- `TESTS.md` — resultados de pruebas anonimizados (v0.60): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas,
 algoritmos, VERA, color, cifrado, límites).

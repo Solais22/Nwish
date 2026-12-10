@@ -1,6 +1,6 @@
-# TESTS.md — Resultados de pruebas, v0.59 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.60 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.59.0** (2026-12-09), variante pública
+Análisis de pruebas de Nwish **v0.60.0** (2026-12-09), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
@@ -12,7 +12,7 @@ los nombres de archivo del árbol.
 cargo test --release
 ```
 
-**623 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
+**648 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
 árbol público (variante sin OCR y sin la aplicación móvil). Las cifras de palabras
 son el conteo del motor; el `.docx` generado puede contar distinto
 porque Word une corridas sin separador al contar.
@@ -35,20 +35,21 @@ documento de prueba y no forman parte del repositorio).
 
 | Corpus | Limpio | Avisos | Falla |
 |---|---|---|---|
-| Muestra de 310 PDFs | 92 | 148 | 70 |
+| Muestra de 310 PDFs | 92 | 147 | 71 |
 | Colección pequeña de 41 PDFs | 16 | 25 | 0 |
 
-La variante pública v0.59 no se volvió a medir sobre el corpus: en PDFs
+La variante pública v0.60 no se volvió a medir sobre el corpus: en PDFs
 con capa de texto se comporta como la variante con OCR (mismo código,
 sin OCR); las páginas escaneadas salen como imagen, sin texto editable.
-Dos cambios de clase entre v0.58 y v0.59 (medido en la variante con OCR:
-92/148/70 y 16/25/0; los dos son mejoras: dos archivos vuelven de FALLA
-a AVISOS).
+Un cambio de clase entre v0.59 y v0.60 (medido en la variante con OCR:
+92/147/71 y 16/25/0; un archivo pasa de AVISOS a FALLA por tiempo
+agotado de pared de 60 s, verificado no regresión: aislado, v0.60 tarda
+1m42,9 s de pared / 48,7 s de CPU y v0.59 tarda 1m43,8 s / 48,7 s).
 La puerta que manda es que
 ninguna corrección mejore un documento y empeore otro: cada arreglo se
 mide en los 4 documentos de control y se rechaza si regresa alguno.
 
-## Documentos de control (v0.59, variante pública)
+## Documentos de control (v0.60, variante pública)
 
 | Documento | Palabras | Tablas | Imágenes | Páginas (LibreOffice) |
 |---|---|---|---|---|
@@ -74,21 +75,24 @@ mide en los 4 documentos de control y se rechaza si regresa alguno.
   reales (dos grupos de figuras del libro de prueba A, verificadas en
   el PDF original: antes salían como texto y ahora salen como tabla).
 
-- **Nuevo en la v0.59**: las formas que abren una página PDF salen en
-  línea, en su propio párrafo, y siempre se ven (en la v0.58 la elipse
-  verde y la línea roja del ejemplo no se veían en Word porque flotaban
-  ancladas fuera de la página del portador); el cuadro de texto lleva su
-  relleno explícito y ya no referencia el tema que el DOCX no incluye
-  (forma canónica; pendiente de confirmación en el teléfono); la última
-  línea del texto pendiente ya no se aparta como título de tabla (M4:
-  la introducción de «Imágenes» vuelve a ser un solo párrafo); y el
-  modelo de flujo se recalibró con el binario v0.58: el salto por deriva
-  no cierra (títulos a −1 y pies a +0 a la vez) y no se implementa. VERA
-  compara 28 elementos con 0 desviaciones de hueco en el ejemplo (eran
-  3); Chromium 89 pares / 5 desviaciones (eran 90 / 7); Libro A 83 / 32
-  (eran 88 / 36). En la v0.58 VERA empezó a medir los huecos verticales
-  (tolerancia 8 pt) y el motor corrigió cinco reglas de espaciado
-  (R1–R5).
+- **Nuevo en la v0.60**: los títulos sueltos ya no se funden con el
+  párrafo siguiente (un ítem de lista de una línea, todo en negrita, de
+  hasta 10 palabras y al menos 1,5 pt mayor que el cuerpo sale en
+  párrafo propio con Heading2; en el Chromium, H2 17 → 20); los paneles
+  cortos con borde son fondo y se anclan detrás del texto (en el
+  padrón, las 740 barras grises de fila pasan de en línea a ancladas
+  detrás sin cambiar ni una página); el texto que cae dentro de una
+  forma entra en la forma como txBox (elipse con sus dos textos
+  dentro); y las listas multinivel son reales y renumeran desde su
+  primer valor («3.», «3.1.», «3.2.», «4.», «4.1.», «5.»; la forma sin
+  punto final queda como texto normal porque es indistinguible de un
+  decimal). El demo sale idéntico al de la v0.59 (mismo document.xml).
+  VERA compara 28 elementos con 0 desviaciones de hueco en el ejemplo;
+  Chromium 91 pares / 5 desviaciones (eran 89 / 5: 2 pares más porque
+  los títulos ya son párrafos propios); Libro A 83 / 32 en privado y
+  84 / 33 en público, sin cambio. En la v0.58 VERA empezó a medir los
+  huecos verticales (tolerancia 8 pt) y el motor corrigió cinco reglas
+  de espaciado (R1–R5).
 
 ## Cifrado
 
@@ -96,12 +100,12 @@ PDF protegidos con **AES-256** (revisiones 5 y 6) y RC4 se abren con la
 contraseña. Sin contraseña, o con una incorrecta, la conversión se niega
 con el error **E006** y el código de salida no es 0.
 
-## Límites conocidos (v0.59, variante pública)
+## Límites conocidos (v0.60, variante pública)
 
 - Las páginas escaneadas sin capa de texto salen como imagen, sin
   texto editable: la variante pública no incluye Nwish OCR (pieza
   privada aparte).
-- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.59 deja
+- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.60 deja
   fluir el texto sin salto forzado por página y emite el espacio
   después solo cuando el paso de línea no lo lleva ya; el Word de ese
   PDF queda en 16 páginas en vez de ~14 (eran 15 en la v0.57, 18 en la
@@ -119,7 +123,8 @@ con el error **E006** y el código de salida no es 0.
   que abren una página salen en línea y se ven (v0.59) y las dos fotos
   quedan en la p. 2 del convertido junto con las formas (v0.59); el
   convertido pagina en 4 páginas frente a 3 del original (eran 5 hasta
-  la v0.54). La similitud visual que reporta el motor baja a 63,3%
+  la v0.54). En la v0.60 el demo es idéntico al de la v0.59 (mismo
+  document.xml). La similitud visual que reporta el motor baja a 63,3%
   (era 99,2%) porque su modelo de página va por saltos explícitos y el
   convertido ya casi no lleva — el render trae las 738 palabras.
 - Las fotos que van fuera de las celdas de una tabla siguen sin
