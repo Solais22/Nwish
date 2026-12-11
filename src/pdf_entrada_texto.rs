@@ -89,7 +89,30 @@ impl InfoFuente {
             }
             return None;
         }
+        if let Some(c) = glifo_simbolo(&self.familia_original, b) {
+            return Some(c.to_string());
+        }
         Some(cp1252_o_macroman(b, self.codificacion_base).to_string())
+    }
+}
+
+/// (v0.61, R20) Glifo de una fuente de símbolos/dingbats sin
+/// ToUnicode ni Differences: el código no es texto CP1252 sino el
+/// índice del glifo en la tabla publicada de esa fuente. Sin esta
+/// traducción el ✓ de bbding sale como `"` (código 34 = comilla en
+/// CP1252). Solo se cubren los glifos verificados contra la tabla
+/// publicada de la fuente (bbding, doc. del paquete: `!` =
+/// \Checkmark, `"` = \CheckmarkBold); el resto cae a CP1252.
+pub(crate) fn glifo_simbolo(familia_original: &str, codigo: u8) -> Option<char> {
+    // Quita el prefijo de subconjunto («QSUGRR+bbding» -> «bbding»).
+    let nombre = familia_original.rsplit('+').next().unwrap_or(familia_original);
+    match nombre.to_ascii_lowercase().as_str() {
+        "bbding" => match codigo {
+            33 => Some('✓'), // U+2713 CHECK MARK (\Checkmark)
+            34 => Some('✔'), // U+2714 HEAVY CHECK MARK (\CheckmarkBold)
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -291,6 +314,8 @@ pub(crate) fn nombre_glifo_a_char(nombre: &str) -> Option<char> {
         "hyphen" => '‐',
         "minus" => '−',
         "bullet" => '•',
+        "checkmark" => '✓', // U+2713 (v0.61, R20)
+        "checkmarkbold" => '✔', // U+2714 HEAVY CHECK MARK (v0.61, R20)
         "Euro" => '€',
         "Sterling" => '£',
         "Yen" => '¥',
@@ -1455,7 +1480,7 @@ impl<'a> Tokenizador<'a> {
                 }
                 if inicio == self.pos {
                     // No se consumió nada (delimitador no contemplado
-                    // arriba): avanzar un byte para garantizar el avance.
+                    // arriba): avanzar un byte para garantizar progreso.
                     self.pos += 1;
                     return self.siguiente();
                 }
@@ -1854,7 +1879,31 @@ impl EstadoTexto {
 
 #[cfg(test)]
 mod pruebas_mapeo_fuentes {
-    use super::{familia_de_basefont, gemela_metrica};
+    use super::{familia_de_basefont, gemela_metrica, glifo_simbolo, nombre_glifo_a_char};
+    use super::{fuente_por_defecto, InfoFuente};
+
+    #[test]
+    fn r20_bbding_sin_tounicode_da_checkmark_no_comilla() {
+        // (v0.61, R20) La fuente bbding del OmniDocBench trae
+        // ToUnicode vacío y sin Differences: el código 34 caía a
+        // CP1252 (`"`). Por la tabla publicada de bbding, 33 es
+        // \Checkmark y 34 es \CheckmarkBold.
+        assert_eq!(glifo_simbolo("bbding", 33), Some('✓'));
+        assert_eq!(glifo_simbolo("bbding", 34), Some('✔'));
+        assert_eq!(glifo_simbolo("bbding", 35), None);
+        // El prefijo de subconjunto no impide el reconocimiento.
+        assert_eq!(glifo_simbolo("QSUGRR+bbding", 34), Some('✔'));
+        // Una fuente de texto normal no se toca.
+        assert_eq!(glifo_simbolo("NimbusRomNo9L-Regu", 34), None);
+        // Nombres de glifo en Differences.
+        assert_eq!(nombre_glifo_a_char("checkmark"), Some('✓'));
+        assert_eq!(nombre_glifo_a_char("checkmarkbold"), Some('✔'));
+        // Y el camino completo: decodificar con familia bbding.
+        let mut info: InfoFuente = fuente_por_defecto().clone();
+        info.familia_original = "bbding".to_string();
+        assert_eq!(info.decodificar(34).as_deref(), Some("✔"));
+        assert_eq!(info.decodificar(33).as_deref(), Some("✓"));
+    }
 
     #[test]
     fn inventario_cosmos_a_fuentes_de_word() {

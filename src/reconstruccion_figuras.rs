@@ -552,6 +552,107 @@ pub(crate) fn fondos_detras(bloques: &mut [(Bloque, f32)]) -> usize {
     corregidos
 }
 
+/// (v0.61, R14) Un rectángulo anclado con relleno que es el fondo de
+/// una fila de tabla no se emite también como forma: la fila ya lleva
+/// ese fondo como sombreado de celda y la forma duplicada se sale de
+/// la tabla (oficio-3: la banda azul del encabezado, de 504 pt, sobresale
+/// a la derecha de la tabla medida en 412,5 pt) y no viaja con su fila
+/// cuando el encabezado se repite. Se quita la forma solo cuando
+/// coincide con una fila sombreada del mismo color (mismo centro
+/// vertical, la banda cubre el ancho de la tabla y altura parecida):
+/// sin sombreado en la fila, la forma se conserva (es el único fondo).
+/// Va tras fondos_detras y antes de anclar_a_parrafo, con las
+/// coordenadas todavía absolutas de página. Devuelve cuántas quitó.
+pub(crate) fn quitar_fondos_duplicados_de_tabla(bloques: &mut Vec<(Bloque, f32)>) -> usize {
+    use crate::documento_logico::Celda;
+    // (x de la tabla, centro vertical de la fila, derecha de la
+    // tabla, alto de la fila, color hex del sombreado) por cada fila
+    // sombreada de cada tabla de la página.
+    let mut filas_sombreadas: Vec<(f32, f32, f32, f32, String)> = Vec::new();
+    for (b, _) in bloques.iter() {
+        if let Bloque::Tabla {
+            x_pt,
+            anchos_pt,
+            encabezado,
+            filas,
+            medidas_fila,
+            relleno_vertical_pt,
+            ..
+        } = b
+        {
+            let Some(x_tabla) = *x_pt else {
+                continue;
+            };
+            let ancho_tabla: f32 = anchos_pt.iter().sum();
+            let n_medidas = medidas_fila.len();
+            for (i, (y_base, n_base, tam)) in medidas_fila.iter().enumerate() {
+                // medidas_fila incluye el encabezado como fila 0
+                // cuando existe; si no, la fila i es filas[i].
+                let celdas: &[Celda] = if encabezado.is_some() {
+                    if i == 0 {
+                        encabezado.as_ref().unwrap()
+                    } else {
+                        filas.get(i - 1).map(|f| f.as_slice()).unwrap_or(&[])
+                    }
+                } else {
+                    filas.get(i).map(|f| f.as_slice()).unwrap_or(&[])
+                };
+                let Some(color) = celdas.iter().find_map(|c| c.sombreado.clone()) else {
+                    continue;
+                };
+                let arriba = y_base - tam;
+                let abajo = if i + 1 < n_medidas {
+                    medidas_fila[i + 1].0 - medidas_fila[i + 1].2
+                } else {
+                    arriba
+                        + (*n_base as f32).max(1.0) * 1.2 * tam.max(6.0)
+                        + *relleno_vertical_pt
+                };
+                filas_sombreadas.push((
+                    x_tabla,
+                    (arriba + abajo) / 2.0,
+                    x_tabla + ancho_tabla,
+                    abajo - arriba,
+                    color,
+                ));
+            }
+        }
+    }
+    if filas_sombreadas.is_empty() {
+        return 0;
+    }
+    let antes = bloques.len();
+    bloques.retain(|(b, _)| {
+        if let Bloque::Forma {
+            forma: crate::pdf_entrada::FormaNativa::Rectangulo,
+            anclado: true,
+            color_relleno: Some((r, g, bcol)),
+            x_pt,
+            y_pt,
+            ancho_pt,
+            alto_pt,
+            ..
+        } = b
+        {
+            let hex = format!("{:02X}{:02X}{:02X}", r, g, bcol);
+            let centro_y = *y_pt + *alto_pt / 2.0;
+            let duplicada = filas_sombreadas.iter().any(
+                |(x_tabla, centro_fila, derecha_tabla, alto_fila, color)| {
+                    *color == hex
+                        && (centro_y - *centro_fila).abs() <= 6.0
+                        && (*alto_pt - *alto_fila).abs() <= 12.0
+                        && *x_pt <= *x_tabla + 4.0
+                        && *x_pt + *ancho_pt >= *derecha_tabla - 4.0
+                },
+            );
+            !duplicada
+        } else {
+            true
+        }
+    });
+    antes - bloques.len()
+}
+
 /// Cajas de los fondos anclados de una página (v0.48, W2): un
 /// rectángulo sólido anclado detrás del texto es fondo real — un
 /// texto claro que cae sobre él conserva su color medido del PDF
@@ -792,13 +893,15 @@ fn centros_dentro_de_forma(
     })
 }
 
-/// Texto dentro de una forma (v0.60, R12): una forma en línea con
+/// Texto dentro de una forma (v0.60, R12; v0.61, R14): una forma en línea con
 /// fragmentos de texto cuyo centro cae dentro de ella debe emitir
 /// esos fragmentos dentro de la forma (txbxContent), porque en el
 /// PDF el texto está dentro por geometría y en el DOCX esa relación
 /// no se conserva en ningún otro sitio. Solo modo fiel. Para cada
 /// forma en línea que no sea fondo (anclado==false &&
-/// detras==false) y cada párrafo posterior, se recuperan sus
+/// detras==false) — y, desde v0.61, para cada panel anclado
+/// (rectángulo anclado con relleno, alto ≤60 pt y ancho ≥60% de la
+/// página, como mucho 2 párrafos) — y cada párrafo posterior, se recuperan sus
 /// fragmentos del PDF (por baselines + texto) y, si TODOS sus
 /// centros caen dentro de la forma, el párrafo se mueve a
 /// `texto_dentro` de la forma y se elimina del flujo. Si solo parte
@@ -819,11 +922,12 @@ fn centros_dentro_de_forma(
 pub(crate) fn recoger_texto_en_formas(
     bloques: &mut Vec<(Bloque, f32)>,
     fragmentos: &[Fragmento],
+    ancho_pagina_pt: f32,
 ) -> usize {
     let mut movimientos: Vec<(usize, usize, ParrafoTexto)> = Vec::new();
     let mut reclamados: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for i in 0..bloques.len() {
-        let (forma, x_pt, y_pt, ancho_pt, alto_pt, polilineas) = match &bloques[i].0 {
+        let (forma, x_pt, y_pt, ancho_pt, alto_pt, polilineas, es_panel_anclado) = match &bloques[i].0 {
             Bloque::Forma {
                 forma,
                 x_pt,
@@ -831,17 +935,40 @@ pub(crate) fn recoger_texto_en_formas(
                 ancho_pt,
                 alto_pt,
                 polilineas,
-                anclado: false,
-                detras: false,
+                anclado,
+                detras,
+                color_relleno,
                 ..
-            } => (
-                *forma,
-                *x_pt,
-                *y_pt,
-                *ancho_pt,
-                *alto_pt,
-                polilineas.clone(),
-            ),
+            } => {
+                // En línea y sin fondo (lo de siempre), o panel
+                // anclado (v0.61, R14): un rectángulo anclado con
+                // relleno, bajo (≤60 pt) y ancho (≥60% de la página,
+                // la misma medida que el panel corto de R11) es un
+                // panel — su texto va dentro de la forma, no como
+                // párrafo suelto bajo ella (el panel NUEVO de
+                // oficio-2: el párrafo suelto con antes=18 pt +
+                // línea 12 pt se salía 1 pt por debajo de su banda
+                // de 30 pt). Un fondo anclado estrecho o alto es una
+                // banda: su texto fluye encima y no se recoge.
+                let en_linea = !*anclado && !*detras;
+                let panel_anclado = *anclado
+                    && *forma == crate::pdf_entrada::FormaNativa::Rectangulo
+                    && color_relleno.is_some()
+                    && *alto_pt <= 60.0
+                    && *ancho_pt >= 0.6 * ancho_pagina_pt;
+                if !en_linea && !panel_anclado {
+                    continue;
+                }
+                (
+                    *forma,
+                    *x_pt,
+                    *y_pt,
+                    *ancho_pt,
+                    *alto_pt,
+                    polilineas.clone(),
+                    panel_anclado,
+                )
+            }
             _ => continue,
         };
         // Vanos (x0, x1) del texto ya recogido en esta forma: el
@@ -849,9 +976,16 @@ pub(crate) fn recoger_texto_en_formas(
         // un título que no la comparte es texto de flujo que la
         // solapa, no texto de la forma (ver el comentario de la fn).
         let mut recogidos: Vec<(f32, f32)> = Vec::new();
+        // (v0.61, R14) Un panel anclado recoge como mucho 2
+        // párrafos: su texto es un rótulo corto; si cupieran más,
+        // es cuerpo que fluye sobre un fondo, no texto del panel.
+        let mut recogidos_panel = 0usize;
         for j in (i + 1)..bloques.len() {
             if reclamados.contains(&j) {
                 continue;
+            }
+            if es_panel_anclado && recogidos_panel >= 2 {
+                break;
             }
             let (corridas, estilo, lista, centrado, titulo_por_rol, fin, paso_linea_pt) =
                 match &bloques[j].0 {
@@ -924,6 +1058,9 @@ pub(crate) fn recoger_texto_en_formas(
                 }
             }
             recogidos.push((x0, x1));
+            if es_panel_anclado {
+                recogidos_panel += 1;
+            }
             movimientos.push((
                 i,
                 j,
@@ -3199,6 +3336,100 @@ mod pruebas {
         );
     }
 
+    fn celda_sombreada(hex: &str) -> crate::documento_logico::Celda {
+        let mut c = crate::documento_logico::Celda::vacia();
+        c.sombreado = Some(hex.to_string());
+        c
+    }
+
+    fn tabla_encabezado_sombreado() -> Bloque {
+        // Tabla 504 pt (5 cols) con encabezado sombreado 1F4E79 y
+        // una fila de datos: la fila del encabezado va de y=90 a
+        // y=109 (baselines 100 y 119, fuente 10).
+        Bloque::Tabla {
+            anchos_pt: vec![110.0, 90.0, 90.0, 90.0, 124.0],
+            encabezado: Some(vec![celda_sombreada("1F4E79"); 5]),
+            filas: vec![vec![crate::documento_logico::Celda::vacia(); 5]],
+            con_bordes: true,
+            titulo: None,
+            medidas_fila: vec![(100.0, 1, 10.0), (119.0, 1, 10.0)],
+            relleno_vertical_pt: 8.0,
+            x_pt: Some(54.0),
+            sangria_pt: 0.0,
+        }
+    }
+
+    fn forma_banda(x: f32, y: f32, ancho: f32, alto: f32, color: (u8, u8, u8)) -> Bloque {
+        Bloque::Forma {
+            forma: crate::pdf_entrada::FormaNativa::Rectangulo,
+            x_pt: x,
+            y_pt: y,
+            ancho_pt: ancho,
+            alto_pt: alto,
+            grosor_pt: 0.0,
+            color_trazo: (0, 0, 0),
+            color_relleno: Some(color),
+            con_trazo: false,
+            anclado: true,
+            detras: true,
+            ancla_parrafo: false,
+            rect_original: None,
+            polilineas: vec![],
+            espacio_antes_pt: 0.0,
+            texto_dentro: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fondo_duplicado_de_tabla_se_quita() {
+        // (v0.61, R14) La banda azul del encabezado (504×19 en la
+        // misma caja y color que la fila sombreada) no se emite
+        // también como forma.
+        let mut bloques = vec![
+            (tabla_encabezado_sombreado(), 90.0),
+            (
+                forma_banda(54.0, 90.0, 504.0, 19.0, (0x1F, 0x4E, 0x79)),
+                90.0,
+            ),
+        ];
+        assert_eq!(quitar_fondos_duplicados_de_tabla(&mut bloques), 1);
+        assert_eq!(bloques.len(), 1);
+        assert!(matches!(bloques[0].0, Bloque::Tabla { .. }));
+    }
+
+    #[test]
+    fn fondo_de_tabla_sin_sombreado_se_conserva() {
+        // Sin sombreado en la fila, la forma es el único fondo.
+        let mut tabla = tabla_encabezado_sombreado();
+        if let Bloque::Tabla { encabezado, .. } = &mut tabla {
+            *encabezado = Some(vec![crate::documento_logico::Celda::vacia(); 5]);
+        }
+        let mut bloques = vec![
+            (tabla, 90.0),
+            (
+                forma_banda(54.0, 90.0, 504.0, 19.0, (0x1F, 0x4E, 0x79)),
+                90.0,
+            ),
+        ];
+        assert_eq!(quitar_fondos_duplicados_de_tabla(&mut bloques), 0);
+        assert_eq!(bloques.len(), 2);
+    }
+
+    #[test]
+    fn panel_mismo_color_en_otra_altura_se_conserva() {
+        // Un panel del mismo color pero en otra altura (44 pt, como
+        // «Meta del trimestre») no es el fondo de la fila.
+        let mut bloques = vec![
+            (tabla_encabezado_sombreado(), 90.0),
+            (
+                forma_banda(54.0, 200.0, 504.0, 44.0, (0x1F, 0x4E, 0x79)),
+                200.0,
+            ),
+        ];
+        assert_eq!(quitar_fondos_duplicados_de_tabla(&mut bloques), 0);
+        assert_eq!(bloques.len(), 2);
+    }
+
     #[test]
     fn a_sangre_con_texto_encima_repetida_es_fondo() {
         // El mismo caso, pero el objeto se repite igual en 2+
@@ -3731,7 +3962,7 @@ mod pruebas_texto_en_formas {
             frag("112% del objetivo", 250.0, 385.0, 11.0, 110.0),
             frag("Ventas por región", 36.0, 470.0, 13.0, 120.0),
         ];
-        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 2);
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 2);
         assert_eq!(bloques.len(), 2, "quedan la elipse y el título siguiente");
         assert_eq!(
             textos_en(&bloques[0].0),
@@ -3770,7 +4001,7 @@ mod pruebas_texto_en_formas {
             frag("112% del objetivo", 189.4, 275.4, 11.0, 85.0),
             frag("Ventas por región", 62.7, 362.1, 13.0, 115.0),
         ];
-        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 2);
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 2);
         assert_eq!(bloques.len(), 2, "quedan la elipse y el título");
         assert_eq!(
             textos_en(&bloques[0].0),
@@ -3798,9 +4029,61 @@ mod pruebas_texto_en_formas {
             frag("Nota dentro", 120.0, 130.0, 10.0, 80.0),
             frag("Fuera del rectángulo", 100.0, 200.0, 10.0, 120.0),
         ];
-        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 1);
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 1);
         assert_eq!(bloques.len(), 2);
         assert_eq!(textos_en(&bloques[0].0), vec!["Nota dentro".to_string()]);
+    }
+
+    #[test]
+    fn panel_anclado_bajo_recoge_su_texto() {
+        // (v0.61, R14) El panel NUEVO de oficio-2: rectángulo
+        // anclado con relleno, 504×30 pt, con su párrafo dentro.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(
+                FormaNativa::Rectangulo,
+                54.0,
+                500.0,
+                504.0,
+                30.0,
+                true,
+                false,
+                vec![],
+            ),
+            parrafo("NUEVO: abono orgánico en sacos", 515.0, 10.0),
+            parrafo("Texto del cuerpo fuera del panel", 600.0, 10.0),
+        ];
+        let fragmentos = vec![
+            frag("NUEVO: abono orgánico en sacos", 60.0, 515.0, 10.0, 200.0),
+            frag("Texto del cuerpo fuera del panel", 60.0, 600.0, 10.0, 200.0),
+        ];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 1);
+        assert_eq!(bloques.len(), 2);
+        assert_eq!(
+            textos_en(&bloques[0].0),
+            vec!["NUEVO: abono orgánico en sacos".to_string()]
+        );
+    }
+
+    #[test]
+    fn banda_anclada_alta_no_recoge_texto() {
+        // Una banda anclada alta (120 pt) no es un panel: su texto
+        // sigue en el flujo.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(
+                FormaNativa::Rectangulo,
+                0.0,
+                100.0,
+                612.0,
+                120.0,
+                true,
+                false,
+                vec![],
+            ),
+            parrafo("Título sobre la banda", 130.0, 14.0),
+        ];
+        let fragmentos = vec![frag("Título sobre la banda", 60.0, 130.0, 14.0, 150.0)];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 0);
+        assert_eq!(bloques.len(), 2);
     }
 
     #[test]
@@ -3828,7 +4111,7 @@ mod pruebas_texto_en_formas {
             frag("Centro", 180.0, 175.0, 10.0, 40.0),
             frag("Esquina", 110.0, 120.0, 10.0, 40.0),
         ];
-        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 1);
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 1);
         assert_eq!(textos_en(&bloques[0].0), vec!["Centro".to_string()]);
         assert_eq!(bloques.len(), 2, "«Esquina» queda en el flujo");
     }
@@ -3846,7 +4129,7 @@ mod pruebas_texto_en_formas {
             frag("¡Meta del mes superada!", 210.0, 360.0, 13.0, 180.0),
             frag("112% del objetivo", 500.0, 385.0, 11.0, 110.0),
         ];
-        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 1);
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 1);
         assert_eq!(bloques.len(), 2);
         assert_eq!(
             textos_en(&bloques[0].0),
@@ -3861,7 +4144,7 @@ mod pruebas_texto_en_formas {
             parrafo("Figura 1. Texto dentro", 130.0, 10.0),
         ];
         let fragmentos = vec![frag("Figura 1. Texto dentro", 120.0, 130.0, 10.0, 140.0)];
-        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 0);
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 0);
         assert_eq!(bloques.len(), 2);
     }
 
@@ -3878,7 +4161,7 @@ mod pruebas_texto_en_formas {
             *titulo_por_rol = true;
         }
         let fragmentos = vec![frag("Título dentro", 120.0, 130.0, 10.0, 100.0)];
-        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 0);
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 0);
         assert_eq!(bloques.len(), 2);
     }
 
@@ -3889,7 +4172,7 @@ mod pruebas_texto_en_formas {
             parrafo("Texto del fondo", 130.0, 10.0),
         ];
         let fragmentos = vec![frag("Texto del fondo", 120.0, 130.0, 10.0, 100.0)];
-        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 0);
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 0);
         assert_eq!(bloques.len(), 2);
     }
 
@@ -3902,7 +4185,7 @@ mod pruebas_texto_en_formas {
             parrafo("Otro texto", 130.0, 10.0),
         ];
         let fragmentos = vec![frag("Texto dentro", 120.0, 130.0, 10.0, 100.0)];
-        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos), 0);
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 0);
         assert_eq!(bloques.len(), 2);
     }
 }

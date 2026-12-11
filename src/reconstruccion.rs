@@ -20,7 +20,7 @@ use crate::documento_logico::{
     ReporteReconstruccion, VMerge,
 };
 use crate::config::{Config, ModoSalida};
-use crate::reconstruccion_figuras::{anclar_a_parrafo, buscar_pie_anclada, cajas_fondos_anclados, es_pie_figura, fondos_detras, recoger_figuras_en_columna, recoger_texto_en_formas, unir_figura_con_pie, unir_pie_partido};
+use crate::reconstruccion_figuras::{anclar_a_parrafo, buscar_pie_anclada, cajas_fondos_anclados, es_pie_figura, fondos_detras, quitar_fondos_duplicados_de_tabla, recoger_figuras_en_columna, recoger_texto_en_formas, unir_figura_con_pie, unir_pie_partido};
 pub(crate) use crate::reconstruccion_parrafos::guion_final_partido;
 use crate::reconstruccion_parrafos::{
     fusionar_fragmentos, lineas_a_parrafos, oscurecer_texto_claro_sin_fondo,
@@ -2025,7 +2025,7 @@ fn descontar_antes_siguiente(bloques: &mut [(Bloque, f32)], es_panel: bool) {
                         Estilo::Titulo1 => 12.0,
                         Estilo::Titulo2 => 10.0,
                         Estilo::Titulo3 => 8.0,
-                        Estilo::Normal => 0.0,
+                        Estilo::Normal | Estilo::Referencia => 0.0,
                     }
                 }
             }
@@ -3832,7 +3832,84 @@ fn reconstruir_pagina(
                         Some(m) if huecos_ord.len() >= 2 => (1.8 * m).min(30.0),
                         _ => 30.0,
                     };
-                    if hueco_y > limite_hueco && !divisoria_interna {
+                    // (v0.61, R16b) Encabezado tras un hueco grande:
+                    // el renglón siguiente es de un solo segmento y
+                    // estrecho, empieza en un inicio de segmento de
+                    // la región, tiene su mismo tamaño y le sigue un
+                    // renglón ancla en esas columnas: es la última
+                    // línea del encabezado de la misma tabla, no un
+                    // cambio de párrafo (OmniDocBench Table 1: hueco
+                    // 13,8 entre las líneas del encabezado; el límite
+                    // 7,1 venía del paso interno del encabezado, no
+                    // del paso de fila, que es 12,5). El renglón
+                    // suelto tras una tabla no cumple esto: tras él
+                    // viene cuerpo, no un ancla en las columnas de
+                    // la región.
+                    let sigue_tabla = j + 1 < lineas.len()
+                        && es_ancla[j + 1]
+                        && {
+                            let x_j = lineas[j]
+                                .fragmentos
+                                .iter()
+                                .map(|f| f.x)
+                                .fold(f32::INFINITY, f32::min);
+                            let ancho_j = lineas[j]
+                                .fragmentos
+                                .iter()
+                                .map(|f| f.x + f.ancho)
+                                .fold(0.0f32, f32::max)
+                                - x_j;
+                            let un_segmento =
+                                segmentos_de_linea(
+                                    &lineas[j],
+                                    config.hueco_segmento_min_pt,
+                                )
+                                .len()
+                                    == 1;
+                            let en_columna_region =
+                                (i..j).any(|k| {
+                                    segmentos_de_linea(
+                                        &lineas[k],
+                                        config.hueco_segmento_min_pt,
+                                    )
+                                    .iter()
+                                    .any(|(x, _)| (*x - x_j).abs() <= 2.0)
+                                });
+                            let tam_region = lineas[i..j]
+                                .iter()
+                                .map(|l| l.tamano)
+                                .fold(0.0f32, f32::max);
+                            let mismo_tam =
+                                (lineas[j].tamano - tam_region).abs()
+                                    <= 1.0;
+                            let paso_sig =
+                                lineas[j + 1].y - lineas[j].y;
+                            let ancla_en_region =
+                                segmentos_de_linea(
+                                    &lineas[j + 1],
+                                    config.hueco_segmento_min_pt,
+                                )
+                                .iter()
+                                .any(|(x, _)| {
+                                    (i..=j).any(|k| {
+                                        segmentos_de_linea(
+                                            &lineas[k],
+                                            config.hueco_segmento_min_pt,
+                                        )
+                                        .iter()
+                                        .any(|(x2, _)| {
+                                            (*x2 - *x).abs() <= 6.0
+                                        })
+                                    })
+                                });
+                            un_segmento
+                                && ancho_j <= 120.0
+                                && en_columna_region
+                                && mismo_tam
+                                && ancla_en_region
+                                && paso_sig <= 30.0
+                        };
+                    if hueco_y > limite_hueco && !divisoria_interna && !sigue_tabla {
                         // Excepción: bloque de dos columnas (firmas),
                         // donde la última línea se separa con un hueco
                         // grande por el espacio de la firma.
@@ -3939,6 +4016,7 @@ fn reconstruir_pagina(
                                 && hueco_y > 1.3 * mayor
                                 && (ancho_j <= 80.0 || en_columna_region)
                                 && !divisoria_interna
+                                && !sigue_tabla
                             {
                                 if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
                                     eprintln!(
@@ -3951,6 +4029,69 @@ fn reconstruir_pagina(
                                     );
                                 }
                                 break;
+                            }
+                        }
+                    }
+                    // (v0.61, R16) Cierre de tabla: una línea de un solo
+                    // segmento a todo lo ancho tras una regla horizontal
+                    // que cierra la tabla no es una fila: es el párrafo
+                    // que sigue a la tabla. La regla es el borde
+                    // inferior dibujado (cubre el vano de las anclas) y
+                    // la línea es texto corrido (un segmento que cubre
+                    // el vano entero, no una fila, que lleva un segmento
+                    // por columna). Sin esto, el cierre de oficio-1
+                    // («Con estos tres capítulos…») se pegaba en la
+                    // última celda de «Pares de apriete». Una fila de
+                    // una sola celda no dispara el corte: no cubre el
+                    // vano entero.
+                    if !es_ancla[j] && j > i {
+                        let segs_j = segmentos_de_linea(
+                            &lineas[j],
+                            config.hueco_segmento_min_pt,
+                        );
+                        if segs_j.len() == 1 {
+                            let (mut smin, mut smax) = (f32::INFINITY, 0.0f32);
+                            let mut n_ancla = 0usize;
+                            for k in i..j {
+                                if es_ancla[k] {
+                                    n_ancla += 1;
+                                    for f in &lineas[k].fragmentos {
+                                        smin = smin.min(f.x);
+                                        smax = smax.max(f.x + f.ancho);
+                                    }
+                                }
+                            }
+                            if n_ancla >= 2 && smin.is_finite() {
+                                let x0_j = lineas[j]
+                                    .fragmentos
+                                    .iter()
+                                    .map(|f| f.x)
+                                    .fold(f32::INFINITY, f32::min);
+                                let x1_j = lineas[j]
+                                    .fragmentos
+                                    .iter()
+                                    .map(|f| f.x + f.ancho)
+                                    .fold(0.0f32, f32::max);
+                                let ancho_vano = smax - smin;
+                                let cierra_tabla = x0_j <= smin + 6.0
+                                    && x1_j - x0_j >= 0.8 * ancho_vano
+                                    && reglas.iter().any(|r| {
+                                        r.y > lineas[j - 1].y
+                                            && r.y < lineas[j].y
+                                            && r.x0 <= smin + 6.0
+                                            && r.x1 >= smax - 6.0
+                                    });
+                                if cierra_tabla {
+                                    if std::env::var_os("NWISH_DEBUG_REGION")
+                                        .is_some()
+                                    {
+                                        eprintln!(
+                                            "[region] corte en L{} (region L{}..L{}): cierre de tabla por regla",
+                                            j, i, j - 1
+                                        );
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
@@ -5940,7 +6081,11 @@ pub fn reconstruir(
         // espaciado, para que el hueco se recalcule sin esos
         // párrafos (el hueco pasa a ser forma → siguiente bloque).
         if config.modo == ModoSalida::Fiel {
-            recoger_texto_en_formas(&mut bloques_pagina, &pagina.fragmentos);
+            recoger_texto_en_formas(
+                &mut bloques_pagina,
+                &pagina.fragmentos,
+                pagina.ancho_efectivo(),
+            );
         }
         // (v0.39) Pies partidos por etiquetas o por un cambio de
         // sección: se unen en un solo párrafo antes de que
@@ -6076,6 +6221,13 @@ pub fn reconstruir(
         // bloques ya definitivos, tras el último pase que ancla.
         if config.modo == ModoSalida::Fiel {
             fondos_detras(&mut bloques_pagina);
+            // (v0.61, R14) Fondos duplicados de tabla: un rectángulo
+            // anclado que es el fondo de una fila sombreada no se
+            // emite también como forma (ver
+            // quitar_fondos_duplicados_de_tabla). Va aquí, con las
+            // coordenadas todavía absolutas de página.
+            reporte.fondos_duplicados_quitados +=
+                quitar_fondos_duplicados_de_tabla(&mut bloques_pagina);
         }
         // (v0.43, Trabajador B) Anclas relativas al párrafo: las
         // formas y fotos de figura marcadas con ancla_parrafo pasan
@@ -15457,6 +15609,121 @@ mod pruebas_region_wd {
         let tabs = tablas(&bloques);
         assert_eq!(tabs.len(), 1, "bloques={:?}", bloques);
         assert!(texto_tabla(tabs[0]).contains("Fecha"));
+    }
+
+    #[test]
+    fn r16b_encabezado_tras_hueco_grande_se_queda_en_la_tabla() {
+        // (v0.61, R16b) Encabezado de tabla tras un hueco grande:
+        // las líneas del encabezado van a 6,6 pt con paso interno
+        // 3,9-4,0; su última línea («Single-Task Eval Benchmark»)
+        // queda a 13,8 pt, por encima del límite 7,1 que sale del
+        // paso interno, pero le sigue un ancla en las mismas
+        // columnas: es el encabezado de la misma tabla (OmniDocBench
+        // Table 1), no un cambio de párrafo.
+        let lineas = vec![
+            linea(
+                vec![
+                    frag("Document", 203.0, 100.0, 6.6, 60.0),
+                    frag("Type", 300.0, 100.0, 6.6, 60.0),
+                ],
+                100.0,
+                6.6,
+            ),
+            linea(
+                vec![frag("Benchmark", 88.8, 104.0, 6.6, 50.0)],
+                104.0,
+                6.6,
+            ),
+            linea(
+                vec![
+                    frag("Domain", 206.0, 108.0, 6.6, 60.0),
+                    frag("BBox", 300.0, 108.0, 6.6, 60.0),
+                ],
+                108.0,
+                6.6,
+            ),
+            linea(
+                vec![frag(
+                    "Single-Task Eval Benchmark",
+                    88.8,
+                    122.0,
+                    6.6,
+                    79.0,
+                )],
+                122.0,
+                6.6,
+            ),
+            linea(
+                vec![
+                    frag("Robust Reading", 88.8, 135.0, 6.6, 90.0),
+                    frag("1", 300.0, 135.0, 6.6, 20.0),
+                ],
+                135.0,
+                6.6,
+            ),
+            linea(
+                vec![
+                    frag("PubLayNet", 88.8, 148.0, 6.6, 90.0),
+                    frag("1", 300.0, 148.0, 6.6, 20.0),
+                ],
+                148.0,
+                6.6,
+            ),
+        ];
+        let bloques = reconstruir(&lineas, &[], &[]);
+        let tabs = tablas(&bloques);
+        assert_eq!(tabs.len(), 1, "bloques={:?}", bloques);
+        let t = texto_tabla(tabs[0]);
+        assert!(
+            t.contains("Single-Task Eval Benchmark"),
+            "encabezado dentro de la tabla: {}",
+            t
+        );
+        assert!(t.contains("Robust Reading"), "datos en la tabla: {}", t);
+        assert!(
+            !texto_parrafos(&bloques)
+                .iter()
+                .any(|p| p.contains("Single-Task")),
+            "el encabezado no sale como párrafo: bloques={:?}",
+            bloques
+        );
+    }
+
+    #[test]
+    fn r16b_renglon_suelto_tras_tabla_sin_ancla_detras_si_se_corta() {
+        // (v0.61, R16b, guarda) El renglón suelto tras una tabla
+        // también empieza en una columna de la región y al mismo
+        // tamaño, pero tras él viene cuerpo, no un ancla en las
+        // columnas: el corte por hueco se mantiene.
+        let lineas = vec![
+            ancla("CAMPO", "VALOR", 100.0),
+            ancla("LENGUAJE", "ORAL", 112.0),
+            ancla("SABERES", "CIENTIFICO", 124.0),
+            linea(
+                vec![frag("Fecha", 100.0, 148.0, 10.0, 50.0)],
+                148.0,
+                10.0,
+            ),
+            linea(
+                vec![frag("Cuerpo de texto corrido", 100.0, 160.0, 10.0, 200.0)],
+                160.0,
+                10.0,
+            ),
+        ];
+        let bloques = reconstruir(&lineas, &[], &[]);
+        let tabs = tablas(&bloques);
+        assert_eq!(tabs.len(), 1, "bloques={:?}", bloques);
+        assert!(
+            !texto_tabla(tabs[0]).contains("Fecha"),
+            "la fecha no entra en la tabla"
+        );
+        assert!(
+            texto_parrafos(&bloques)
+                .iter()
+                .any(|t| t.contains("Fecha")),
+            "la fecha sale como párrafo: bloques={:?}",
+            bloques
+        );
     }
 
     // ---- WD doble borde (regla vecina del Fix A) ----

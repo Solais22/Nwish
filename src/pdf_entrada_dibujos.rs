@@ -96,6 +96,70 @@ pub(crate) fn encaja_elipse(p: &[(f32, f32)]) -> bool {
     })
 }
 
+/// True si el camino es un rectángulo de esquinas redondeadas: la
+/// caja se llena casi entera (área del polígono ≥ 85% de la caja),
+/// los cuatro lados tienen un tramo recto que cubre ≥ 30% del lado
+/// y ninguna esquina de la caja tiene un punto a menos de 0,5 pt
+/// (el arco recorta la esquina). Un roundRect de reportlab llega
+/// como 4 arcos Bézier aplanados a 16 segmentos cada uno (≈ 68
+/// puntos); sin esta regla caía en None y se rasterizaba a PNG.
+/// Una elipse no pasa (no tiene tramos rectos en los lados), por
+/// eso se comprueba después de encaja_elipse. Solo rectángulos
+/// con lados paralelos a los ejes; un estadio (extremos totalmente
+/// redondos, sin tramo recto) queda fuera, como límite declarado.
+pub(crate) fn es_rectangulo_redondeado(p: &[(f32, f32)]) -> bool {
+    if p.len() < 8 {
+        return false;
+    }
+    let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
+    let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for q in p {
+        x0 = x0.min(q.0);
+        y0 = y0.min(q.1);
+        x1 = x1.max(q.0);
+        y1 = y1.max(q.1);
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w < 4.0 || h < 4.0 {
+        return false;
+    }
+    let mut area = 0.0f32;
+    for i in 0..p.len() {
+        let (a, b) = (p[i], p[(i + 1) % p.len()]);
+        area += a.0 * b.1 - b.0 * a.1;
+    }
+    if area.abs() / 2.0 < 0.85 * w * h {
+        return false;
+    }
+    // Tramo recto en cada lado: puntos sobre el lado que cubren
+    // al menos el 30% de su longitud.
+    let tramo = |fijo: f32, por_x: bool, de: f32, a: f32| -> bool {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for q in p {
+            let (f, v) = if por_x { (q.0, q.1) } else { (q.1, q.0) };
+            if (f - fijo).abs() <= 0.5 {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        hi - lo >= 0.3 * (a - de)
+    };
+    if !tramo(x0, true, y0, y1)
+        || !tramo(x1, true, y0, y1)
+        || !tramo(y0, false, x0, x1)
+        || !tramo(y1, false, x0, x1)
+    {
+        return false;
+    }
+    for (cx, cy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        if p.iter().any(|q| dist_puntos(*q, (cx, cy)) < 0.5) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Clasifica un dibujo por sus polilíneas (coordenadas locales, y
 /// hacia abajo) como forma nativa de Word (v0.10, regla híbrida):
 /// línea, rectángulo, triángulo o elipse. Cualquier otra cosa
@@ -924,6 +988,8 @@ pub(crate) fn clasificar_forma(polilineas: &[Vec<(f32, f32)>]) -> Option<FormaNa
         _ => {
             if pts.len() >= 16 && encaja_elipse(&pts) {
                 Some(FormaNativa::Elipse)
+            } else if es_rectangulo_redondeado(&pts) {
+                Some(FormaNativa::Rectangulo)
             } else {
                 None
             }
@@ -2588,6 +2654,64 @@ mod pruebas_formas_v051 {
                 "círculo r={r}"
             );
         }
+    }
+
+    /// Polilínea de un rectángulo de esquinas redondeadas como la
+    /// deja el aplanador: lados rectos y 4 arcos de 16 muestras.
+    fn polilinea_round_rect(x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> Vec<(f32, f32)> {
+        use std::f32::consts::PI;
+        let mut pts: Vec<(f32, f32)> = Vec::new();
+        let arco = |pts: &mut Vec<(f32, f32)>, cx: f32, cy: f32, a0: f32, a1: f32| {
+            for k in 0..=16 {
+                let a = a0 + (a1 - a0) * k as f32 / 16.0;
+                pts.push((cx + r * a.cos(), cy + r * a.sin()));
+            }
+        };
+        pts.push((x0 + r, y0));
+        pts.push((x1 - r, y0));
+        arco(&mut pts, x1 - r, y0 + r, -PI / 2.0, 0.0);
+        pts.push((x1, y1 - r));
+        arco(&mut pts, x1 - r, y1 - r, 0.0, PI / 2.0);
+        pts.push((x0 + r, y1));
+        arco(&mut pts, x0 + r, y1 - r, PI / 2.0, PI);
+        pts.push((x0, y0 + r));
+        arco(&mut pts, x0 + r, y0 + r, PI, 3.0 * PI / 2.0);
+        pts.push(pts[0]);
+        pts
+    }
+
+    /// (v0.61, R15) El panel ¡ATENCIÓN! de oficio (roundRect
+    /// 504×44 r=6 de reportlab) es rectángulo, no imagen.
+    #[test]
+    fn rectangulo_redondeado_reportlab_es_rectangulo() {
+        let pts = polilinea_round_rect(0.0, 0.0, 504.0, 44.0, 6.0);
+        assert_eq!(clasificar_forma(&[pts]), Some(FormaNativa::Rectangulo));
+        // Radio mayor (r=18 en el mismo panel) también.
+        let pts = polilinea_round_rect(0.0, 0.0, 504.0, 44.0, 18.0);
+        assert_eq!(clasificar_forma(&[pts]), Some(FormaNativa::Rectangulo));
+    }
+
+    /// (v0.61, R15) Un estadio (extremos totalmente redondos,
+    /// r = h/2) no tiene tramo recto en los lados cortos: queda
+    /// fuera, como límite declarado.
+    #[test]
+    fn estadio_no_es_rectangulo_redondeado() {
+        use std::f32::consts::PI;
+        let (x0, y0, x1, y1, r) = (0.0f32, 0.0, 504.0, 44.0, 22.0);
+        let mut pts: Vec<(f32, f32)> = Vec::new();
+        pts.push((x0 + r, y0));
+        pts.push((x1 - r, y0));
+        for k in 0..=16 {
+            let a = -PI / 2.0 + PI * k as f32 / 16.0;
+            pts.push((x1 - r + r * a.cos(), y0 + r + r * a.sin()));
+        }
+        pts.push((x0 + r, y1));
+        for k in 0..=16 {
+            let a = PI / 2.0 + PI * k as f32 / 16.0;
+            pts.push((x0 + r + r * a.cos(), y0 + r + r * a.sin()));
+        }
+        pts.push(pts[0]);
+        assert_eq!(clasificar_forma(&[pts]), None);
     }
 
     /// Relleno y trazo del mismo camino se fusionan en una sola forma

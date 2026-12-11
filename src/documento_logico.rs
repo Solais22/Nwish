@@ -21,6 +21,10 @@ pub enum Estilo {
     /// Heading 3 (v0.14): solo llega por rol H3-H6 del árbol de
     /// estructura; el tamaño por sí solo nunca da este nivel.
     Titulo3,
+    /// Entrada de bibliografía (v0.61, R18): un párrafo que empieza
+    /// por «[n]» con sangría francesa (el estilo Referencia lleva
+    /// w:hanging). Como el cuerpo en tamaño y espaciado.
+    Referencia,
 }
 
 /// Información de lista de un párrafo (numeración real de Word).
@@ -1014,6 +1018,11 @@ pub struct ReporteReconstruccion {
     /// Cuadros de texto flotantes descartados porque su texto ya vive
     /// en las celdas de tabla de la misma página (v0.48, W4-1).
     pub cuadros_duplicados_celda: usize,
+    /// Rectángulos anclados con relleno descartados porque son el
+    /// fondo de una fila de tabla sombreada del mismo color (v0.61,
+    /// R14): la fila ya lleva ese fondo y la forma duplicada se
+    /// salía de la tabla.
+    pub fondos_duplicados_quitados: usize,
     /// El pie trae número de página y se escribió como campo PAGE
     /// (v0.11).
     pub pie_numero: bool,

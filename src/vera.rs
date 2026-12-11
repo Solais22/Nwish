@@ -98,8 +98,30 @@ pub struct ResumenComparador {
     /// (v0.58) Desviaciones de hueco de la última pasada, en orden
     /// de documento (tope 50).
     pub huecos: Vec<DesviacionHueco>,
+    /// (v0.61, R22) Desviaciones de contención de la última pasada:
+    /// relaciones entre elementos (texto dentro de su forma, fondo
+    /// sin duplicar, dos columnas) que la geometría suelta no ve.
+    /// Solo informe, como los huecos: la corrección pertenece a la
+    /// reconstrucción, no a VERA.
+    pub desviaciones_contencion: usize,
+    pub contencion: Vec<DesviacionContencion>,
     /// Algo falló y se entregó el borrador sin ajustar (el motivo).
     pub fallo: Option<String>,
+}
+
+/// Una desviación de contención (v0.61, R22): una relación entre
+/// elementos del PDF que el DOCX rompe (el texto de un panel sale
+/// suelto, un fondo va delante del texto, un fondo de fila de tabla
+/// se duplica como forma, las dos columnas se pierden).
+#[derive(Debug, Clone)]
+pub struct DesviacionContencion {
+    /// Clase: "texto fuera de su forma", "fondo delante del texto",
+    /// "fondo duplicado", "dos columnas perdidas".
+    pub kind: &'static str,
+    /// Fragmento del texto o elemento afectado.
+    pub texto: String,
+    /// Página del PDF donde está.
+    pub pagina_pdf: usize,
 }
 
 /// Una desviación de hueco vertical (v0.58): entre dos elementos
@@ -192,6 +214,18 @@ impl ResumenComparador {
                 h.texto_a, h.texto_b, h.hueco_docx_pt, h.hueco_pdf_pt, h.pagina_pdf
             ));
         }
+        if self.desviaciones_contencion > 0 {
+            s.push_str(&format!(
+                "; contención: {} desviación(es)",
+                self.desviaciones_contencion
+            ));
+            for d in self.contencion.iter().take(3) {
+                s.push_str(&format!(
+                    "; {} «{}» (p. {})",
+                    d.kind, d.texto, d.pagina_pdf
+                ));
+            }
+        }
         s
     }
 }
@@ -214,6 +248,9 @@ pub struct AnclaWord {
     pub detras: bool,
     /// Primer color de relleno (a:srgbClr) del ancla, si lo trae.
     pub color_relleno: Option<(u8, u8, u8)>,
+    /// Texto dentro de la forma (w:t de su txbxContent), si lo trae
+    /// (v0.61, R22: contención texto-dentro-de-forma).
+    pub texto: String,
     /// positionH/V con relativeFrom="page": los offsets son
     /// coordenadas de página y se pueden comparar con el PDF.
     /// Si no es de página, el ancla no se compara.
@@ -351,6 +388,9 @@ pub struct GeometriaWord {
     /// (v0.58) TODOS los párrafos de cuerpo en orden de documento,
     /// con su espaciado efectivo: mide los huecos verticales.
     pub flujo: Vec<ParrafoFlujo>,
+    /// (v0.61, R22) El borrador trae al menos una sección a ≥2
+    /// columnas (w:cols w:num≥2): contención de dos columnas.
+    pub tiene_columnas: bool,
 }
 
 /// Lee un atributo de un elemento quick-xml como cadena.
@@ -425,6 +465,8 @@ struct AnclaEnCurso {
     nombre: String,
     detras: bool,
     color_relleno: Option<(u8, u8, u8)>,
+    /// Texto dentro de la forma (w:t de su txbxContent).
+    texto: String,
     /// positionH referido a la página (se exige junto con rel_v).
     rel_h: bool,
     /// positionV referido a la página (se exige junto con rel_h).
@@ -479,6 +521,8 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
     let mut en_ppr = false;
     let mut en_txbx: usize = 0;
     let mut en_t = false;
+    // (v0.61, R22) Dentro de un w:t del txbxContent de un ancla.
+    let mut en_t_forma = false;
     // Estado dentro de un ancla / inline.
     let mut ancla: Option<AnclaEnCurso> = None;
     let mut eje_pos: Option<bool> = None; // Some(true)=H, Some(false)=V
@@ -495,6 +539,17 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                 profundidad += 1;
                 let nombre = e.name();
                 let n = nombre.as_ref();
+                // (v0.61, R22) w:cols con hijos (w:col): igual que
+                // el autocerrado de abajo.
+                if n == b"w:cols" {
+                    if let Some(v) = atributo(&e, b"w:num") {
+                        if let Ok(num) = v.parse::<u32>() {
+                            if num >= 2 {
+                                geo.tiene_columnas = true;
+                            }
+                        }
+                    }
+                }
                 if profundidad == 3 && n == b"w:p" {
                     let mut p = ParrafoEnCurso::default();
                     p.posicion = posicion_cuerpo;
@@ -512,6 +567,10 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                         en_txbx += 1;
                     } else if n == b"w:t" && en_txbx == 0 {
                         en_t = true;
+                    } else if n == b"w:t" && en_txbx > 0 && ancla.is_some() {
+                        // (v0.61, R22) Texto dentro de la forma del
+                        // ancla: se recoge para la contención.
+                        en_t_forma = true;
                     } else if n == b"w:r" && en_txbx == 0 {
                         if let Some(p) = parrafo.as_mut() {
                             p.tiene_runs = true;
@@ -642,6 +701,19 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                 // tocar la profundidad (no abre ni cierra nada).
                 let nombre = e.name();
                 let n = nombre.as_ref();
+                // (v0.61, R22) Sección a ≥2 columnas (w:cols de un
+                // sectPr, de párrafo o final): contención de dos
+                // columnas. Va fuera de la guarda de párrafo: el
+                // sectPr final no está dentro de ningún w:p.
+                if n == b"w:cols" {
+                    if let Some(v) = atributo(&e, b"w:num") {
+                        if let Ok(num) = v.parse::<u32>() {
+                            if num >= 2 {
+                                geo.tiene_columnas = true;
+                            }
+                        }
+                    }
+                }
                 if parrafo.is_some() {
                     if n == b"w:bookmarkStart" {
                         if let Some(p) = parrafo.as_mut() {
@@ -775,6 +847,13 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                             p.texto.push_str(&t);
                         }
                     }
+                } else if en_t_forma {
+                    // (v0.61, R22) Texto dentro de la forma.
+                    if let Ok(t) = e.unescape() {
+                        if let Some(a) = ancla.as_mut() {
+                            a.texto.push_str(&t);
+                        }
+                    }
                 } else if en_pos_offset {
                     if let Ok(t) = e.unescape() {
                         if let Ok(v) = t.trim().parse::<i64>() {
@@ -796,6 +875,7 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                     en_txbx = en_txbx.saturating_sub(1);
                 } else if n == b"w:t" {
                     en_t = false;
+                    en_t_forma = false;
                 } else if n == b"wp:positionH" || n == b"wp:positionV" {
                     eje_pos = None;
                 } else if n == b"wp:posOffset" {
@@ -810,6 +890,7 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                             nombre: a.nombre,
                             detras: a.detras,
                             color_relleno: a.color_relleno,
+                            texto: a.texto,
                             // Solo vale si AMBOS ejes se refieren a la
                             // página (el escritor siempre lo hace así;
                             // un solo eje sería otro anclaje).
@@ -2526,6 +2607,207 @@ fn medir_huecos(
     }
 }
 
+/// Contención (v0.61, R22): relaciones entre elementos que la
+/// geometría suelta no ve. Solo informe, sin ajuste: la corrección
+/// pertenece a la reconstrucción. Tres comprobaciones sobre paneles
+/// del PDF (relleno con texto dentro) y una sobre columnas:
+/// 1. Texto fuera de su forma (oficio b): el panel no llegó a forma
+///    nativa (rasterizado o ausente) y su texto sale suelto — el
+///    panel quedó vacío y el texto aparte.
+/// 2. Fondo delante del texto: una forma nativa en la posición del
+///    panel con behindDoc=0 mientras el texto del panel está suelto
+///    (lo tapa).
+/// 3. Fondo duplicado (oficio e): una forma nativa con relleno en la
+///    posición del panel cuyo texto no está suelto ni dentro de la
+///    forma: vive en una tabla — la forma duplica el fondo de fila.
+/// 4. Dos columnas perdidas (oficio f): alguna página trae texto en
+///    dos bandas claras y el borrador no trae ninguna sección a ≥2
+///    columnas.
+fn medir_contencion(
+    geo: &GeometriaWord,
+    lineas: &[LineaPdf],
+    candidatos: &[CandidatoPdf],
+    resumen: &mut ResumenComparador,
+    config: &Config,
+) {
+    let mut desv: Vec<DesviacionContencion> = Vec::new();
+    // Texto suelto del DOCX, compacto, para buscar el texto del panel.
+    // Un texto corto solo vale exacto (un «nuevo» suelto aparece en
+    // cualquier párrafo de cuerpo); uno largo vale por contenido.
+    // Devuelve (está suelto, es título): un texto que aparece suelto
+    // como título (una banda de título) no es un panel vacío, aunque
+    // también aparezca suelto como cuerpo (p. ej. en el índice).
+    let parrafo_suelto = |t: &str| -> (bool, bool) {
+        if t.is_empty() {
+            return (false, false);
+        }
+        let mut suelto = false;
+        let mut es_titulo = false;
+        for p in &geo.parrafos {
+            let s = compacto(&p.texto);
+            if s == t
+                || (t.len() >= 8 && s.contains(t))
+                || (s.len() >= 10 && t.contains(s.as_str()))
+            {
+                suelto = true;
+                if let Some(e) = &p.estilo {
+                    if e.starts_with("Heading") {
+                        es_titulo = true;
+                    }
+                }
+            }
+        }
+        (suelto, es_titulo)
+    };
+    for r in candidatos.iter().filter(|c| c.kind == KindPdf::Relleno) {
+        // Líneas de texto dentro del panel (misma página).
+        let dentro: Vec<&LineaPdf> = lineas
+            .iter()
+            .filter(|l| {
+                l.pagina == r.pagina
+                    && l.y >= r.y - 1.0
+                    && l.y <= r.y + r.alto + 1.0
+                    && l.x >= r.x - 1.0
+                    && l.x1 <= r.x + r.ancho + 1.0
+            })
+            .collect();
+        if dentro.is_empty() {
+            continue;
+        }
+        let texto_panel = compacto(
+            &dentro
+                .iter()
+                .map(|l| l.texto.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        if texto_panel.len() < 5 {
+            continue;
+        }
+        let etiqueta = recortar(&dentro[0].texto);
+        // Ancla del DOCX en la posición del panel (posición + tamaño;
+        // si hay varias, manda la que coincide en color de relleno).
+        let mut ancla: Option<&AnclaWord> = None;
+        for a in &geo.anclas {
+            if !a.relativo_pagina {
+                continue;
+            }
+            if (a.x_pt - r.x).abs() > config.comparador_tol_pos_pt
+                || (a.y_pt - r.y).abs() > config.comparador_tol_pos_pt
+                || (a.ancho_pt - r.ancho).abs() > config.comparador_tol_tam_pt * 2.0
+                || (a.alto_pt - r.alto).abs() > config.comparador_tol_tam_pt * 2.0
+            {
+                continue;
+            }
+            if let Some(c) = r.color {
+                if a.color_relleno == Some(c) {
+                    ancla = Some(a);
+                    break;
+                }
+            }
+            if ancla.is_none() {
+                ancla = Some(a);
+            }
+        }
+        let (suelto, es_titulo) = parrafo_suelto(&texto_panel);
+        let en_forma = ancla
+            .map(|a| {
+                let t = compacto(&a.texto);
+                !t.is_empty() && (t.contains(&texto_panel) || texto_panel.contains(&t))
+            })
+            .unwrap_or(false);
+        match ancla {
+            Some(a) if a.clase() == "forma" || a.clase() == "cuadro" => {
+                if !a.detras && suelto && !en_forma {
+                    desv.push(DesviacionContencion {
+                        kind: "fondo delante del texto",
+                        texto: etiqueta,
+                        pagina_pdf: r.pagina,
+                    });
+                } else if !suelto && !en_forma && !geo.tablas.is_empty() {
+                    desv.push(DesviacionContencion {
+                        kind: "fondo duplicado",
+                        texto: etiqueta,
+                        pagina_pdf: r.pagina,
+                    });
+                }
+            }
+            _ => {
+                // Sin forma nativa (rasterizado o ausente) y el texto
+                // suelto como cuerpo: el panel quedó vacío y el texto
+                // aparte. Solo paneles bajos (un rótulo, no un área
+                // de figura ni una portada) y texto de cuerpo (no un
+                // título sobre su banda).
+                if suelto && !es_titulo && r.alto <= 120.0 {
+                    desv.push(DesviacionContencion {
+                        kind: "texto fuera de su forma",
+                        texto: etiqueta,
+                        pagina_pdf: r.pagina,
+                    });
+                }
+            }
+        }
+    }
+    // Dos columnas perdidas: alguna página con texto en dos bandas
+    // claras (izquierda y derecha, ≥4 renglones cada una y ambas
+    // extendidas en vertical — un membrete o logotipo lateral no es
+    // una columna) y ninguna sección a ≥2 columnas en el borrador.
+    if !geo.tiene_columnas {
+        let mut paginas: Vec<usize> = lineas.iter().map(|l| l.pagina).collect();
+        paginas.sort_unstable();
+        paginas.dedup();
+        for pagina in paginas {
+            let ls: Vec<&LineaPdf> = lineas.iter().filter(|l| l.pagina == pagina).collect();
+            if ls.len() < 8 {
+                continue;
+            }
+            let xmin = ls.iter().map(|l| l.x).fold(f32::INFINITY, f32::min);
+            let xmax = ls.iter().map(|l| l.x1).fold(0.0f32, f32::max);
+            if !(xmin.is_finite() && xmax > xmin) {
+                continue;
+            }
+            let medio = (xmin + xmax) / 2.0;
+            let (mut izq, mut der) = (0usize, 0usize);
+            let (mut y_izq0, mut y_izq1, mut y_der0, mut y_der1) =
+                (f32::INFINITY, 0.0f32, f32::INFINITY, 0.0f32);
+            for l in &ls {
+                let c = (l.x + l.x1) / 2.0;
+                if c < medio - 15.0 {
+                    izq += 1;
+                    y_izq0 = y_izq0.min(l.y);
+                    y_izq1 = y_izq1.max(l.y);
+                } else if c > medio + 15.0 {
+                    der += 1;
+                    y_der0 = y_der0.min(l.y);
+                    y_der1 = y_der1.max(l.y);
+                }
+            }
+            // Densidad de renglón: un texto corrido a dos columnas
+            // lleva ~7 renglones por cada 100 pt; un formulario
+            // reparte rótulos sueltos por la página (primaria: 13
+            // renglones en 414 pt = 3,1/100 pt) y no es dos columnas.
+            let dens_izq = izq as f32 / ((y_izq1 - y_izq0) / 100.0).max(1.0);
+            let dens_der = der as f32 / ((y_der1 - y_der0) / 100.0).max(1.0);
+            if izq >= 8
+                && der >= 8
+                && y_izq1 - y_izq0 >= 100.0
+                && y_der1 - y_der0 >= 100.0
+                && dens_izq >= 5.0
+                && dens_der >= 5.0
+            {
+                desv.push(DesviacionContencion {
+                    kind: "dos columnas perdidas",
+                    texto: format!("página {} ({}+{} renglones)", pagina, izq, der),
+                    pagina_pdf: pagina,
+                });
+                break;
+            }
+        }
+    }
+    resumen.desviaciones_contencion = desv.len();
+    resumen.contencion = desv.into_iter().take(50).collect();
+}
+
 fn medir_ajustes(
     doc: &DocumentoSalida,
     geo: &GeometriaWord,
@@ -2545,6 +2827,8 @@ fn medir_ajustes(
     resumen.comparados_hueco = 0;
     resumen.desviaciones_hueco = 0;
     resumen.huecos.clear();
+    resumen.desviaciones_contencion = 0;
+    resumen.contencion.clear();
     let sec = secuencias_modelo(doc);
     let mut ajustes: Vec<Ajuste> = Vec::new();
     ajustes.extend(medir_anclas(doc, geo, &sec, candidatos, lineas, resumen, config));
@@ -2555,6 +2839,8 @@ fn medir_ajustes(
     medir_inlines(doc, geo, &sec, resumen, config);
     // (v0.58) Huecos verticales: solo informe, sin ajuste.
     medir_huecos(geo, lineas, indice, candidatos, resumen, config);
+    // (v0.61, R22) Contención: solo informe, sin ajuste.
+    medir_contencion(geo, lineas, candidatos, resumen, config);
     ajustes
 }
 
@@ -3152,6 +3438,7 @@ mod pruebas {
                 ind_pt: 0.0,
                 posicion: 0,
             }],
+            tiene_columnas: false,
             flujo: vec![],
         };
         let sec = secuencias_modelo(&doc);
@@ -3199,6 +3486,7 @@ mod pruebas {
             ],
             tablas: vec![],
             flujo: vec![],
+            tiene_columnas: false,
         };
         let sec = secuencias_modelo(&doc);
         assert_eq!(sec.parrafos.len(), 3);
@@ -3693,5 +3981,164 @@ mod pruebas {
         let r = medir_huecos_geo(f, tablas, &lineas, &[]);
         assert_eq!(r.comparados_hueco, 0, "el par con tabla no se mide");
         assert_eq!(r.desviaciones_hueco, 0);
+    }
+
+    // (v0.61, R22) Contención: helpers y casos.
+    fn parrafo_word(texto: &str) -> ParrafoWord {
+        ParrafoWord {
+            texto: texto.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn ancla_forma(detras: bool, texto: &str) -> AnclaWord {
+        AnclaWord {
+            x_pt: 100.0,
+            y_pt: 100.0,
+            ancho_pt: 200.0,
+            alto_pt: 30.0,
+            nombre: "Forma 1".to_string(),
+            detras,
+            color_relleno: Some((31, 78, 121)),
+            texto: texto.to_string(),
+            relativo_pagina: true,
+        }
+    }
+
+    fn panel_con_texto() -> (Vec<LineaPdf>, Vec<CandidatoPdf>) {
+        let lineas = vec![linea("¡ATENCIÓN! Texto del panel", 110.0, 115.0, 12.0)];
+        let cands = vec![CandidatoPdf {
+            x: 100.0,
+            y: 100.0,
+            ancho: 200.0,
+            alto: 30.0,
+            color: Some((31, 78, 121)),
+            kind: KindPdf::Relleno,
+            pagina: 1,
+        }];
+        (lineas, cands)
+    }
+
+    fn medir_contencion_geo(
+        geo: &GeometriaWord,
+        lineas: &[LineaPdf],
+        cands: &[CandidatoPdf],
+    ) -> ResumenComparador {
+        let mut r = ResumenComparador::default();
+        medir_contencion(geo, lineas, cands, &mut r, &Config::default());
+        r
+    }
+
+    #[test]
+    fn r22_texto_fuera_de_su_forma_sin_ancla() {
+        // (v0.61, R22) Oficio (b): panel sin forma nativa y su texto
+        // como párrafo suelto — el panel quedó vacío y el texto aparte.
+        let (lineas, cands) = panel_con_texto();
+        let geo = GeometriaWord {
+            parrafos: vec![parrafo_word("¡ATENCIÓN! Texto del panel")],
+            ..Default::default()
+        };
+        let r = medir_contencion_geo(&geo, &lineas, &cands);
+        assert_eq!(r.desviaciones_contencion, 1, "una desviación: {:?}", r.contencion);
+        assert_eq!(r.contencion[0].kind, "texto fuera de su forma");
+    }
+
+    #[test]
+    fn r22_fondo_delante_del_texto() {
+        // (v0.61, R22) Forma nativa en la posición del panel con
+        // behindDoc=0 y el texto del panel suelto: lo tapa.
+        let (lineas, cands) = panel_con_texto();
+        let geo = GeometriaWord {
+            anclas: vec![ancla_forma(false, "")],
+            parrafos: vec![parrafo_word("¡ATENCIÓN! Texto del panel")],
+            ..Default::default()
+        };
+        let r = medir_contencion_geo(&geo, &lineas, &cands);
+        assert_eq!(r.desviaciones_contencion, 1, "una desviación: {:?}", r.contencion);
+        assert_eq!(r.contencion[0].kind, "fondo delante del texto");
+    }
+
+    #[test]
+    fn r22_fondo_duplicado() {
+        // (v0.61, R22) Oficio (e): forma con relleno en la posición
+        // del panel cuyo texto no está suelto ni dentro de la forma:
+        // vive en una tabla — la forma duplica el fondo de fila.
+        let (lineas, cands) = panel_con_texto();
+        let geo = GeometriaWord {
+            anclas: vec![ancla_forma(true, "")],
+            tablas: vec![TablaWord::default()],
+            ..Default::default()
+        };
+        let r = medir_contencion_geo(&geo, &lineas, &cands);
+        assert_eq!(r.desviaciones_contencion, 1, "una desviación: {:?}", r.contencion);
+        assert_eq!(r.contencion[0].kind, "fondo duplicado");
+    }
+
+    #[test]
+    fn r22_panel_fondo_con_texto_suelto_no_es_desviacion() {
+        // (v0.61, R22) Patrón R11: fondo detrás (behindDoc=1) con el
+        // texto suelto encima — legítimo, no es defecto.
+        let (lineas, cands) = panel_con_texto();
+        let geo = GeometriaWord {
+            anclas: vec![ancla_forma(true, "")],
+            parrafos: vec![parrafo_word("¡ATENCIÓN! Texto del panel")],
+            ..Default::default()
+        };
+        let r = medir_contencion_geo(&geo, &lineas, &cands);
+        assert_eq!(r.desviaciones_contencion, 0, "sin desviaciones: {:?}", r.contencion);
+    }
+
+    #[test]
+    fn r22_panel_con_texto_dentro_no_es_desviacion() {
+        // (v0.61, R22) Patrón R14c: el texto está dentro de la forma
+        // (txbxContent) — legítimo, no es defecto.
+        let (lineas, cands) = panel_con_texto();
+        let geo = GeometriaWord {
+            anclas: vec![ancla_forma(false, "¡ATENCIÓN! Texto del panel")],
+            ..Default::default()
+        };
+        let r = medir_contencion_geo(&geo, &lineas, &cands);
+        assert_eq!(r.desviaciones_contencion, 0, "sin desviaciones: {:?}", r.contencion);
+    }
+
+    #[test]
+    fn r22_dos_columnas_perdidas() {
+        // (v0.61, R22) Oficio (f): una página con texto en dos
+        // bandas claras, ambas extendidas en vertical y densas
+        // (texto corrido, no rótulos sueltos), y ninguna sección a
+        // ≥2 columnas.
+        let mut lineas: Vec<LineaPdf> = Vec::new();
+        for i in 0..8 {
+            lineas.push(linea("Texto de la columna izquierda", 100.0, 100.0 + i as f32 * 15.0, 10.0));
+            lineas.push(linea("Texto de la columna derecha", 400.0, 100.0 + i as f32 * 15.0, 10.0));
+        }
+        let geo = GeometriaWord::default();
+        let r = medir_contencion_geo(&geo, &lineas, &[]);
+        assert_eq!(r.desviaciones_contencion, 1, "una desviación: {:?}", r.contencion);
+        assert_eq!(r.contencion[0].kind, "dos columnas perdidas");
+        // Con sección a 2 columnas, no hay desviación.
+        let geo2 = GeometriaWord {
+            tiene_columnas: true,
+            ..Default::default()
+        };
+        let r2 = medir_contencion_geo(&geo2, &lineas, &[]);
+        assert_eq!(r2.desviaciones_contencion, 0, "sin desviaciones: {:?}", r2.contencion);
+    }
+
+    #[test]
+    fn r22_lector_captura_texto_de_forma_y_columnas() {
+        // (v0.61, R22) El lector recoge el texto del txbxContent del
+        // ancla y marca tiene_columnas con w:cols num=2.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+<w:body>
+<w:p><w:pPr><w:sectPr><w:cols w:num="2" w:space="720"/></w:sectPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>
+<w:p><w:r><w:drawing><wp:anchor behindDoc="1"><wp:positionH relativeFrom="page"><wp:posOffset>1270000</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>1270000</wp:posOffset></wp:positionV><wp:extent cx="2540000" cy="381000"/><wp:docPr id="1" name="Forma 1"/><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>Texto dentro</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>
+</w:body>
+</w:document>"#;
+        let geo = leer_geometria_xml(xml).expect("geometría");
+        assert!(geo.tiene_columnas, "w:cols num=2 marca columnas");
+        assert_eq!(geo.anclas.len(), 1, "un ancla");
+        assert_eq!(geo.anclas[0].texto, "Texto dentro", "texto de la forma");
     }
 }

@@ -31,6 +31,29 @@ pub(crate) fn fila_con_huecos(
     pares.into_iter().map(|(_, _, el)| el).collect()
 }
 
+/// (v0.61, R18) Inicio de una entrada de bibliografía: el texto
+/// empieza por «[dígitos]» («[1]», «[14]», «[52]»). Es el marcador
+/// de una lista de referencias, no un ítem de lista numerada.
+pub(crate) fn es_inicio_referencia_texto(t: &str) -> bool {
+    let t = t.trim_start();
+    if !t.starts_with('[') {
+        return false;
+    }
+    let b = t.as_bytes();
+    let mut i = 1usize;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 1 && i < b.len() && b[i] == b']'
+}
+
+/// (v0.61, R18) Inicio de una entrada de bibliografía: la línea
+/// empieza por «[dígitos]» («[1]», «[14]», «[52]»). Es el marcador
+/// de una lista de referencias, no un ítem de lista numerada.
+pub(crate) fn es_inicio_referencia(linea: &Linea, config: &Config) -> bool {
+    es_inicio_referencia_texto(&texto_linea(linea, config))
+}
+
 /// Un bloque del documento reconstruido.
 
 // (v0.36) Este grupo vive ahora en `crate::lineas`.
@@ -161,10 +184,11 @@ pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcad
     let mut chars = t.chars();
     let primero = chars.next()?;
     // Viñeta: • ◦ ▪ ▸ – — - * · y los caracteres de viñeta del área de
-    // uso privado que usan Word/LibreOffice en sus PDF (U+F0B7, U+F0A7).
+    // uso privado que usan Word/LibreOffice en sus PDF (U+F0B7, U+F0A7),
+    // más U+007F: reportlab escribe • como byte 0x7F (WinAnsi).
     if matches!(
         primero,
-        '•' | '◦' | '▪' | '▸' | '–' | '—' | '-' | '*' | '·' | '\u{f0b7}' | '\u{f0a7}'
+        '•' | '◦' | '▪' | '▸' | '–' | '—' | '-' | '*' | '·' | '\u{f0b7}' | '\u{f0a7}' | '\u{7f}'
     ) {
         let segundo = chars.next();
         if segundo.is_none() || segundo.map(|c| c.is_whitespace()).unwrap_or(false) {
@@ -756,6 +780,29 @@ mod pruebas_listas {
         let m = marcador_de_linea(&real, &config).expect("IV. es marcador");
         assert!(m.numerada);
         assert_eq!(m.valor, Some(4));
+    }
+
+    #[test]
+    fn vineta_0x7f_es_marcador() {
+        // (v0.61, R19) reportlab escribe • como byte 0x7F (WinAnsi):
+        // una línea que empieza por U+007F seguida de espacio es viñeta.
+        let config = Config::default();
+        let l = linea(
+            vec![fragmento("\u{7f} Frenos: las pastillas", 72.0, 100.0, 11.0, 120.0)],
+            100.0,
+            11.0,
+        );
+        let m = marcador_de_linea(&l, &config).expect("0x7F es viñeta");
+        assert!(!m.numerada);
+        assert_eq!(m.ancho, 1);
+        // U+007F en medio del texto no es marcador: solo manda el
+        // primer carácter de la línea.
+        let l = linea(
+            vec![fragmento("Texto \u{7f} más", 72.0, 100.0, 11.0, 80.0)],
+            100.0,
+            11.0,
+        );
+        assert!(marcador_de_linea(&l, &config).is_none());
     }
 
     #[test]

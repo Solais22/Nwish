@@ -6,8 +6,9 @@
 //! motor decía 100,0% en el padrón y no veía el título solapado sobre
 //! el membrete, la banda más oscura ni los nombres partidos en dos
 //! renglones (comparación padrón v0.43, 2026-12-05). Este módulo mira
-//! la IMAGEN: renderiza el .docx con LibreOffice y el PDF original
-//! con pdftoppm (eso lo hace el binario `vera-ojos`, no este módulo)
+//! la IMAGEN: renderiza el .docx con WordCraft y el PDF original
+//! con pdftoppm (eso lo hace el binario `vera-ojos`, no este módulo;
+//! v0.61, R26: antes LibreOffice, ya no se usa para comparar imágenes)
 //! y compara los píxeles, por página y por zona, para decir DÓNDE
 //! está el desajuste.
 //!
@@ -87,7 +88,7 @@
 //! - A 100 ppp un punto son ~1,39 px: las medidas son aproximadas
 //!   (±1-2 niveles de gris por el antialiasing y el JPEG). Los
 //!   umbrales están puestos con ese margen (ver las consts).
-//! - Este módulo es PURO (no llama a LibreOffice ni a pdftoppm, no
+//! - Este módulo es PURO (no llama a WordCraft ni a pdftoppm, no
 //!   toca disco): recibe imágenes en gris y devuelve medidas. El
 //!   render y la orquestación viven en `src/bin/vera_ojos.rs`, para
 //!   no tocar el flujo de conversión.
@@ -116,7 +117,7 @@
 //!   42 pt: la guarda de alineación la salta); 0,0% en el control.
 //!   Umbral: > 1%.
 //! - Banda (tira gris): 141 en el PDF y 136–137 en el Word en este
-//!   render de LibreOffice (NO reproduce el 73 de la comparación
+//!   render de LibreOffice (v0.61, R26: ahora WordCraft; NO reproduce el 73 de la comparación
 //!   v0.43: ver el informe). Umbral de aviso: |Δ| > 25.
 //! - Renglones partidos (pasos cortos de inicio): el PDF trae 0 en
 //!   las 9 páginas muestreadas; el Word trae 56 en total (6 en la
@@ -140,7 +141,7 @@ pub struct ImagenGris {
 
 impl ImagenGris {
     /// Construye desde bytes PNG/JPEG (lo que devuelve pdftoppm o
-    /// LibreOffice). Cualquier formato que lea el crate `image`.
+    /// WordCraft). Cualquier formato que lea el crate `image`.
     /// El gris es luma Rec. 601 (0,299 R + 0,587 G + 0,114 B, la
     /// misma que usa PIL): NO el `to_luma8` del crate (Rec. 709).
     /// La diferencia importa: el logo rojo del membrete da 54 en
@@ -404,7 +405,7 @@ pub fn gris_mediano_en(img: &ImagenGris, x0: u32, y0: u32, x1: u32, y1: u32) -> 
 
 /// Diferencia de gris de la banda entre los dos renders que avisa.
 /// Calibrado: padrón 141 (PDF) frente a 136–137 (Word) en este
-/// render de LibreOffice (el 73 de la comparación v0.43 no se
+/// render de LibreOffice (v0.61, R26: ahora WordCraft; el 73 de la comparación v0.43 no se
 /// reproduce aquí: ver el informe de la entrega).
 pub const UMBRAL_BANDA_GRIS: i32 = 25;
 

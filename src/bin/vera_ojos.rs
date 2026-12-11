@@ -1,6 +1,6 @@
 //! VERA con ojos — herramienta aparte de verificación visual (v0.45).
 //!
-//! Renderiza el .docx con LibreOffice headless a PDF y el PDF
+//! Renderiza el .docx con WordCraft a PDF y el PDF
 //! original con pdftoppm, y compara las IMÁGENES (no la geometría
 //! declarada): por página y por zona, con detectores para la banda
 //! del membrete, el título solapado y los renglones partidos. Es una
@@ -13,11 +13,16 @@
 //!       [--paginas 1,2,100,370] [--salida informe.txt]
 //!       [--overlay DIR] [--mantener-png DIR]
 //!
-//! Requiere en el PATH: `soffice` (LibreOffice), `pdftoppm`,
-//! `pdftotext` y `pdfinfo` (poppler-utils). El trabajo temporal
-//! (el PDF del Word, ~40 MB en el padrón) vive en el directorio
-//! temporal del sistema (`TMPDIR` o /tmp): si /tmp está lleno,
-//! corre con `TMPDIR=~/workspace/... vera-ojos ...`.
+//! Requiere en el PATH: `wordcraft-cli` (WordCraft, el renderizador
+//! de pruebas; se busca también en `$WORDCRAFT_CLI` y en la
+//! instalación conocida de `~/workspace/wordcraft/`), `pdftoppm`,
+//! `pdftotext` y `pdfinfo` (poppler-utils). Ya NO usa LibreOffice
+//! para comparar imágenes (v0.61, R26, orden del usuario
+//! 2026-12-09): WordCraft es el renderizador de pruebas y el
+//! teléfono del usuario en Word real sigue siendo la comprobación
+//! final. El trabajo temporal (el PDF del Word) vive en el
+//! directorio temporal del sistema (`TMPDIR` o /tmp): si /tmp está
+//! lleno, corre con `TMPDIR=~/workspace/... vera-ojos ...`.
 //!
 //! Códigos de salida: 0 = sin desajustes visuales; 2 = se
 //! encontraron desajustes (el informe dice cuáles, con página y
@@ -61,6 +66,43 @@ fn ejecutar(programa: &str, args: &[&str]) -> Result<std::process::Output, Strin
         .args(args)
         .output()
         .map_err(|e| format!("no se pudo ejecutar `{}`: {}", programa, e))
+}
+
+/// Localiza el CLI de WordCraft (v0.61, R26): en `$WORDCRAFT_CLI`,
+/// en el PATH (`wordcraft-cli`) o en la instalación conocida de
+/// `~/workspace/wordcraft/`. Devuelve la ruta a usar.
+fn buscar_wordcraft() -> Result<PathBuf, String> {
+    resolver_wordcraft(std::env::var("WORDCRAFT_CLI").ok())
+}
+
+/// Resolución pura (testeable): `env_cli` es el valor de
+/// `$WORDCRAFT_CLI`, si lo hay.
+fn resolver_wordcraft(env_cli: Option<String>) -> Result<PathBuf, String> {
+    if let Some(ruta) = env_cli {
+        let p = PathBuf::from(&ruta);
+        if p.exists() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "WORDCRAFT_CLI apunta a {} pero no existe",
+            ruta
+        ));
+    }
+    // En el PATH.
+    if let Ok(salida) = Command::new("wordcraft-cli").arg("--version").output() {
+        if salida.status.success() {
+            return Ok(PathBuf::from("wordcraft-cli"));
+        }
+    }
+    // Instalación conocida del workspace.
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home)
+            .join("workspace/wordcraft/bin/wordcraft-0.20.1-linux-x86_64/bin/wordcraft-cli");
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    Err("no se encontró `wordcraft-cli`: ponlo en el PATH o en $WORDCRAFT_CLI (WordCraft v0.20.1 en ~/workspace/wordcraft/bin/)".to_string())
 }
 
 fn paginas_pdf(ruta: &Path) -> Result<u32, String> {
@@ -188,7 +230,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 || tiene_flag(&args, "--ayuda") || tiene_flag(&args, "-h") {
         eprintln!("Uso: vera-ojos original.pdf convertido.docx [--dpi 100] [--paginas 1,2,100] [--salida informe.txt] [--overlay DIR] [--mantener-png DIR]");
-        eprintln!("  Compara por píxeles el render del Word (LibreOffice) con el PDF original.");
+        eprintln!("  Compara por píxeles el render del Word (WordCraft) con el PDF original.");
         eprintln!("  Códigos de salida: 0 sin desajustes, 2 con desajustes, 1 error.");
         exit(if args.len() < 3 { 1 } else { 0 });
     }
@@ -232,40 +274,30 @@ fn correr(
     let mut desajustes: Vec<DesajusteVisual> = Vec::new();
     let mut notas: Vec<String> = Vec::new();
     let resultado = (|| -> Result<(), String> {
-        // 1) Render del Word: .docx -> PDF con LibreOffice.
-        // Perfil propio en el temporal (no el de ~/.config): dos
-        // corridas simultáneas no se bloquean con el .lock del
-        // perfil común, y un bloqueo viejo no tumba la conversión.
-        println!("Renderizando el Word con LibreOffice...");
-        let perfil_lo = tmp.join("lo-profile");
+        // 1) Render del Word: .docx -> PDF con WordCraft (v0.61,
+        // R26). WordCraft escribe el PDF en la ruta dada (no elige
+        // el nombre como hacía LibreOffice con --outdir).
+        println!("Renderizando el Word con WordCraft...");
+        let wc = buscar_wordcraft()?;
+        let pdf_word = tmp.join("word.pdf");
         let salida = ejecutar(
-            "soffice",
+            wc.to_string_lossy().as_ref(),
             &[
-                "--headless",
-                "--norestore",
-                &format!("-env:UserInstallation=file://{}", perfil_lo.display()),
-                "--convert-to",
-                "pdf",
-                "--outdir",
-                tmp.to_string_lossy().as_ref(),
+                "convert",
                 docx.to_string_lossy().as_ref(),
+                pdf_word.to_string_lossy().as_ref(),
             ],
         )?;
         if !salida.status.success() {
             return Err(format!(
-                "LibreOffice no pudo convertir {}: {}",
+                "WordCraft no pudo convertir {}: {}",
                 docx.display(),
                 String::from_utf8_lossy(&salida.stderr)
             ));
         }
-        let mut pdf_word: Option<PathBuf> = None;
-        for e in std::fs::read_dir(tmp).map_err(|e| e.to_string())?.flatten() {
-            if e.path().extension().map(|x| x == "pdf").unwrap_or(false) {
-                pdf_word = Some(e.path());
-            }
+        if !pdf_word.exists() {
+            return Err("WordCraft no dejó el PDF del Word".to_string());
         }
-        let pdf_word = pdf_word
-            .ok_or_else(|| "LibreOffice no dejó el PDF del Word".to_string())?;
 
         // 2) Conteo de páginas y repaginación.
         let n_pdf = paginas_pdf(pdf_original)?;
@@ -441,7 +473,7 @@ fn correr(
     })();
 
     // Informe final. Solo se escribe si el análisis terminó bien:
-    // si hubo un error (p. ej. LibreOffice no convirtió), el
+    // si hubo un error (p. ej. WordCraft no convirtió), el
     // informe parcial diría «Sin desajustes» y mentiría.
     match &resultado {
         Ok(()) => {
@@ -489,4 +521,36 @@ fn correr(
     let _ = std::fs::remove_dir_all(&base_tmp);
     resultado?;
     exit(if desajustes.is_empty() { 0 } else { 2 });
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn r26_wordcraft_cli_por_variable_de_entorno() {
+        // (v0.61, R26) $WORDCRAFT_CLI manda cuando existe.
+        let real = "/home/hatch/workspace/wordcraft/bin/wordcraft-0.20.1-linux-x86_64/bin/wordcraft-cli";
+        let r = resolver_wordcraft(Some(real.to_string()));
+        assert!(r.is_ok(), "la ruta real resuelve: {:?}", r);
+        assert_eq!(r.unwrap().to_string_lossy(), real);
+        // Y una ruta que no existe da error claro, no un fallo
+        // silencioso en el render.
+        let r2 = resolver_wordcraft(Some("/no/existe/wordcraft-cli".to_string()));
+        assert!(r2.is_err(), "ruta inexistente da error: {:?}", r2);
+    }
+
+    #[test]
+    fn r26_wordcraft_cli_por_instalacion_conocida() {
+        // (v0.61, R26) Sin variable, resuelve por la instalación
+        // conocida del workspace (o por el PATH).
+        let r = resolver_wordcraft(None);
+        assert!(r.is_ok(), "resuelve sin variable: {:?}", r);
+        let p = r.unwrap();
+        assert!(
+            p.to_string_lossy().ends_with("wordcraft-cli"),
+            "es el CLI: {}",
+            p.display()
+        );
+    }
 }

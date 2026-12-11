@@ -10,8 +10,8 @@ use crate::reconstruccion::canal_dos_columnas;
 use crate::reconstruccion_figuras::alineacion_imagen;
 use crate::config::Config;
 use crate::reconstruccion_listas::{
-    EstadoListas, TipoLista, despues_de, es_item_valido, marcador_de_linea,
-    partir_lineas_lista_multisegmento, quitar_marcador,
+    EstadoListas, Marcador, TipoLista, despues_de, es_inicio_referencia, es_item_valido,
+    marcador_de_linea, partir_lineas_lista_multisegmento, quitar_marcador,
 };
 
 /// Pre-pase de capitulares (v0.31): una letra grande sola al inicio
@@ -538,9 +538,14 @@ pub(crate) fn lineas_a_parrafos(
             rotulos.push((idx_img, linea.clone()));
             continue;
         }
-        if let Some(marcador) = marcador_de_linea(linea, config)
-            .filter(|m| es_item_valido(m, linea, estado))
-        {
+        // (v0.61, R17) Un encabezado numerado no es un ítem de lista:
+        // su número queda como texto literal y el renglón sigue el
+        // camino normal de párrafo (ver es_titulo_suelto, que lo
+        // separa del cuerpo que le sigue).
+        if let Some(marcador) = marcador_de_linea(linea, config).filter(|m| {
+            es_item_valido(m, linea, estado)
+                && !es_encabezado_numerado(linea, m, tam_cuerpo_pagina, config)
+        }) {
             // Cierra el párrafo anterior y abre un ítem de lista.
             if !actual.is_empty() {
                 // Ítem de lista -> ítem de lista: el hueco entre ambos
@@ -718,6 +723,30 @@ pub(crate) fn lineas_a_parrafos(
             // párrafo se cierra en el camino de abajo.
             let titulo_suelto =
                 es_titulo_suelto(&actual, linea, tam_cuerpo_pagina, config);
+            // (v0.61, R18) Referencias: una entrada que empezó por
+            // «[n]» solo continúa con renglones sangrados que no
+            // empiezan por «[n]» (la sangría francesa del PDF); una
+            // entrada nueva («[n]») nunca se fusiona con la anterior
+            // (la fusión normal las pegaría: misma x y tamaño).
+            let ref_actual =
+                !actual.is_empty() && es_inicio_referencia(&actual[0], config);
+            let ref_linea = es_inicio_referencia(linea, config);
+            if ref_actual
+                && !ref_linea
+                && mismo_tamano
+                && cerca
+                && linea.x > actual[0].x
+                && linea.x - actual[0].x <= 40.0
+            {
+                if es_normal(&actual) {
+                    let razon = hueco / prev.tamano.max(6.0);
+                    if (1.0..=2.5).contains(&razon) {
+                        muestras_paso.push((hueco, prev.tamano));
+                    }
+                }
+                actual.push(linea.clone());
+                continue;
+            }
             if !titulo_suelto && actual_lista.is_some() {
                 // Continuación de un ítem: mismo x de texto y cerca.
                 if mismo_tamano && cerca && (linea.x - actual_x_texto).abs() <= 10.0 {
@@ -731,6 +760,8 @@ pub(crate) fn lineas_a_parrafos(
                     continue;
                 }
             } else if !titulo_suelto
+                && !ref_actual
+                && !ref_linea
                 && mismo_tamano
                 && cerca
                 && (linea.x - actual[0].x).abs() <= 10.0
@@ -1345,12 +1376,67 @@ pub(crate) fn fusionar_lineas_fragmento(
 /// que el título o no va en negrita; una segunda línea del título
 /// envuelto es del mismo tamaño y en negrita, y no dispara. Sin
 /// cuerpo medido (0.0) no se aplica.
+/// (v0.61, R17) Encabezado numerado: un renglón en negrita que
+/// empieza por un número de sección (N. / N.N. / N.N.N., 1–3
+/// componentes) y es mayor que el cuerpo es un encabezado, no un
+/// ítem de lista: el número es parte del título, no un marcador que
+/// quitar. Un ítem de lista real va a tamaño de cuerpo y sin negrita
+/// completa; un encabezado corto (≤10 palabras, la forma de título
+/// de `titulo_por_negrita`) a 11 pt sobre cuerpo de 10 pt es «2.2.»,
+/// no un sub-ítem.
+fn es_encabezado_numerado(
+    linea: &Linea,
+    marcador: &Marcador,
+    tam_cuerpo_pagina: f32,
+    config: &Config,
+) -> bool {
+    if !marcador.numerada
+        || marcador.componentes.is_empty()
+        || marcador.componentes.len() > 3
+    {
+        return false;
+    }
+    // Mayor que el cuerpo pero por debajo del +1,5 pt de R10: a
+    // partir de +1,5 el título numerado sigue el camino R10 (ítem
+    // de lista con Heading, número generado por Word); entre el
+    // cuerpo y +1,5 es R17 (párrafo Heading con número literal).
+    if tam_cuerpo_pagina <= 0.0
+        || linea.tamano <= tam_cuerpo_pagina
+        || linea.tamano >= tam_cuerpo_pagina + 1.5
+    {
+        return false;
+    }
+    let cs = linea.corridas(config);
+    if cs.is_empty()
+        || !cs
+            .iter()
+            .filter(|c| !c.texto.trim().is_empty())
+            .all(|c| c.negrita)
+    {
+        return false;
+    }
+    let texto = texto_linea(linea, config);
+    let palabras = texto.split_whitespace().count();
+    palabras > 0 && palabras <= 10
+}
+
 fn es_titulo_suelto(
     actual: &[Linea],
     linea: &Linea,
     tam_cuerpo_pagina: f32,
     config: &Config,
 ) -> bool {
+    // (v0.61, R17) Encabezado numerado: una sola línea en negrita
+    // con número de sección y mayor que el cuerpo no se fusiona con
+    // el cuerpo que le sigue. El +1,5 pt de abajo no lo cubre: un
+    // «2.2.» a 11 pt sobre cuerpo de 10 pt es encabezado, no cuerpo.
+    if actual.len() == 1 {
+        if let Some(m) = marcador_de_linea(&actual[0], config) {
+            if es_encabezado_numerado(&actual[0], &m, tam_cuerpo_pagina, config) {
+                return true;
+            }
+        }
+    }
     if actual.is_empty() || actual.len() > 2 || tam_cuerpo_pagina <= 0.0 {
         return false;
     }
@@ -2815,6 +2901,18 @@ pub(crate) fn parrafo_de_lineas(
             },
         },
     };
+    // (v0.61, R18) Entrada de bibliografía: un párrafo que empieza
+    // por «[n]» es una referencia, no cuerpo normal: lleva el estilo
+    // Referencia (sangría francesa). No es título: una referencia
+    // no sube a Heading aunque sea corta y en negrita.
+    let estilo = if estilo == Estilo::Normal
+        && !lineas.is_empty()
+        && es_inicio_referencia(&lineas[0], config)
+    {
+        Estilo::Referencia
+    } else {
+        estilo
+    };
     // Centrado: todas las líneas del párrafo van centradas sobre el
     // centro del ÁREA DE TEXTO (su centro a menos de 3 pt). Es ahí
     // donde Word/LO centra realmente un párrafo con jc=center sin
@@ -2908,11 +3006,23 @@ pub(crate) fn parrafo_de_lineas(
     // (v0.45, WC) Centrado en una MITAD del área: un bloque centrado
     // en la mitad izquierda o derecha (dos firmas lado a lado, cada
     // una centrada en su mitad). Solo si todas las líneas centran en
-    // la mitad (≤8 pt) y son cortas (≤92% de la mitad); con más de
+    // la mitad (≤8 pt) y son cortas (≤80% de la mitad); con más de
     // una línea, las x0 deben variar (>3 pt) para no centrar texto
     // justificado o alineado a la izquierda (sus líneas comparten
     // x0). La sangría estrecha la caja a la mitad, así que el centro
     // renderizado es el de la mitad.
+    // (v0.61, R21) Un bloque centrado en una mitad es CORTO y no es
+    // un ítem de lista: el cuerpo a dos columnas llena su columna y
+    // su centro coincide con el de la mitad (la columna ES casi la
+    // mitad), así que sin tope el cuerpo se centraba en la mitad y
+    // la sangría (ancho de media página) era mayor que la columna:
+    // «Page Diversity» salía con w:right="4950" y WordCraft la
+    // dibujaba letra por letra en vertical. El tope era 92%: el
+    // renglón del cuerpo (91,7% de la mitad) pasaba por 0,8 pt. Con
+    // 80% el cuerpo queda fuera y la firma más ancha medida (70,1%
+    // de la mitad, «LIC. MARÍA DE LOURDES ZEA ROSALES») sigue
+    // dentro. Y un ítem de lista nunca es un bloque de firmas: su
+    // sangría francesa hace variar las x0 y burlaba la guarda.
     let mut centrado_mitad: Option<(bool, f32, f32)> = None;
     if !centrado_pagina && !centrado_area && centro_pagina > 0.0 && !lineas.is_empty() {
         let x0_min = lineas
@@ -2940,7 +3050,8 @@ pub(crate) fn parrafo_de_lineas(
                 continue;
             }
             if centros.iter().all(|c| (c.0 - mitad_centro).abs() <= 8.0)
-                && ancho_max <= 0.92 * mitad_ancho
+                && ancho_max <= 0.80 * mitad_ancho
+                && lista.is_none()
                 && (lineas.len() == 1 || x0_dispersion > 3.0)
             {
                 // Izquierda: estrechar por la derecha hasta el centro
@@ -4456,6 +4567,105 @@ mod tests {
     }
 
     #[test]
+    fn r17_encabezado_numerado_11pt_se_separa_con_heading_y_numero_literal() {
+        // (v0.61, R17) «2.2. VLM-based Document Content Extraction»
+        // 11 pt negrita + cuerpo 10 pt misma x: antes salía como
+        // ítem de lista fusionado con su párrafo (el número lo
+        // quitaba el marcador de lista y el cuerpo heredaba su
+        // sangría). Ahora son 2 bloques: el encabezado es párrafo
+        // propio con Heading y el número queda como texto literal.
+        let l1 = linea_frag(
+            "2.2. VLM-based Document Content Extraction",
+            72.0,
+            100.0,
+            11.0,
+            220.0,
+            true,
+        );
+        let l2 = linea_frag(
+            "Document understanding and optical character recognition are crucial tasks.",
+            72.0,
+            113.0,
+            10.0,
+            400.0,
+            false,
+        );
+        let bloques = bloques_r10(&[l1, l2], 10.0);
+        assert_eq!(bloques.len(), 2);
+        assert_eq!(estilo_bloque(&bloques[0].0), Estilo::Titulo2);
+        assert!(!es_lista_bloque(&bloques[0].0));
+        assert_eq!(
+            texto_bloque(&bloques[0].0),
+            "2.2. VLM-based Document Content Extraction"
+        );
+        assert_eq!(estilo_bloque(&bloques[1].0), Estilo::Normal);
+    }
+
+    #[test]
+    fn r17_item_numerado_a_tamano_de_cuerpo_sigue_siendo_lista() {
+        // (v0.61, R17) Guarda: un ítem numerado a tamaño de cuerpo
+        // (10 pt, negrita) NO es encabezado: sigue siendo ítem de
+        // lista con estilo Normal y el número lo genera Word.
+        let l1 = linea_frag("2. Revisar el informe", 72.0, 100.0, 10.0, 150.0, true);
+        let l2 = linea_frag(
+            "El informe se revisa cada trimestre por el equipo.",
+            72.0,
+            113.0,
+            10.0,
+            400.0,
+            false,
+        );
+        let bloques = bloques_r10(&[l1, l2], 10.0);
+        assert!(es_lista_bloque(&bloques[0].0));
+        assert_eq!(estilo_bloque(&bloques[0].0), Estilo::Normal);
+        // El número lo genera Word (el ítem continúa con su cuerpo,
+        // comportamiento existente de lista); lo que importa es que
+        // no subió a Heading ni conservó el número como texto.
+        assert!(texto_bloque(&bloques[0].0).starts_with("Revisar el informe"));
+        assert!(!texto_bloque(&bloques[0].0).starts_with("2. "));
+    }
+
+    #[test]
+    fn r18_referencias_se_agrupan_con_estilo_referencia() {
+        // (v0.61, R18) Dos entradas de bibliografía en una columna:
+        // «[1]…» + continuación sangrada (x 78,4 frente a 63,0) y
+        // «[2]…» + continuación. Antes la fusión normal no unía la
+        // continuación (15,4 pt > 10) y cada renglón salía como
+        // párrafo propio; ahora son 2 párrafos, cada entrada uno,
+        // con estilo Referencia (sangría francesa).
+        let l1 = linea_frag(
+            "[1]Josh Achiam, Steven Adler, Sandhini Agarwal",
+            63.0,
+            100.0,
+            9.0,
+            230.0,
+            false,
+        );
+        let l2 = linea_frag(
+            "mad, Ilge Akkaya, Florencia Leoni Aleman",
+            78.4,
+            111.0,
+            9.0,
+            215.0,
+            false,
+        );
+        let l3 = linea_frag("[2]Open AI. Hello gpt 4o, 2024.", 63.0, 122.0, 9.0, 180.0, false);
+        let l4 = linea_frag("Accessed July 24, 2024.", 78.4, 133.0, 9.0, 140.0, false);
+        let bloques = bloques_r10(&[l1, l2, l3, l4], 9.0);
+        assert_eq!(bloques.len(), 2);
+        assert_eq!(estilo_bloque(&bloques[0].0), Estilo::Referencia);
+        assert_eq!(
+            texto_bloque(&bloques[0].0),
+            "[1]Josh Achiam, Steven Adler, Sandhini Agarwal mad, Ilge Akkaya, Florencia Leoni Aleman"
+        );
+        assert_eq!(estilo_bloque(&bloques[1].0), Estilo::Referencia);
+        assert_eq!(
+            texto_bloque(&bloques[1].0),
+            "[2]Open AI. Hello gpt 4o, 2024. Accessed July 24, 2024."
+        );
+    }
+
+    #[test]
     fn titulo_suelto_sin_numero_no_se_funde_con_el_cuerpo() {
         // (v0.60, R10) (b) «Análisis por región» 13 pt negrita +
         // cuerpo 11 pt misma x: 2 bloques, el título Heading.
@@ -4902,6 +5112,70 @@ mod tests {
         assert!(!derecha, "no es alineación a la derecha");
         let izq = izq.expect("sangría izquierda del centrado");
         assert!((izq - 52.5).abs() < 0.5, "sangría izquierda {izq}");
+        assert!(der.is_none(), "sin sangría derecha");
+    }
+
+    #[test]
+    fn r21_vineta_ancha_en_columna_no_se_centra_en_la_mitad() {
+        // (v0.61, R21) La viñeta «Page Diversity» del OmniDocBench:
+        // 3 renglones que llenan su columna (91% de la mitad) con
+        // centros a ≤8 pt del centro de la mitad izquierda. Con el
+        // tope viejo (92%) se centraba en la mitad y la sangría
+        // (media página) era mayor que la columna: w:right="4950".
+        // Ni por ancho (91% > 80%) ni por ser lista se centra.
+        let l1 = linea_frag("Page Diversity. We sourced document pages from a va-", 52.75, 300.0, 10.0, 327.0, false);
+        let l2 = linea_frag("riety of origins to ensure a wide range of document", 66.97, 312.0, 10.0, 312.78, false);
+        let l3 = linea_frag("types.", 66.97, 324.0, 10.0, 300.0, false);
+        let b = parrafo_de_lineas(
+            &[l1, l2, l3],
+            Some(Lista { num_id: 1, nivel: 0, inicios: [None, None, None] }),
+            396.0,
+            &[],
+            &[],
+            &[],
+            (72.0, 21.0, 72.0, 36.5),
+            &Config::default(),
+            0.0,
+        );
+        let (centrado, _, der, _) = es_centrado(&b);
+        assert!(!centrado, "la viñeta ancha no se centra en la mitad");
+        assert!(der.is_none(), "sin sangría derecha imposible");
+    }
+
+    #[test]
+    fn r21_cuerpo_ancho_sin_lista_tampoco_se_centra_en_la_mitad() {
+        // (v0.61, R21) El mismo bloque sin lista: el tope del 80%
+        // solo ya lo deja fuera (91% de la mitad). El cuerpo a dos
+        // columnas no es un bloque centrado en la mitad.
+        let l1 = linea_frag("Page Diversity. We sourced document pages from a va-", 52.75, 300.0, 10.0, 327.0, false);
+        let l2 = linea_frag("riety of origins to ensure a wide range of document", 66.97, 312.0, 10.0, 312.78, false);
+        let l3 = linea_frag("types.", 66.97, 324.0, 10.0, 300.0, false);
+        let b = parrafo_centrado(&[l1, l2, l3]);
+        let (centrado, _, der, _) = es_centrado(&b);
+        assert!(!centrado, "el cuerpo ancho no se centra en la mitad");
+        assert!(der.is_none(), "sin sangría derecha imposible");
+    }
+
+    #[test]
+    fn r21_vineta_estrecha_tampoco_se_centra_en_la_mitad() {
+        // (v0.61, R21) Un ítem de lista corto y centrado en la mitad
+        // (50% de su ancho) tampoco se centra: un ítem de lista es
+        // cuerpo, nunca un bloque de firmas. Sin la exclusión de
+        // lista, este caso sí se centraba (una línea, ≤92%).
+        let l = linea_frag("Nota corta.", 126.25, 300.0, 10.0, 180.0, false);
+        let b = parrafo_de_lineas(
+            std::slice::from_ref(&l),
+            Some(Lista { num_id: 1, nivel: 0, inicios: [None, None, None] }),
+            396.0,
+            &[],
+            &[],
+            &[],
+            (72.0, 21.0, 72.0, 36.5),
+            &Config::default(),
+            0.0,
+        );
+        let (centrado, _, der, _) = es_centrado(&b);
+        assert!(!centrado, "la viñeta estrecha no se centra en la mitad");
         assert!(der.is_none(), "sin sangría derecha");
     }
 

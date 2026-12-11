@@ -143,7 +143,7 @@ fn xml_styles(
     };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:cs="{f}"/><w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/><w:lang w:val="{lang}"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/><w:pPr><w:spacing w:after="120" w:line="240" w:lineRule="auto"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="240" w:after="120"/></w:pPr><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:cs="{f}"/><w:b/><w:sz w:val="36"/><w:szCs w:val="36"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="200" w:after="100"/></w:pPr><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:cs="{f}"/><w:b/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="160" w:after="80"/></w:pPr><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:cs="{f}"/><w:b/><w:sz w:val="26"/><w:szCs w:val="26"/></w:rPr></w:style><w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style><w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>{estilo_comentario}<w:style w:type="table" w:default="1" w:styleId="TableGrid"><w:name w:val="Table Grid"/><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/><w:left w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/><w:right w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/></w:tblBorders></w:tblPr></w:style></w:styles>"#,
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:cs="{f}"/><w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/><w:lang w:val="{lang}"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/><w:pPr><w:spacing w:after="120" w:line="240" w:lineRule="auto"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="240" w:after="120"/></w:pPr><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:cs="{f}"/><w:b/><w:sz w:val="36"/><w:szCs w:val="36"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="200" w:after="100"/></w:pPr><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:cs="{f}"/><w:b/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="160" w:after="80"/></w:pPr><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:cs="{f}"/><w:b/><w:sz w:val="26"/><w:szCs w:val="26"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Referencia"><w:name w:val="Referencia"/><w:basedOn w:val="Normal"/><w:next w:val="Referencia"/><w:qFormat/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/><w:ind w:left="300" w:hanging="300"/></w:pPr></w:style><w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style><w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>{estilo_comentario}<w:style w:type="table" w:default="1" w:styleId="TableGrid"><w:name w:val="Table Grid"/><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/><w:left w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/><w:right w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/></w:tblBorders></w:tblPr></w:style></w:styles>"#,
         f = fuente,
         lang = lang,
         sz = sz_normal
@@ -1439,16 +1439,23 @@ fn xml_forma_grafico(
     // (v0.60, R12) Texto dentro de la forma: con contenido, la
     // forma es un cuadro de texto (txBox="1") y lleva el wps:txbx
     // tras el bodyPr; sin contenido, como antes.
-    let (cnv_sp_pr, txbx) = if contenido.is_empty() {
-        ("<wps:cNvSpPr/>", String::new())
+    // (v0.61, R14e) Autofit: cuando la forma lleva texto, el cuerpo
+    // crece para que el texto quepa (`spAutoFit`); sin él, una
+    // fuente sustituta algo más ancha envuelve el texto a una línea
+    // extra y Word lo recorta por el borde inferior de la forma
+    // (el panel NUEVO de oficio-2). Sin texto, el bodyPr queda
+    // vacío como antes.
+    let (cnv_sp_pr, txbx, body_pr) = if contenido.is_empty() {
+        ("<wps:cNvSpPr/>", String::new(), "<wps:bodyPr/>")
     } else {
         (
             "<wps:cNvSpPr txBox=\"1\"/>",
             format!("<wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx>"),
+            "<wps:bodyPr><a:spAutoFit/></wps:bodyPr>",
         )
     };
     format!(
-        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Forma {id}"/>{cnv_sp_pr}<wps:spPr><a:xfrm{flip}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>{geom}{relleno}{linea}</wps:spPr><wps:style><a:lnRef idx="0"><a:schemeClr val="tx1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></wps:style><wps:bodyPr/>{txbx}</wps:wsp></a:graphicData></a:graphic>"##,
+        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Forma {id}"/>{cnv_sp_pr}<wps:spPr><a:xfrm{flip}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>{geom}{relleno}{linea}</wps:spPr><wps:style><a:lnRef idx="0"><a:schemeClr val="tx1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></wps:style>{body_pr}{txbx}</wps:wsp></a:graphicData></a:graphic>"##,
         id = id_dibujo,
         cx = cx,
         cy = cy,
@@ -1457,6 +1464,7 @@ fn xml_forma_grafico(
         relleno = relleno,
         linea = linea,
         cnv_sp_pr = cnv_sp_pr,
+        body_pr = body_pr,
         txbx = txbx
     )
 }
@@ -1860,6 +1868,35 @@ fn xml_corridas_parrafo(corridas: &[Corrida], ctx: &Ctx, tamano_estilo_pt: f32) 
 /// WordProcessingShape rectángulo con w:txbxContent dentro, con su
 /// borde y su relleno. Lleva <wps:bodyPr/> (Word lo exige: sin él
 /// rechaza el archivo, como pasó con las formas de la v0.10).
+/// ¿Es este cuadro negro un fondo mal leído? (v0.61, R14) true si
+/// lleva texto oscuro no vacío y ningún renglón claro: el negro es
+/// el color por defecto del PDF (el intérprete lo registra cuando el
+/// color de relleno no se fijó) y con texto oscuro el fondo negro es
+/// invisible. Un renglón claro (texto blanco sobre panel negro real)
+/// o una caja vacía (elemento de diseño) devuelven false.
+fn cuadro_negro_es_fondo_mal_leido(parrafos: &[ParrafoTexto]) -> bool {
+    let mut hay_texto_oscuro = false;
+    for par in parrafos {
+        for c in &par.corridas {
+            if c.texto.trim().is_empty() {
+                continue;
+            }
+            match c.color {
+                Some((r, g, b)) => {
+                    let luminancia =
+                        (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
+                    if luminancia > 0.5 {
+                        return false;
+                    }
+                    hay_texto_oscuro = true;
+                }
+                None => hay_texto_oscuro = true,
+            }
+        }
+    }
+    hay_texto_oscuro
+}
+
 fn xml_cuadro_texto_grafico(
     parrafos: &[ParrafoTexto],
     ancho_pt: f32,
@@ -1871,7 +1908,19 @@ fn xml_cuadro_texto_grafico(
 ) -> String {
     let cx = emu(ancho_pt).max(1);
     let cy = emu(alto_pt).max(1);
+    // (v0.61, R14) Relleno negro con texto oscuro: el negro (0,0,0)
+    // es el color por defecto del PDF y el intérprete lo registra
+    // cuando el color de relleno no se fijó (los paneles
+    // verde/melocotón de OmniDocBench salen negros y tapan su texto:
+    // 28 cuadros con texto oscuro invisible). Sin relleno, el texto
+    // oscuro se lee sobre la página blanca. Un panel negro real lleva
+    // texto claro: si algún renglón es claro, el negro se conserva.
+    // Una caja vacía también lo conserva (es un elemento de diseño,
+    // no texto tapado).
     let relleno_xml = match relleno {
+        Some((0, 0, 0)) if cuadro_negro_es_fondo_mal_leido(parrafos) => {
+            "<a:noFill/>".to_string()
+        }
         Some((r, g, b)) => format!(
             "<a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill>",
             r, g, b
@@ -2047,7 +2096,7 @@ fn xml_parrafo(
     // referencia para omitir el w:sz de las corridas en modo limpio.
     // Normal = cuerpo medido (10 pt si no se midió); títulos = 18/14/13.
     let tamano_estilo_pt = match estilo {
-        Estilo::Normal => {
+        Estilo::Normal | Estilo::Referencia => {
             if ctx.tamano_cuerpo_pt > 0.0 {
                 ctx.tamano_cuerpo_pt
             } else {
@@ -2071,6 +2120,9 @@ fn xml_parrafo(
         Estilo::Titulo1 => ppr = ppr.con("w:pStyle", "<w:pStyle w:val=\"Heading1\"/>"),
         Estilo::Titulo2 => ppr = ppr.con("w:pStyle", "<w:pStyle w:val=\"Heading2\"/>"),
         Estilo::Titulo3 => ppr = ppr.con("w:pStyle", "<w:pStyle w:val=\"Heading3\"/>"),
+        // (v0.61, R18) Entrada de bibliografía: estilo propio con
+        // sangría francesa (ver styles.xml).
+        Estilo::Referencia => ppr = ppr.con("w:pStyle", "<w:pStyle w:val=\"Referencia\"/>"),
         Estilo::Normal => {}
     }
     // (v0.31) No partirse del párrafo siguiente (figura + leyenda).
@@ -2161,7 +2213,7 @@ fn xml_parrafo(
     // salto de página, así que en los demás títulos manda el estilo).
     let mut spacing_xml: Option<String> = None;
     match estilo {
-        Estilo::Normal => {
+        Estilo::Normal | Estilo::Referencia => {
             if ctx.paso_cuerpo > 0.0 {
                 // (v0.31) Con capitular, la primera corrida es la letra
                 // grande: el interlineado del párrafo es el del cuerpo,
@@ -5740,6 +5792,46 @@ mod pruebas {
         }
     }
 
+    fn parrafo_texto(corridas: Vec<Corrida>) -> crate::documento_logico::ParrafoTexto {
+        crate::documento_logico::ParrafoTexto {
+            corridas,
+            estilo: crate::documento_logico::Estilo::Normal,
+            lista: None,
+            centrado: false,
+        }
+    }
+
+    #[test]
+    fn cuadro_negro_con_texto_oscuro_es_fondo_mal_leido() {
+        // (v0.61, R14) Panel verde/melocotón leído como negro con su
+        // texto negro dentro: fondo mal leído, sin relleno.
+        use super::cuadro_negro_es_fondo_mal_leido;
+        let pars = vec![parrafo_texto(vec![
+            corrida("CISs classically refer to ON", 9.0, None, "Times"),
+            corrida(" texto rojo oscuro", 9.0, Some((120, 0, 0)), "Times"),
+        ])];
+        assert!(cuadro_negro_es_fondo_mal_leido(&pars));
+    }
+
+    #[test]
+    fn cuadro_negro_con_texto_claro_conserva_su_negro() {
+        // Panel negro real (texto blanco): el negro se conserva.
+        use super::cuadro_negro_es_fondo_mal_leido;
+        let pars = vec![parrafo_texto(vec![
+            corrida("Título blanco", 12.0, Some((255, 255, 255)), "Arial"),
+        ])];
+        assert!(!cuadro_negro_es_fondo_mal_leido(&pars));
+    }
+
+    #[test]
+    fn cuadro_negro_vacio_conserva_su_negro() {
+        // Caja vacía: elemento de diseño, no texto tapado.
+        use super::cuadro_negro_es_fondo_mal_leido;
+        let pars = vec![parrafo_texto(vec![corrida("   ", 9.0, None, "Times")])];
+        assert!(!cuadro_negro_es_fondo_mal_leido(&pars));
+        assert!(!cuadro_negro_es_fondo_mal_leido(&[]));
+    }
+
     #[test]
     fn xml_valido_pasa() {
         assert!(validar_xml("a.xml", b"<w:p><w:r><w:t>hola</w:t></w:r></w:p>").is_ok());
@@ -6894,6 +6986,13 @@ mod pruebas_portadores {
         assert!(con.contains("txBox=\"1\""), "con contenido lleva txBox: {}", con);
         assert!(con.contains("<wps:txbx>"), "con contenido lleva txbx: {}", con);
         assert!(con.contains("Texto dentro"), "el contenido va dentro: {}", con);
+        // (v0.61, R14e) Con texto dentro, la forma lleva autofit
+        // (spAutoFit) para que el texto no se recorte por el borde.
+        assert!(
+            con.contains("<a:spAutoFit/>"),
+            "con contenido lleva spAutoFit: {}",
+            con
+        );
         let sin = xml_forma_grafico(
             FormaNativa::Elipse,
             100.0,
@@ -6910,5 +7009,10 @@ mod pruebas_portadores {
         );
         assert!(!sin.contains("txBox"), "sin contenido no lleva txBox: {}", sin);
         assert!(!sin.contains("<wps:txbx>"), "sin contenido no lleva txbx: {}", sin);
+        assert!(
+            !sin.contains("spAutoFit"),
+            "sin contenido no lleva autofit: {}",
+            sin
+        );
     }
 }

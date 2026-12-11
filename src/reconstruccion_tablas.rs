@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use crate::lineas::{Linea, agrupar_lineas, racimos, segmentos_de_linea};
 use crate::reconstruccion_figuras::es_folio_pagina;
 use crate::reconstruccion_listas::EstadoListas;
+use crate::reconstruccion_listas::es_inicio_referencia_texto;
 use crate::reconstruccion_parrafos::{lineas_a_parrafos, tamano_cuerpo_pagina};
 use crate::reconstruccion_parrafos::{fondo_valido_para_texto, sombreado_de_area, texto_y_color};
 use crate::config::{Config, ModoSalida};
@@ -18,6 +19,59 @@ use crate::pdf_entrada::FormatoImagen;
 use crate::pdf_entrada::Fragmento;
 use crate::lineas::Corrida;
 use crate::reconstruccion_parrafos::{bloque_dos_columnas, guion_final_partido, sublineas_de_linea};
+
+/// (v0.61, R18) Una lista de referencias ([n] al inicio de renglón)
+/// no es una tabla: cada entrada es un párrafo con sangría francesa.
+/// Se detecta por ≥3 marcadores «[dígitos]» al inicio de segmento —
+/// una línea de dos columnas lleva dos marcadores, así que se
+/// cuentan los segmentos, no las líneas. En una tabla real los
+/// corchetes numerados no inician renglones enteros.
+fn es_lista_referencias(region: &[Linea], config: &Config) -> bool {
+    let mut n = 0usize;
+    for linea in region {
+        for (_x, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+            let t: String = frags.iter().map(|f| f.texto.as_str()).collect();
+            if es_inicio_referencia_texto(&t) {
+                n += 1;
+            }
+        }
+    }
+    n >= 3
+}
+
+/// (v0.61, R18) Parte una lista de referencias en sus columnas de
+/// página (izquierda y derecha), para emitirla como texto corrido y
+/// no como tabla. Las columnas se fijan por las x de los marcadores
+/// «[n]» (el inicio de cada entrada); las continuaciones, sangradas
+/// ~15 pt, caen en su columna por cercanía (ver lineas_de_columna).
+/// Sin dos columnas de marcadores (una sola columna) devuelve None.
+fn columnas_referencias(region: &[Linea], config: &Config) -> Option<Vec<Vec<Linea>>> {
+    let mut xs: Vec<f32> = Vec::new();
+    for linea in region {
+        for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+            let t: String = frags.iter().map(|f| f.texto.as_str()).collect();
+            if es_inicio_referencia_texto(&t) {
+                xs.push(x_ini);
+            }
+        }
+    }
+    let usadas = racimos(xs, 6.0);
+    if usadas.len() < 2 {
+        return None;
+    }
+    let mut cols: Vec<Vec<Linea>> = Vec::new();
+    for k in 0..usadas.len() {
+        let ls = lineas_de_columna(region, &usadas, k, config);
+        if !ls.is_empty() {
+            cols.push(ls);
+        }
+    }
+    if cols.len() >= 2 {
+        Some(cols)
+    } else {
+        None
+    }
+}
 
 /// Intenta convertir una región de líneas en una tabla.
 /// Devuelve None si la región no es una tabla fiable.
@@ -1223,6 +1277,22 @@ pub(crate) fn region_a_tabla(
         return DestinoRegion::Columnas(cols);
     }
     depurar_region("columnas:rechazada", region);
+    // (v0.61, R18) Lista de referencias: el texto corrido en
+    // columnas no pasa el test de continuación de frase (las
+    // continuaciones empiezan por nombre propio o «[n]»), así que
+    // texto_en_columnas la rechaza y caería a tabla. Una lista de
+    // referencias es texto corrido en columnas: se parte por columna
+    // y cada entrada sale como párrafo (la sangría francesa la pone
+    // el camino de párrafos).
+    if es_lista_referencias(region, config) {
+        if let Some(cols) = columnas_referencias(region, config) {
+            depurar_region(
+                &format!("columnas:referencias:n={}", cols.len()),
+                region,
+            );
+            return DestinoRegion::Columnas(cols);
+        }
+    }
 
     // Filas por los bordes dibujados (reglas horizontales) si los hay:
     // cada banda entre dos bordes es una fila. Sin bordes, por hueco
@@ -2596,9 +2666,22 @@ pub(crate) fn region_a_tabla(
                 .copied()
                 .unwrap_or(tam_primera * 2.0);
             let hueco_titulo = primera_y - cand.y;
+            // (v0.61, R16) Frontera de tabla: si una regla horizontal
+            // separa al candidato de la primera fila, el candidato
+            // está FUERA del borde de la tabla — es su título (un
+            // encabezado del documento), no una fila. El borde
+            // superior dibujado es la frontera: el título de «Pares
+            // de apriete» (oficio-1) y el de «Producción semanal»
+            // (oficio-3) quedan como párrafos Heading antes de la
+            // tabla en vez de tragarse como fila 0. Sin regla entre
+            // ambos, se mantiene el comportamiento anterior.
+            let fuera_por_regla = limites_unicos
+                .iter()
+                .any(|y| *y > cand.y && *y < primera_y);
             if hueco_titulo >= 8.0
                 && hueco_titulo <= 1.6 * paso_fila
                 && cand.tamano >= 1.3 * tam_primera
+                && !fuera_por_regla
             {
                 let x0 = cand
                     .fragmentos
@@ -4564,6 +4647,162 @@ mod pruebas_tablas_v045 {
             filas.len()
         } else {
             panic!("se esperaba Tabla")
+        }
+    }
+
+    #[test]
+    fn titulo_con_regla_entre_queda_fuera_de_la_tabla() {
+        // (v0.61, R16) Frontera de tabla: si una regla horizontal
+        // separa al candidato de la primera fila, el candidato está
+        // fuera del borde de la tabla y NO se acepta como título
+        // (sale como párrafo antes de la tabla). La región del padrón
+        // tiene reglas en y=211 y y=231 y su primera fila en y=226,3:
+        // un candidato en y=200 (21 pt, hueco 26,3) queda separado
+        // por la regla de y=211.
+        let (region, reglas, reglas_v, rellenos) = region_padron();
+        let cand = linea(
+            vec![frag("Título de la tabla", 112.9, 200.0, 21.0, 150.0)],
+            200.0,
+            21.0,
+        );
+        let config = Config::default();
+        let mut muestras = Vec::new();
+        let degradados: Vec<Degradado> = Vec::new();
+        let bloque = match region_a_tabla(
+            &region,
+            &[141.0, 211.0, 707.0],
+            792.0,
+            &reglas,
+            &reglas_v,
+            &rellenos,
+            &degradados,
+            Some(cand),
+            &mut muestras,
+            &config,
+        ) {
+            DestinoRegion::Tabla(b) => b,
+            _ => panic!("se esperaba Tabla para la región del padrón"),
+        };
+        if let Bloque::Tabla { titulo, .. } = bloque {
+            assert!(
+                titulo.is_none(),
+                "el candidato separado por regla no es título de tabla"
+            );
+        } else {
+            panic!("se esperaba Tabla");
+        }
+    }
+
+    #[test]
+    fn titulo_sin_regla_entre_se_acepta() {
+        // (v0.61, R16) Control: sin regla entre el candidato y la
+        // primera fila, el comportamiento anterior se mantiene (se
+        // acepta como título). Candidato en y=215: entre la regla de
+        // y=211 y la primera fila (y=226,3), sin regla entre ambos.
+        let (region, reglas, reglas_v, rellenos) = region_padron();
+        let cand = linea(
+            vec![frag("Título de la tabla", 112.9, 215.0, 21.0, 150.0)],
+            215.0,
+            21.0,
+        );
+        let config = Config::default();
+        let mut muestras = Vec::new();
+        let degradados: Vec<Degradado> = Vec::new();
+        let bloque = match region_a_tabla(
+            &region,
+            &[141.0, 211.0, 707.0],
+            792.0,
+            &reglas,
+            &reglas_v,
+            &rellenos,
+            &degradados,
+            Some(cand),
+            &mut muestras,
+            &config,
+        ) {
+            DestinoRegion::Tabla(b) => b,
+            _ => panic!("se esperaba Tabla para la región del padrón"),
+        };
+        if let Bloque::Tabla { titulo, .. } = bloque {
+            assert!(
+                titulo.is_some(),
+                "sin regla entre candidato y primera fila, se acepta"
+            );
+        } else {
+            panic!("se esperaba Tabla");
+        }
+    }
+
+    #[test]
+    fn r18_lista_referencias_no_es_tabla_sino_columnas() {
+        // (v0.61, R18) Región de referencias a dos columnas: 4
+        // renglones de 2 segmentos («[1]…»/«[3]…», continuaciones
+        // sangradas, «[2]…»/«[4]…»). El texto corrido no pasa el
+        // test de continuación de frase (las continuaciones empiezan
+        // por nombre propio o «[n]») y antes caía a tabla; ahora es
+        // Columnas (izquierda con [1]/[2], derecha con [3]/[4]),
+        // para emitir cada entrada como párrafo.
+        let region = vec![
+            linea(
+                vec![
+                    frag("[1]Josh Achiam, Steven Adler", 63.0, 100.0, 9.0, 200.0),
+                    frag("[3]Anwen Hu, Haiyang Xu", 317.2, 100.0, 9.0, 180.0),
+                ],
+                100.0,
+                9.0,
+            ),
+            linea(
+                vec![
+                    frag("mad, Ilge Akkaya, Florencia", 78.4, 111.0, 9.0, 200.0),
+                    frag("Yan, Ji Zhang, Qin Jin", 337.2, 111.0, 9.0, 180.0),
+                ],
+                111.0,
+                9.0,
+            ),
+            linea(
+                vec![
+                    frag("[2]Open AI. Hello gpt 4o", 63.0, 122.0, 9.0, 180.0),
+                    frag("[4]Ayan Banerjee, Sanket", 317.2, 122.0, 9.0, 180.0),
+                ],
+                122.0,
+                9.0,
+            ),
+            linea(
+                vec![
+                    frag("2024. Accessed July 24", 78.4, 133.0, 9.0, 150.0),
+                    frag("Biswas, Josep Llados", 337.2, 133.0, 9.0, 150.0),
+                ],
+                133.0,
+                9.0,
+            ),
+        ];
+        let config = Config::default();
+        let mut muestras = Vec::new();
+        let degradados: Vec<Degradado> = Vec::new();
+        let reglas: Vec<ReglaHorizontal> = Vec::new();
+        let reglas_v: Vec<ReglaVertical> = Vec::new();
+        let rellenos: Vec<Relleno> = Vec::new();
+        match region_a_tabla(
+            &region,
+            &[63.0, 78.4, 317.2, 337.2],
+            612.0,
+            &reglas,
+            &reglas_v,
+            &rellenos,
+            &degradados,
+            None,
+            &mut muestras,
+            &config,
+        ) {
+            DestinoRegion::Columnas(cols) => {
+                assert_eq!(cols.len(), 2);
+                // Izquierda: [1], continuación, [2], continuación.
+                assert_eq!(cols[0].len(), 4);
+                // Derecha: [3], continuación, [4], continuación.
+                assert_eq!(cols[1].len(), 4);
+            }
+            DestinoRegion::Tabla(_) => panic!("se esperaba Columnas, no Tabla"),
+            DestinoRegion::Ninguna => panic!("se esperaba Columnas, no Ninguna"),
         }
     }
 
