@@ -1,6 +1,6 @@
-# TESTS.md — Resultados de pruebas, v0.60 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.61 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.60.0** (2026-12-09), variante pública
+Análisis de pruebas de Nwish **v0.61.0** (2026-12-10), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
@@ -12,7 +12,7 @@ los nombres de archivo del árbol.
 cargo test --release
 ```
 
-**648 pruebas de biblioteca + 11 del binario, 0 fallos**, medido en el
+**678 pruebas de biblioteca + 11 + 2 + 11 del binario, 0 fallos**, medido en el
 árbol público (variante sin OCR y sin la aplicación móvil). Las cifras de palabras
 son el conteo del motor; el `.docx` generado puede contar distinto
 porque Word une corridas sin separador al contar.
@@ -35,21 +35,22 @@ documento de prueba y no forman parte del repositorio).
 
 | Corpus | Limpio | Avisos | Falla |
 |---|---|---|---|
-| Muestra de 310 PDFs | 92 | 147 | 71 |
+| Muestra de 310 PDFs | 92 | 149 | 69 |
 | Colección pequeña de 41 PDFs | 16 | 25 | 0 |
 
-La variante pública v0.60 no se volvió a medir sobre el corpus: en PDFs
+La variante pública v0.61 no se volvió a medir sobre el corpus: en PDFs
 con capa de texto se comporta como la variante con OCR (mismo código,
 sin OCR); las páginas escaneadas salen como imagen, sin texto editable.
-Un cambio de clase entre v0.59 y v0.60 (medido en la variante con OCR:
-92/147/71 y 16/25/0; un archivo pasa de AVISOS a FALLA por tiempo
-agotado de pared de 60 s, verificado no regresión: aislado, v0.60 tarda
-1m42,9 s de pared / 48,7 s de CPU y v0.59 tarda 1m43,8 s / 48,7 s).
+Dos archivos cambian de clase entre v0.60 y v0.61 (medido en la variante con OCR:
+92/147/71 → 92/149/69 y 16/25/0; dos archivos pasan de FALLA a AVISOS por
+tiempo de pared: uno cruza el tope de 60 s solo cuando la máquina está
+cargada (aislado tarda 46,6 s) y el otro deja de agotar el tope; verificado
+no regresión en ambos casos).
 La puerta que manda es que
 ninguna corrección mejore un documento y empeore otro: cada arreglo se
 mide en los 4 documentos de control y se rechaza si regresa alguno.
 
-## Documentos de control (v0.60, variante pública)
+## Documentos de control (v0.61, variante pública)
 
 | Documento | Palabras | Tablas | Imágenes | Páginas (LibreOffice) |
 |---|---|---|---|---|
@@ -75,24 +76,34 @@ mide en los 4 documentos de control y se rechaza si regresa alguno.
   reales (dos grupos de figuras del libro de prueba A, verificadas en
   el PDF original: antes salían como texto y ahora salen como tabla).
 
-- **Nuevo en la v0.60**: los títulos sueltos ya no se funden con el
-  párrafo siguiente (un ítem de lista de una línea, todo en negrita, de
-  hasta 10 palabras y al menos 1,5 pt mayor que el cuerpo sale en
-  párrafo propio con Heading2; en el Chromium, H2 17 → 20); los paneles
-  cortos con borde son fondo y se anclan detrás del texto (en el
-  padrón, las 740 barras grises de fila pasan de en línea a ancladas
-  detrás sin cambiar ni una página); el texto que cae dentro de una
-  forma entra en la forma como txBox (elipse con sus dos textos
-  dentro); y las listas multinivel son reales y renumeran desde su
-  primer valor («3.», «3.1.», «3.2.», «4.», «4.1.», «5.»; la forma sin
-  punto final queda como texto normal porque es indistinguible de un
-  decimal). El demo sale idéntico al de la v0.59 (mismo document.xml).
-  VERA compara 28 elementos con 0 desviaciones de hueco en el ejemplo;
-  Chromium 91 pares / 5 desviaciones (eran 89 / 5: 2 pares más porque
-  los títulos ya son párrafos propios); Libro A 83 / 32 en privado y
-  84 / 33 en público, sin cambio. En la v0.58 VERA empezó a medir los
-  huecos verticales (tolerancia 8 pt) y el motor corrigió cinco reglas
-  de espaciado (R1–R5).
+- **Nuevo en la v0.61**: las viñetas con el marcador 0x7F ya son
+  ítems de lista (en el documento de oficio, numPr 7 → 11); los
+  caminos cerrados con esquinas redondeadas son rectángulos (21
+  paneles nativos en el documento de Chromium); el texto que cae
+  dentro de un panel anclado entra en la forma (el panel NUEVO ya no
+  recorta su texto; la banda de encabezado duplicada desaparece); la
+  guarda de frontera de tabla deja el título y el cierre fuera de la
+  tabla (el documento de oficio «Pares de apriete» pasa de 7 a 6
+  filas) y el encabezado de la Tabla 1 del documento de referencia
+  vuelve dentro de la tabla (12 filas); los encabezados numerados
+  («2.2. …») salen en párrafo propio con Heading y el número como
+  texto literal (8 encabezados numerados; numPr 62 → 58); las
+  referencias [1]–[55] ya no son tablas: son 55 párrafos con
+  sangría francesa (estilo Referencia); los checkmarks sin ToUnicode
+  de la fuente bbding salen como ✔ (41 en la Tabla 1, antes `"`); las
+  sangrías imposibles se corrigen (el párrafo «Page Diversity» pierde
+  su w:right=4950, mayor que la columna; los párrafos con esa
+  sangría pasan de 17 a 5); VERA compara contención (texto dentro de
+  su forma, fondo sin duplicar, dos columnas) con 0 desviaciones en
+  los documentos de control; y vera-ojos renderiza con WordCraft en
+  vez de LibreOffice. El demo cambia respecto a la v0.60
+  (document.xml distinto): R21 quita una sangría derecha imposible
+  (w:right=4803) de un párrafo que se centraba falsamente en la
+  mitad de la página. VERA compara 28 elementos con 0 desviaciones
+  de hueco en el ejemplo; Chromium 91 pares / 5 desviaciones; Libro A
+  83 / 32 en privado y 84 / 33 en público, sin cambio. En la v0.58
+  VERA empezó a medir los huecos verticales (tolerancia 8 pt) y el
+  motor corrigió cinco reglas de espaciado (R1–R5).
 
 ## Cifrado
 
@@ -100,12 +111,12 @@ PDF protegidos con **AES-256** (revisiones 5 y 6) y RC4 se abren con la
 contraseña. Sin contraseña, o con una incorrecta, la conversión se niega
 con el error **E006** y el código de salida no es 0.
 
-## Límites conocidos (v0.60, variante pública)
+## Límites conocidos (v0.61, variante pública)
 
 - Las páginas escaneadas sin capa de texto salen como imagen, sin
   texto editable: la variante pública no incluye Nwish OCR (pieza
   privada aparte).
-- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.60 deja
+- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.61 deja
   fluir el texto sin salto forzado por página y emite el espacio
   después solo cuando el paso de línea no lo lleva ya; el Word de ese
   PDF queda en 16 páginas en vez de ~14 (eran 15 en la v0.57, 18 en la
@@ -123,18 +134,34 @@ con el error **E006** y el código de salida no es 0.
   que abren una página salen en línea y se ven (v0.59) y las dos fotos
   quedan en la p. 2 del convertido junto con las formas (v0.59); el
   convertido pagina en 4 páginas frente a 3 del original (eran 5 hasta
-  la v0.54). En la v0.60 el demo es idéntico al de la v0.59 (mismo
-  document.xml). La similitud visual que reporta el motor baja a 63,3%
+  la v0.54). En la v0.61 el demo cambia respecto a la v0.60 (R21 quita
+  una sangría derecha imposible de un párrafo). La similitud visual que reporta el motor baja a 63,3%
   (era 99,2%) porque su modelo de página va por saltos explícitos y el
-  convertido ya casi no lleva — el render trae las 738 palabras.
+  convertido ya casi no lleva — el render trae las 733 palabras.
 - Las fotos que van fuera de las celdas de una tabla siguen sin
   colocarse dentro de ella; un segundo párrafo dentro de un cuadro de
   texto puede salir con estilo de título.
 - El pie de una figura (23.3) sigue cortado por la foto anclada encima.
 - La comparación VERA usa la geometría declarada, no dónde dibuja Word
   en la pantalla; la prueba decisiva sigue siendo abrir el `.docx` en
-  Microsoft Word real.
+  Microsoft Word real. Desde la v0.61 VERA compara además contención
+  (texto dentro de su forma, fondo sin duplicar, dos columnas): 0
+  desviaciones en los documentos de control; en el documento de
+  referencia quedan 52 (etiquetas de figuras vectoriales, rótulos de
+  barras y artefactos del apéndice) como límites declarados.
 - El color de un panel de la contraportada sale #C9CCCE en vez del gris
   #D8D7D7 medido: el color pasa por un perfil ICC que el motor convierte
   sin aplicar el perfil. Un motor ICC real es una decisión de capacidad,
   no un arreglo de esta versión.
+- Las etiquetas de las figuras vectoriales agrupadas (sin un rectángulo
+  que las encierre) quedan como párrafos sueltos junto a su figura:
+  agrupar el vector y anclar cada etiqueta queda fuera del alcance de
+  esta versión (límite declarado R14a).
+- Un encabezado numerado en la misma línea que su párrafo («4. …» con
+  el cuerpo en el mismo renglón) sigue fundido con él: partir una línea
+  de tamaño mixto queda para una regla futura.
+- La caja de texto canónica sigue pendiente de confirmación en Word
+  real (teléfono): su causa en Word no está establecida de primera mano.
+- La regla horizontal del encabezado sale como líneas sueltas en el
+  cuerpo en vez de vivir en el encabezado: las páginas 2+ quedan sin
+  regla bajo el encabezado.
