@@ -1303,6 +1303,90 @@ fn es_marcador_viñeta(c: char) -> bool {
 ///   viñeta de "Mercurio".
 /// - Cada sub-línea lleva su propio tamaño mayor (el de su racha),
 ///   así que su estilo de título sale de su texto, no del vecino.
+/// ¿Empieza `texto` por un número de sección (N. / N.N. / N.N.N.,
+/// 1–3 componentes)? (v0.62, R24)
+fn empieza_por_numero_seccion(texto: &str) -> bool {
+    let primer = match texto.split_whitespace().next() {
+        Some(t) => t,
+        None => return false,
+    };
+    if !primer.ends_with('.') {
+        return false;
+    }
+    let sin_punto = &primer[..primer.len() - 1];
+    if sin_punto.is_empty() {
+        return false;
+    }
+    let grupos: Vec<&str> = sin_punto.split('.').collect();
+    (1..=3).contains(&grupos.len())
+        && grupos.iter().all(|g| {
+            !g.is_empty() && g.len() <= 3 && g.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Puerta O (v0.62, R24): parte una línea por su encabezado
+/// numerado inicial aunque el tamaño mayor no llegue al umbral de
+/// título. La primera parte es un encabezado numerado (empieza por
+/// N. / N.N., toda en negrita, ≥2 palabras) y el resto es cuerpo
+/// más pequeño con hueco de palabra entre ambos: el salto real es
+/// de 2,0 pt, exactamente la tolerancia de tamaño, así que ni la
+/// puerta de título ni las rachas lo ven («4. OmniDocBench
+/// Evaluation Methodology» 12 pt + «Reading Order Extraction.»
+/// 10 pt). El salto se mide contra el máximo del prefijo con
+/// umbral 1,0 pt (no la tolerancia de 2,0): con las guardas de
+/// marcador + negrita + ≥2 palabras, un salto menor no es título.
+/// Devuelve (encabezado, cuerpo) o None.
+fn partir_por_encabezado_numerado(
+    limpios: &[Fragmento],
+    config: &Config,
+) -> Option<(Vec<Fragmento>, Vec<Fragmento>)> {
+    let mut tam_max = 0.0f32;
+    let mut prev_base: Option<&Fragmento> = None;
+    for (i, f) in limpios.iter().enumerate() {
+        if f.desplazamiento != 0.0 {
+            continue; // superíndices: no abren el corte ni cuentan.
+        }
+        if f.tamano > tam_max {
+            tam_max = f.tamano;
+        }
+        if let Some(prev) = prev_base {
+            let cae = f.tamano < tam_max - 1.0
+                && hueco_entre(prev, f) > config.espacio_factor * f.tamano;
+            if cae {
+                let antes = &limpios[..i];
+                let despues = &limpios[i..];
+                let texto_antes: String = antes
+                    .iter()
+                    .map(|g| g.texto.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !empieza_por_numero_seccion(&texto_antes) {
+                    return None;
+                }
+                if texto_antes.split_whitespace().count() < 2 {
+                    return None; // el marcador solo («1.») no parte.
+                }
+                let todo_negrita = antes
+                    .iter()
+                    .filter(|g| g.desplazamiento == 0.0 && !g.texto.trim().is_empty())
+                    .all(|g| g.negrita);
+                if !todo_negrita {
+                    return None;
+                }
+                if !despues
+                    .iter()
+                    .any(|g| g.texto.chars().any(|c| c.is_alphanumeric()))
+                {
+                    return None;
+                }
+                return Some((antes.to_vec(), despues.to_vec()));
+            }
+        }
+        prev_base = Some(f);
+    }
+    None
+}
+
 pub(crate) fn partir_lineas_tamano_mixto(lineas: &[Linea], config: &Config) -> Vec<Linea> {
     // (v0.42) Umbrales en `Config` (antes consts locales de este fn).
     let umbral_titulo = config.titulo_umbral_pt;
@@ -1344,6 +1428,29 @@ pub(crate) fn partir_lineas_tamano_mixto(lineas: &[Linea], config: &Config) -> V
         let t_min = en_base.clone().fold(f32::INFINITY, f32::min);
         let t_max = en_base.fold(0.0f32, f32::max);
         if !(t_max >= umbral_titulo && t_max - t_min > tol_tamano) {
+            // Puerta O (v0.62, R24): encabezado numerado inicial
+            // por debajo del umbral de título (ver
+            // `partir_por_encabezado_numerado`).
+            if let Some((antes, despues)) = partir_por_encabezado_numerado(&limpios, config) {
+                for parte in [antes, despues] {
+                    let tam = parte
+                        .iter()
+                        .map(|f| f.tamano)
+                        .fold(0.0f32, f32::max);
+                    let x = parte
+                        .iter()
+                        .map(|f| f.x)
+                        .fold(f32::INFINITY, f32::min);
+                    salida.push(Linea {
+                        fragmentos: parte,
+                        x: if x.is_finite() { x } else { linea.x },
+                        y: linea.y,
+                        tamano: tam,
+                        capitular: None,
+                    });
+                }
+                continue;
+            }
             salida.push(linea.clone());
             continue;
         }
@@ -2012,6 +2119,72 @@ mod pruebas_lineas {
         let out = partir_lineas_tamano_mixto(&[linea], &Config::default());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].fragmentos.len(), 2);
+    }
+
+    #[test]
+    fn partir_encabezado_numerado_bajo_umbral() {
+        // (v0.62, R24) «4. OmniDocBench Evaluation Methodology»
+        // 12 pt negrita + «Reading Order Extraction.» 10 pt en la
+        // misma línea: el salto es 2,0 pt, exactamente la
+        // tolerancia, así que ni la puerta de título ni las rachas
+        // lo parten. La puerta O sí: 2 líneas, la primera
+        // encabezado a 12 pt y la segunda cuerpo a 10 pt.
+        let mut f1 = fragmento("4.", 80.0, 100.0, 12.0, 15.0);
+        f1.negrita = true;
+        let mut f2 = fragmento("OmniDocBench", 100.0, 100.0, 12.0, 80.0);
+        f2.negrita = true;
+        let mut f3 = fragmento("Evaluation", 185.0, 100.0, 12.0, 60.0);
+        f3.negrita = true;
+        let mut f4 = fragmento("Methodology", 250.0, 100.0, 12.0, 70.0);
+        f4.negrita = true;
+        let linea = linea_de(vec![
+            f1,
+            f2,
+            f3,
+            f4,
+            fragmento("Reading", 335.0, 100.0, 10.0, 50.0),
+            fragmento("Order", 390.0, 100.0, 10.0, 35.0),
+            fragmento("Extraction.", 430.0, 100.0, 10.0, 65.0),
+        ]);
+        let out = partir_lineas_tamano_mixto(&[linea], &Config::default());
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            texto_linea(&out[0], &Config::default()),
+            "4. OmniDocBench Evaluation Methodology"
+        );
+        assert!((out[0].tamano - 12.0).abs() < 0.001);
+        assert_eq!(
+            texto_linea(&out[1], &Config::default()),
+            "Reading Order Extraction."
+        );
+        assert!((out[1].tamano - 10.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn partir_no_parte_marcador_solo() {
+        // (v0.62, R24) Guarda: el marcador solo («1.») no parte:
+        // sería un ítem de lista, no un encabezado.
+        let mut f1 = fragmento("1.", 80.0, 100.0, 12.0, 15.0);
+        f1.negrita = true;
+        let linea = linea_de(vec![
+            f1,
+            fragmento("Cuerpo del párrafo.", 100.0, 100.0, 10.0, 120.0),
+        ]);
+        let out = partir_lineas_tamano_mixto(&[linea], &Config::default());
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn partir_no_parte_encabezado_sin_negrita() {
+        // (v0.62, R24) Guarda: sin negrita completa no es
+        // encabezado: no se parte.
+        let linea = linea_de(vec![
+            fragmento("4.", 80.0, 100.0, 12.0, 15.0),
+            fragmento("OmniDocBench", 100.0, 100.0, 12.0, 80.0),
+            fragmento("Reading", 200.0, 100.0, 10.0, 50.0),
+        ]);
+        let out = partir_lineas_tamano_mixto(&[linea], &Config::default());
+        assert_eq!(out.len(), 1);
     }
 
     #[test]

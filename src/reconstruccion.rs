@@ -20,7 +20,7 @@ use crate::documento_logico::{
     ReporteReconstruccion, VMerge,
 };
 use crate::config::{Config, ModoSalida};
-use crate::reconstruccion_figuras::{anclar_a_parrafo, buscar_pie_anclada, cajas_fondos_anclados, es_pie_figura, fondos_detras, quitar_fondos_duplicados_de_tabla, recoger_figuras_en_columna, recoger_texto_en_formas, unir_figura_con_pie, unir_pie_partido};
+use crate::reconstruccion_figuras::{anclar_a_parrafo, buscar_pie_anclada, cajas_fondos_anclados, es_pie_figura, fondos_detras, quitar_fondos_duplicados_de_tabla, recoger_etiquetas_en_dibujos, recoger_figuras_en_columna, recoger_texto_en_formas, unir_figura_con_pie, unir_pie_partido};
 pub(crate) use crate::reconstruccion_parrafos::guion_final_partido;
 use crate::reconstruccion_parrafos::{
     fusionar_fragmentos, lineas_a_parrafos, oscurecer_texto_claro_sin_fondo,
@@ -4105,6 +4105,22 @@ fn reconstruir_pagina(
                 region_vec.push(p);
             }
             region_vec.extend_from_slice(&lineas[i..j]);
+            // (v0.62, R25) Una sola línea con varios segmentos no
+            // es una región de tabla: es una línea suelta de
+            // rótulos (los de las figuras del apéndice) o un
+            // fragmento suelto. Sin esta guarda, cada una contaba
+            // como «región degradada» (40 de las 46 de
+            // OmniDocBench) aunque su salida correcta ya son
+            // párrafos. Vuelve al texto pendiente con su candidata
+            // a título, si la hay, delante.
+            if region_vec.len() < 2 {
+                if let Some(cand) = titulo_candidato {
+                    texto_pendiente.push(cand);
+                }
+                texto_pendiente.extend(region_vec);
+                i = j;
+                continue;
+            }
             let region: &[Linea] = &region_vec;
             if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
                 let primera: String = region
@@ -6085,6 +6101,15 @@ pub fn reconstruir(
                 &mut bloques_pagina,
                 &pagina.fragmentos,
                 pagina.ancho_efectivo(),
+            );
+            // (v0.62, R23) Etiquetas de figuras vectoriales agrupadas:
+            // los rótulos de letra pequeña dentro de la caja de un
+            // dibujo rasterizado se emiten como cuadros de texto
+            // anclados sobre la figura, no como párrafos sueltos.
+            reporte.cuadros_texto += recoger_etiquetas_en_dibujos(
+                &mut bloques_pagina,
+                &pagina.fragmentos,
+                config,
             );
         }
         // (v0.39) Pies partidos por etiquetas o por un cambio de
@@ -11828,6 +11853,69 @@ mod pruebas_columnas_n {
         assert!(
             reapertura_tras_figura(&cols).is_none(),
             "un solape corto no abre sección"
+        );
+    }
+
+    #[test]
+    fn r25_linea_suelta_con_segmentos_no_es_region_de_tabla() {
+        // (v0.62, R25) Una sola línea con varios segmentos no es
+        // una región de tabla: es una línea suelta de rótulos (las
+        // del apéndice de OmniDocBench, 40 de las 46 degradadas).
+        // Antes contaba como «región degradada»; ahora sale como
+        // párrafo normal sin contar y sin tabla.
+        let lineas = vec![
+            Linea {
+                fragmentos: vec![fragmento(
+                    "Cuerpo antes de la línea suelta.",
+                    53.4,
+                    100.0,
+                    10.3,
+                    200.0,
+                )],
+                x: 53.4,
+                y: 100.0,
+                tamano: 10.3,
+                capitular: None,
+            },
+            Linea {
+                fragmentos: vec![
+                    fragmento("Rótulo uno", 53.4, 120.0, 8.0, 70.0),
+                    fragmento("Rótulo dos", 300.0, 120.0, 8.0, 70.0),
+                ],
+                x: 53.4,
+                y: 120.0,
+                tamano: 8.0,
+                capitular: None,
+            },
+        ];
+        let mut estado = EstadoListas::default();
+        let mut m_inter = Vec::new();
+        let mut m_paso = Vec::new();
+        let mut m_desp = Vec::new();
+        let mut m_desp_lista = Vec::new();
+        let mut primera = None;
+        let config = Config::default();
+        let (bloques, reporte) = reconstruir_pagina(
+            &lineas, 612.0, 792.0, &[], &[], &[], &[], &[], (53.0, 51.0, 53.0, 53.0),
+            &mut estado, &mut m_inter, &mut m_paso, &mut m_desp, &mut m_desp_lista,
+            &mut primera, false, &config,
+        );
+        assert_eq!(
+            reporte.regiones_degradadas, 0,
+            "la línea suelta no debe contar como degradada"
+        );
+        assert!(
+            !bloques
+                .iter()
+                .any(|(b, _)| matches!(b, Bloque::Tabla { .. })),
+            "no debe haber tabla, bloques: {:?}",
+            bloques.iter().map(|(b, _)| b).collect::<Vec<_>>()
+        );
+        assert!(
+            bloques
+                .iter()
+                .any(|(b, _)| texto_parrafo(b).contains("Rótulo uno")),
+            "la línea suelta debe salir como párrafo"
         );
     }
 

@@ -3,7 +3,9 @@
 //! Código movido sin cambios desde src/reconstruccion.rs; solo
 //! cambia la visibilidad a `pub(crate)` y los imports.
 
+use crate::config::Config;
 use crate::documento_logico::{Bloque, ElementoFila, Estilo, ParrafoTexto};
+use crate::lineas::{hueco_entre, Corrida, VertAlign};
 use crate::pdf_entrada::{Fragmento, ImagenExtraida};
 use crate::reconstruccion_listas::fila_con_huecos;
 
@@ -1090,6 +1092,247 @@ pub(crate) fn recoger_texto_en_formas(
         bloques.remove(j);
     }
     n
+}
+
+/// (v0.62, R23) Etiquetas de una figura vectorial agrupada: un dibujo
+/// de vectores rasterizado a imagen (un racimo denso: el diagrama de
+/// flujo de la Figure 3, el radar de la Figure 1) lleva sus rótulos
+/// como párrafos sueltos en el flujo. Los párrafos de letra pequeña
+/// (≤9 pt) cuyos fragmentos caen dentro de la caja del dibujo se
+/// emiten como cuadros de texto anclados sobre la figura, un cuadro
+/// por renglón, en su posición medida — no como párrafos sueltos.
+/// Un cuadro es siempre su propia racha (ver anclar_a_parrafo): su dy
+/// se mide desde su propia y; el bucle v0.53 lo pasa a ancla de
+/// párrafo y el pase de anclaje lo convierte a dx/dy. Guardas: el
+/// dibujo debe ser grande (≥80×40 pt: un icono de 11 pt no recoge
+/// nada); el párrafo no es pie de figura ni título por rol ni ítem
+/// de lista, y tiene ≤20 palabras. Los fragmentos se buscan con
+/// `fragmentos_de_parrafo` (por bases de renglón, como R12/R14) y se
+/// parten por renglón de fragmento, así un párrafo fundido de varias
+/// etiquetas se emite como un cuadro por etiqueta. Devuelve cuántos
+/// cuadros se crearon. Depuración con NWISH_DEBUG_ETIQUETAS=1.
+pub(crate) fn recoger_etiquetas_en_dibujos(
+    bloques: &mut Vec<(Bloque, f32)>,
+    fragmentos: &[Fragmento],
+    config: &Config,
+) -> usize {
+    let debug = std::env::var("NWISH_DEBUG_ETIQUETAS").is_ok();
+    // Índices de los dibujos candidatos (de atrás adelante, para que
+    // las inserciones y borrados no muevan los índices pendientes).
+    let dibujos: Vec<usize> = bloques
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (b, _))| match b {
+            Bloque::Dibujo {
+                x_pt,
+                y_pt,
+                ancho_pt,
+                alto_pt,
+                ..
+            } if *ancho_pt >= 80.0 && *alto_pt >= 40.0 => Some(i),
+            _ => None,
+        })
+        .collect();
+    if debug {
+        for i in &dibujos {
+            if let Bloque::Dibujo {
+                x_pt,
+                y_pt,
+                ancho_pt,
+                alto_pt,
+                ..
+            } = &bloques[*i].0
+            {
+                eprintln!(
+                    "[etiquetas] dibujo {}: caja ({:.1},{:.1}) {:.1}x{:.1}",
+                    i, x_pt, y_pt, ancho_pt, alto_pt
+                );
+            }
+        }
+    }
+    let mut creados = 0usize;
+    for &i in dibujos.iter().rev() {
+        let (x_pt, y_pt, ancho_pt, alto_pt) = match &bloques[i].0 {
+            Bloque::Dibujo {
+                x_pt,
+                y_pt,
+                ancho_pt,
+                alto_pt,
+                ..
+            } => (*x_pt, *y_pt, *ancho_pt, *alto_pt),
+            _ => continue,
+        };
+        // Párrafos recogidos por este dibujo: (índice, cuadros).
+        // Sin conjunto de reclamados: los dibujos se procesan de
+        // atrás adelante y cada párrafo recogido se borra del flujo
+        // al cerrar su dibujo, así que un dibujo anterior ya no lo
+        // encuentra (los cuadros insertados no son párrafos).
+        let mut recogidos: Vec<(usize, Vec<(Bloque, f32)>)> = Vec::new();
+        for j in (i + 1)..bloques.len() {
+            let (corridas, estilo, lista, titulo_por_rol, fin, paso_linea_pt) =
+                match &bloques[j].0 {
+                    Bloque::Parrafo {
+                        corridas,
+                        estilo,
+                        lista,
+                        titulo_por_rol,
+                        fin,
+                        paso_linea_pt,
+                        ..
+                    } => (
+                        corridas,
+                        *estilo,
+                        *lista,
+                        *titulo_por_rol,
+                        *fin,
+                        *paso_linea_pt,
+                    ),
+                    _ => continue,
+                };
+            if titulo_por_rol || lista.is_some() || es_pie_figura(&bloques[j].0) {
+                continue;
+            }
+            let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+            if palabras_pegadas(&texto).len() > 20 {
+                continue;
+            }
+            let Some(frags) =
+                fragmentos_de_parrafo(&texto, bloques[j].1, fin, paso_linea_pt, fragmentos)
+            else {
+                if debug {
+                    eprintln!("[etiquetas]   parrafo {} sin fragmentos: {:?}", j, texto);
+                }
+                continue;
+            };
+            // Todos los fragmentos dentro de la caja del dibujo
+            // (tolerancia 4 pt), de letra pequeña y horizontales.
+            let dentro = frags.iter().all(|f| {
+                let cx = f.x + f.ancho / 2.0;
+                let cy = f.y - f.tamano * 0.4;
+                f.angulo == 0.0
+                    && !f.vertical
+                    && f.tamano <= 9.0
+                    && cx >= x_pt - 4.0
+                    && cx <= x_pt + ancho_pt + 4.0
+                    && cy >= y_pt - 4.0
+                    && cy <= y_pt + alto_pt + 4.0
+            });
+            if !dentro {
+                if debug {
+                    eprintln!("[etiquetas]   parrafo {} fuera de la caja: {:?}", j, texto);
+                }
+                continue;
+            }
+            // Un cuadro por renglón de fragmento (misma base ±1 pt).
+            let mut filas: Vec<Vec<&Fragmento>> = Vec::new();
+            for f in &frags {
+                match filas.last_mut() {
+                    Some(fila) if (f.y - fila[0].y).abs() <= 1.0 => fila.push(f),
+                    _ => filas.push(vec![f]),
+                }
+            }
+            let mut cuadros: Vec<(Bloque, f32)> = Vec::new();
+            for fila in filas {
+                let x0 = fila.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
+                let x1 = fila
+                    .iter()
+                    .map(|f| f.x + f.ancho)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let tam = fila.iter().map(|f| f.tamano).fold(0.0f32, f32::max);
+                let base = fila[0].y;
+                // (v0.62, R23b) Las corridas de la etiqueta se unen
+                // con espacio donde hay hueco de palabra (misma
+                // regla que `corridas` en el flujo): sin él, los
+                // fragmentos salían como runs pegados y Word los
+                // dibujaba unidos («ExamPapersSlides», P64 del
+                // radar). La fila va ordenada por x.
+                let mut fila_ordenada: Vec<&Fragmento> = fila.iter().copied().collect();
+                fila_ordenada.sort_by(|a, b| {
+                    a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut corridas_fila: Vec<Corrida> = Vec::with_capacity(fila_ordenada.len());
+                let mut prev: Option<&Fragmento> = None;
+                for f in fila_ordenada {
+                    let mut texto = f.texto.clone();
+                    if let Some(p) = prev {
+                        if hueco_entre(p, f) > config.espacio_factor * f.tamano
+                            && !p.texto.ends_with(char::is_whitespace)
+                            && !texto.starts_with(char::is_whitespace)
+                        {
+                            texto.insert(0, ' ');
+                        }
+                    }
+                    corridas_fila.push(Corrida {
+                        texto,
+                        negrita: f.negrita,
+                        cursiva: f.cursiva,
+                        subrayado: f.subrayado,
+                        tachado: f.tachado,
+                        vert_align: VertAlign::Ninguno,
+                        resaltado: None,
+                        tamano: f.tamano,
+                        fuente: f.fuente.clone(),
+                        color: f.color,
+                        enlace: f.enlace.clone(),
+                        enlace_interno: f.enlace_interno.clone(),
+                        nota_pie: None,
+                        campo_formulario: None,
+                        lang: None,
+                    });
+                    prev = Some(f);
+                }
+                let cuadro = Bloque::CuadroTexto {
+                    x_pt: x0,
+                    y_pt: base - tam,
+                    ancho_pt: (x1 - x0).max(10.0),
+                    alto_pt: tam * 1.25,
+                    parrafos: vec![ParrafoTexto {
+                        corridas: corridas_fila,
+                        estilo,
+                        lista: None,
+                        centrado: false,
+                    }],
+                    borde: None,
+                    relleno: None,
+                    sobre_foto: true,
+                    // (v0.53) Ancla absoluta por defecto; el bucle
+                    // v0.53 la pasa a párrafo y el pase de anclaje
+                    // la convierte a dx/dy.
+                    ancla_parrafo: false,
+                    anclado: true,
+                    espacio_antes_pt: 0.0,
+                };
+                let y_cuadro = base - tam;
+                cuadros.push((cuadro, y_cuadro));
+            }
+            if debug {
+                eprintln!(
+                    "[etiquetas]   parrafo {} -> {} cuadro(s): {:?}",
+                    j,
+                    cuadros.len(),
+                    texto
+                );
+            }
+            recogidos.push((j, cuadros));
+        }
+        // Borrar los párrafos recogidos (de atrás adelante) y luego
+        // insertar los cuadros tras el dibujo, en orden de renglón.
+        let mut a_borrar: Vec<usize> = recogidos.iter().map(|(j, _)| *j).collect();
+        a_borrar.sort_unstable();
+        a_borrar.dedup();
+        for j in a_borrar.into_iter().rev() {
+            bloques.remove(j);
+        }
+        let mut insercion = i + 1;
+        for (_, cuadros) in recogidos {
+            for (cuadro, y) in cuadros {
+                bloques.insert(insercion, (cuadro, y));
+                insercion += 1;
+                creados += 1;
+            }
+        }
+    }
+    creados
 }
 
 pub(crate) fn anclar_a_parrafo(
@@ -4187,5 +4430,240 @@ mod pruebas_texto_en_formas {
         let fragmentos = vec![frag("Texto dentro", 120.0, 130.0, 10.0, 100.0)];
         assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 0);
         assert_eq!(bloques.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_etiquetas_en_dibujos {
+    use super::*;
+    use crate::lineas::{Corrida, VertAlign};
+
+    fn frag(texto: &str, x: f32, y: f32, tamano: f32, ancho: f32) -> Fragmento {
+        Fragmento {
+            texto: texto.to_string(),
+            x,
+            y,
+            tamano,
+            negrita: false,
+            cursiva: false,
+            ancho,
+            color: None,
+            fuente: String::new(),
+            enlace: None,
+            enlace_interno: None,
+            angulo: 0.0,
+            vertical: false,
+            nota_pie: None,
+            subrayado: false,
+            tachado: false,
+            orden: 0,
+            desplazamiento: 0.0,
+            resaltado: None,
+            mcid: None,
+            orden_estructura: None,
+            rol_estructura: None,
+            lang: None,
+            campo_formulario: None,
+            de_ocr: false,
+        }
+    }
+
+    fn corrida(texto: &str, tamano: f32) -> Corrida {
+        Corrida {
+            texto: texto.to_string(),
+            negrita: false,
+            cursiva: false,
+            subrayado: false,
+            tachado: false,
+            vert_align: VertAlign::Ninguno,
+            resaltado: None,
+            tamano,
+            fuente: String::new(),
+            color: None,
+            enlace: None,
+            enlace_interno: None,
+            nota_pie: None,
+            campo_formulario: None,
+            lang: None,
+        }
+    }
+
+    fn parrafo(texto: &str, y: f32, tam: f32) -> (Bloque, f32) {
+        parrafo_fin(texto, y, y, tam, 0.0)
+    }
+
+    fn parrafo_fin(texto: &str, y: f32, fin_y: f32, tam: f32, paso: f32) -> (Bloque, f32) {
+        (
+            Bloque::Parrafo {
+                corridas: vec![corrida(texto, tam)],
+                estilo: Estilo::Normal,
+                lista: None,
+                espacio_antes_pt: 0.0,
+                espacio_despues_pt: 0.0,
+                centrado: false,
+                sangria_derecha_pt: None,
+                alineacion_derecha: false,
+                sombreado: None,
+                capitular: None,
+                sangria_izquierda_pt: None,
+                keep_next: false,
+                titulo_por_rol: false,
+                linea_exacta_panel: false,
+                fin: (fin_y, tam),
+                paso_linea_pt: paso,
+                borde_inferior: false,
+            },
+            y,
+        )
+    }
+
+    fn dibujo(x: f32, y: f32, ancho: f32, alto: f32) -> (Bloque, f32) {
+        (
+            Bloque::Dibujo {
+                medio: 0,
+                x_pt: x,
+                y_pt: y,
+                ancho_pt: ancho,
+                alto_pt: alto,
+                anclado: false,
+                ancla_parrafo: false,
+                espacio_antes_pt: 0.0,
+            },
+            y,
+        )
+    }
+
+    fn texto_cuadro(b: &Bloque) -> String {
+        match b {
+            Bloque::CuadroTexto { parrafos, .. } => parrafos
+                .iter()
+                .flat_map(|p| p.corridas.iter().map(|c| c.texto.as_str()))
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => panic!("se esperaba un CuadroTexto"),
+        }
+    }
+
+    #[test]
+    fn r23_etiquetas_dentro_del_dibujo_se_anclan() {
+        // (v0.62, R23) Dibujo 434×242 (Figure 3) con dos rótulos
+        // de 6,6 pt dentro y un párrafo de cuerpo fuera: los rótulos
+        // se vuelven cuadros anclados, el cuerpo queda en el flujo.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            dibujo(60.0, 80.0, 434.0, 242.0),
+            parrafo("MinerU", 120.0, 6.6),
+            parrafo("Mathpix", 140.0, 6.6),
+            parrafo("Cuerpo fuera de la figura.", 400.0, 10.0),
+        ];
+        let fragmentos = vec![
+            frag("MinerU", 150.0, 120.0, 6.6, 40.0),
+            frag("Mathpix", 150.0, 140.0, 6.6, 45.0),
+            frag("Cuerpo fuera de la figura.", 60.0, 400.0, 10.0, 150.0),
+        ];
+        assert_eq!(recoger_etiquetas_en_dibujos(&mut bloques, &fragmentos, &Config::default()), 2);
+        assert_eq!(bloques.len(), 4, "dibujo + 2 cuadros + cuerpo");
+        assert_eq!(texto_cuadro(&bloques[1].0), "MinerU");
+        assert_eq!(texto_cuadro(&bloques[2].0), "Mathpix");
+        if let Bloque::CuadroTexto {
+            anclado,
+            ancla_parrafo,
+            sobre_foto,
+            ..
+        } = &bloques[1].0
+        {
+            assert!(*anclado && !*ancla_parrafo && *sobre_foto);
+        } else {
+            panic!("el segundo bloque debe ser CuadroTexto");
+        }
+        if let Bloque::Parrafo { corridas, .. } = &bloques[3].0 {
+            let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+            assert_eq!(texto, "Cuerpo fuera de la figura.");
+        } else {
+            panic!("el último bloque debe ser el cuerpo en el flujo");
+        }
+    }
+
+    #[test]
+    fn r23_parrafo_de_cuerpo_no_se_recoge() {
+        // (v0.62, R23) Un párrafo de cuerpo (10 pt) dentro de la
+        // caja del dibujo NO es una etiqueta: queda en el flujo.
+        let mut bloques: Vec<(Bloque, f32)> =
+            vec![dibujo(60.0, 80.0, 434.0, 242.0), parrafo("Texto de cuerpo.", 120.0, 10.0)];
+        let fragmentos = vec![frag("Texto de cuerpo.", 100.0, 120.0, 10.0, 100.0)];
+        assert_eq!(recoger_etiquetas_en_dibujos(&mut bloques, &fragmentos, &Config::default()), 0);
+        assert_eq!(bloques.len(), 2);
+    }
+
+    #[test]
+    fn r23_dibujo_pequeno_no_recoge() {
+        // (v0.62, R23) Un icono de 11×11 pt no recoge su rótulo:
+        // el dibujo debe ser grande (≥80×40).
+        let mut bloques: Vec<(Bloque, f32)> =
+            vec![dibujo(100.0, 100.0, 11.0, 11.0), parrafo("Icono", 105.0, 6.6)];
+        let fragmentos = vec![frag("Icono", 100.0, 105.0, 6.6, 25.0)];
+        assert_eq!(recoger_etiquetas_en_dibujos(&mut bloques, &fragmentos, &Config::default()), 0);
+        assert_eq!(bloques.len(), 2);
+    }
+
+    #[test]
+    fn r23_pie_de_figura_no_se_recoge() {
+        // (v0.62, R23) El pie («Figure 3. …») dentro de la caja no
+        // es una etiqueta: queda en el flujo.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            dibujo(60.0, 80.0, 434.0, 242.0),
+            parrafo("Figure 3. Overview.", 300.0, 8.0),
+        ];
+        let fragmentos = vec![frag("Figure 3. Overview.", 60.0, 300.0, 8.0, 120.0)];
+        assert_eq!(recoger_etiquetas_en_dibujos(&mut bloques, &fragmentos, &Config::default()), 0);
+        assert_eq!(bloques.len(), 2);
+    }
+
+    #[test]
+    fn r23_parrafo_fundido_se_parte_por_renglon() {
+        // (v0.62, R23) Un párrafo fundido de dos etiquetas en dos
+        // renglones se emite como un cuadro por renglón (el P64 del
+        // radar: varias etiquetas en un solo párrafo).
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            dibujo(60.0, 80.0, 434.0, 242.0),
+            parrafo_fin("Label A Label B", 120.0, 140.0, 6.6, 20.0),
+        ];
+        let fragmentos = vec![
+            frag("Label A", 100.0, 120.0, 6.6, 45.0),
+            frag("Label B", 100.0, 140.0, 6.6, 45.0),
+        ];
+        assert_eq!(recoger_etiquetas_en_dibujos(&mut bloques, &fragmentos, &Config::default()), 2);
+        assert_eq!(bloques.len(), 3, "dibujo + 2 cuadros");
+        assert_eq!(texto_cuadro(&bloques[1].0), "Label A");
+        assert_eq!(texto_cuadro(&bloques[2].0), "Label B");
+    }
+
+    #[test]
+    fn r23b_etiquetas_en_un_renglon_llevan_espacio() {
+        // (v0.62, R23b) Tres fragmentos de un mismo renglón con
+        // hueco de palabra entre ellos se unen con espacio: sin él
+        // salían como runs pegados y Word los dibujaba unidos
+        // («ExamPapersSlides», P64 del radar). La concatenación
+        // cruda de las corridas (sin unir con espacio) debe ser
+        // el texto con sus espacios.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            dibujo(60.0, 80.0, 434.0, 242.0),
+            parrafo_fin("Exam Papers Slides", 120.0, 120.0, 6.6, 0.0),
+        ];
+        let fragmentos = vec![
+            frag("Exam", 100.0, 120.0, 6.6, 30.0),
+            frag("Papers", 135.0, 120.0, 6.6, 35.0),
+            frag("Slides", 175.0, 120.0, 6.6, 35.0),
+        ];
+        assert_eq!(recoger_etiquetas_en_dibujos(&mut bloques, &fragmentos, &Config::default()), 1);
+        assert_eq!(bloques.len(), 2, "dibujo + 1 cuadro");
+        if let Bloque::CuadroTexto { parrafos, .. } = &bloques[1].0 {
+            let crudo: String = parrafos
+                .iter()
+                .flat_map(|p| p.corridas.iter().map(|c| c.texto.as_str()))
+                .collect();
+            assert_eq!(crudo, "Exam Papers Slides");
+        } else {
+            panic!("el segundo bloque debe ser CuadroTexto");
+        }
     }
 }

@@ -1396,13 +1396,16 @@ fn es_encabezado_numerado(
     {
         return false;
     }
-    // Mayor que el cuerpo pero por debajo del +1,5 pt de R10: a
-    // partir de +1,5 el título numerado sigue el camino R10 (ítem
-    // de lista con Heading, número generado por Word); entre el
-    // cuerpo y +1,5 es R17 (párrafo Heading con número literal).
+    // Mayor que el cuerpo pero por debajo del umbral de título: a
+    // partir del umbral el título numerado sigue el camino R10
+    // (ítem de lista con Heading, número generado por Word); por
+    // debajo es R17 (párrafo Heading con número literal). (v0.62,
+    // R24: la ventana era (cuerpo, cuerpo+1,5) y dejaba fuera el
+    // «4. …» a 12 pt sobre cuerpo de 10 pt; el R10 de 13 pt queda
+    // fuera porque 13 no es < 13.)
     if tam_cuerpo_pagina <= 0.0
         || linea.tamano <= tam_cuerpo_pagina
-        || linea.tamano >= tam_cuerpo_pagina + 1.5
+        || linea.tamano >= config.titulo_umbral_pt
     {
         return false;
     }
@@ -4597,6 +4600,41 @@ mod tests {
         assert_eq!(
             texto_bloque(&bloques[0].0),
             "2.2. VLM-based Document Content Extraction"
+        );
+        assert_eq!(estilo_bloque(&bloques[1].0), Estilo::Normal);
+    }
+
+    #[test]
+    fn r24_encabezado_numerado_12pt_se_separa_con_heading_y_numero_literal() {
+        // (v0.62, R24) «4. OmniDocBench Evaluation Methodology»
+        // 12 pt negrita + cuerpo 10 pt: la ventana de R17 era
+        // (cuerpo, cuerpo+1,5) y dejaba fuera el 12 pt (el salto
+        // es 2,0); ahora la ventana llega al umbral de título
+        // (13 pt) y el encabezado es párrafo propio con Heading y
+        // número literal, no ítem de lista.
+        let l1 = linea_frag(
+            "4. OmniDocBench Evaluation Methodology",
+            72.0,
+            100.0,
+            12.0,
+            220.0,
+            true,
+        );
+        let l2 = linea_frag(
+            "Reading order extraction is a fundamental task.",
+            72.0,
+            113.0,
+            10.0,
+            400.0,
+            false,
+        );
+        let bloques = bloques_r10(&[l1, l2], 10.0);
+        assert_eq!(bloques.len(), 2);
+        assert_eq!(estilo_bloque(&bloques[0].0), Estilo::Titulo2);
+        assert!(!es_lista_bloque(&bloques[0].0));
+        assert_eq!(
+            texto_bloque(&bloques[0].0),
+            "4. OmniDocBench Evaluation Methodology"
         );
         assert_eq!(estilo_bloque(&bloques[1].0), Estilo::Normal);
     }

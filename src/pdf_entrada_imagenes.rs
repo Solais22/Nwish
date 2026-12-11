@@ -580,7 +580,14 @@ pub(crate) fn decodificar_imagen_datos(
             )
         })
         .unwrap_or(0);
-    let (rgb, relleno) = muestras_a_rgb(doc, dict, &muestras, ancho, alto, indice_muestra)?;
+    let (mut rgb, relleno) = muestras_a_rgb(doc, dict, &muestras, ancho, alto, indice_muestra)?;
+    // (v0.62, R27) Una imagen de muestras crudas con SMask también
+    // compone su máscara sobre blanco, como las de filtro terminal:
+    // antes solo estas quedaban con el aviso y la transparencia sin
+    // componer (15 de OmniDocBench). Se compone ANTES del aviso de
+    // relleno: si no, al aplicarse devolvería None y se perdería el
+    // aviso de datos truncados.
+    let aviso_smask = aviso_smask_compuesta(doc, dict, &mut rgb, ancho, alto, aviso_smask);
     // (v0.32) Datos truncados rellenados con ceros: se avisa en el
     // reporte (antes la imagen salía negra sin aviso). (v0.34) Además
     // queda en el log con su código E008 y el nombre de la imagen.
@@ -931,6 +938,52 @@ mod pruebas_smask_terminal {
             r > 120 && r < 240 && g > 120 && b > r,
             "media derecha=({r},{g},{b})"
         );
+    }
+    #[test]
+    fn r27_muestras_crudos_con_smask_se_compone_sobre_blanco() {
+        // (v0.62, R27) Imagen Flate de muestras crudas con SMask
+        // (el caso de las 15 de OmniDocBench): antes la máscara se
+        // ignoraba y quedaba el aviso «su transparencia (SMask) no
+        // se conservó»; ahora se compone sobre blanco como en los
+        // caminos de filtro terminal y no hay aviso.
+        use std::io::Write as _;
+        let mut doc = Document::new();
+        let mut dict_s = Dictionary::new();
+        dict_s.set(b"Width", Object::Integer(4));
+        dict_s.set(b"Height", Object::Integer(2));
+        dict_s.set(b"BitsPerComponent", Object::Integer(8));
+        dict_s.set(b"ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+        let alfa = vec![0u8, 0, 255, 255, 0, 0, 255, 255];
+        let id_smask = doc.add_object(Object::Stream(Stream::new(dict_s, alfa)));
+        let mut dict = Dictionary::new();
+        dict.set(b"Width", Object::Integer(4));
+        dict.set(b"Height", Object::Integer(2));
+        dict.set(b"BitsPerComponent", Object::Integer(8));
+        dict.set(b"ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+        dict.set(b"Filter", Object::Name(b"FlateDecode".to_vec()));
+        dict.set(b"SMask", Object::Reference(id_smask));
+        let mut rgb = Vec::new();
+        for _ in 0..2 {
+            rgb.extend_from_slice(&[255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 255, 0]);
+        }
+        let mut comp =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        comp.write_all(&rgb).unwrap();
+        let flate = comp.finish().unwrap();
+        let (png, formato, aviso) =
+            decodificar_imagen_datos(&doc, &dict, &flate, "prueba", None).unwrap();
+        assert_eq!(formato, FormatoImagen::Png);
+        assert!(aviso.is_none(), "aviso={aviso:?}");
+        let img = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!((img.width(), img.height()), (4, 2));
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let p = img.get_pixel(x, y);
+            assert!(p[0] > 240 && p[1] > 240 && p[2] > 240, "pixel ({x},{y})={p:?}");
+        }
+        for (x, y) in [(2, 0), (3, 0), (2, 1), (3, 1)] {
+            let p = img.get_pixel(x, y);
+            assert_eq!((*p).0, [0, 255, 0], "pixel ({x},{y})={p:?}");
+        }
     }
 }
 
