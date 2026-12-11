@@ -1,6 +1,6 @@
-# TESTS.md — Resultados de pruebas, v0.61 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.62 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.61.0** (2026-12-10), variante pública
+Análisis de pruebas de Nwish **v0.62.0** (2026-12-10), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
@@ -12,7 +12,7 @@ los nombres de archivo del árbol.
 cargo test --release
 ```
 
-**678 pruebas de biblioteca + 11 + 2 + 11 del binario, 0 fallos**, medido en el
+**690 pruebas de biblioteca + 11 + 2 + 11 del binario, 0 fallos**, medido en el
 árbol público (variante sin OCR y sin la aplicación móvil). Las cifras de palabras
 son el conteo del motor; el `.docx` generado puede contar distinto
 porque Word une corridas sin separador al contar.
@@ -35,22 +35,25 @@ documento de prueba y no forman parte del repositorio).
 
 | Corpus | Limpio | Avisos | Falla |
 |---|---|---|---|
-| Muestra de 310 PDFs | 92 | 149 | 69 |
-| Colección pequeña de 41 PDFs | 16 | 25 | 0 |
+| Muestra de 310 PDFs | 93 | 145 | 72 |
+| Colección pequeña de 41 PDFs | 19 | 22 | 0 |
 
-La variante pública v0.61 no se volvió a medir sobre el corpus: en PDFs
+La variante pública v0.62 no se volvió a medir sobre el corpus: en PDFs
 con capa de texto se comporta como la variante con OCR (mismo código,
 sin OCR); las páginas escaneadas salen como imagen, sin texto editable.
-Dos archivos cambian de clase entre v0.60 y v0.61 (medido en la variante con OCR:
-92/147/71 → 92/149/69 y 16/25/0; dos archivos pasan de FALLA a AVISOS por
-tiempo de pared: uno cruza el tope de 60 s solo cuando la máquina está
-cargada (aislado tarda 46,6 s) y el otro deja de agotar el tope; verificado
-no regresión en ambos casos).
+Tres archivos cambian de clase entre v0.61 y v0.62 (medido en la variante con OCR:
+92/149/69 → 93/145/72 y 16/25/0 → 19/22/0; una mejora neta en la muestra
+grande — un archivo pasa de AVISOS a LIMPIO — y tres mejoras netas en la
+colección pequeña, sin empeoramientos; los tres archivos que pasan de
+AVISOS a FALLA en la muestra grande son tiempos de pared a 60 s por
+inanición de CPU durante la corrida — su tiempo de CPU bajó — y
+re-ejecutados en solitario convierten con avisos; verificado no
+regresión en los tres casos).
 La puerta que manda es que
 ninguna corrección mejore un documento y empeore otro: cada arreglo se
 mide en los 4 documentos de control y se rechaza si regresa alguno.
 
-## Documentos de control (v0.61, variante pública)
+## Documentos de control (v0.62, variante pública)
 
 | Documento | Palabras | Tablas | Imágenes | Páginas (LibreOffice) |
 |---|---|---|---|---|
@@ -70,11 +73,13 @@ mide en los 4 documentos de control y se rechaza si regresa alguno.
   la v0.55); el encabezado y el pie repetidos ahora viven en sus partes
   header/footer y se cuentan una sola vez (el conteo del docx baja de
   2.268 a 2.112 palabras sin perder contenido); LO 15 pp como en la v0.55.
-- **Puerta de tablas**: **33 tablas reales**. La puerta anterior («40
+- **Puerta de tablas**: **32 tablas reales**. La puerta anterior («40
   tablas») se retiró porque contaba 9 tablas falsas (prosa detectada
-  como tabla). En la v0.51 la puerta subió de 31 a 33: las 2 nuevas son
-  reales (dos grupos de figuras del libro de prueba A, verificadas en
-  el PDF original: antes salían como texto y ahora salen como tabla).
+  como tabla). En la v0.61 la puerta bajó de 33 a 32: dos fragmentos del
+  mismo bloque se fusionaron en una sola tabla cada uno (R16b). En la
+  v0.51 la puerta subió de 31 a 33: las 2 nuevas son reales (dos grupos
+  de figuras del libro de prueba A, verificadas en el PDF original:
+  antes salían como texto y ahora salen como tabla).
 
 - **Nuevo en la v0.61**: las viñetas con el marcador 0x7F ya son
   ítems de lista (en el documento de oficio, numPr 7 → 11); los
@@ -105,18 +110,40 @@ mide en los 4 documentos de control y se rechaza si regresa alguno.
   VERA empezó a medir los huecos verticales (tolerancia 8 pt) y el
   motor corrigió cinco reglas de espaciado (R1–R5).
 
+- **Nuevo en la v0.62**: las etiquetas de texto de una figura
+  vectorial agrupada salen como cajas de texto ancladas sobre su
+  figura, no como párrafos sueltos en el flujo (R23; en el documento
+  de referencia los cuadros de texto pasan de 100 a 164 y las anclas
+  de 602 a 666, con VERA contención de 52 a 29; un defecto real de R23
+  — los fragmentos de una etiqueta se pegaban sin espacio — se
+  corrigió en R23b); un encabezado numerado que comparte renglón con
+  su cuerpo se parte por el cambio de tamaño y sale en párrafo propio
+  con Heading y el número como texto literal (R24; el «4. …» de 12 pt
+  ya no se funde; los 10 encabezados de sección pasan de numPr a
+  número literal y el conteo de palabras sube en 10); una sola línea
+  con varios segmentos ya no es una región de tabla y vuelve a texto
+  (R25; las regiones degradadas del documento de referencia bajan de
+  46 a 6, y las 6 restantes son cúmulos de rótulos correctamente
+  degradados); y una imagen de muestras crudas con máscara de
+  suavizado compone su máscara sobre blanco como las de filtro
+  terminal (R27; los avisos SMask del documento de referencia bajan
+  de 15 a 0). El demo no cambia respecto a la v0.61 (document.xml
+  idéntico): ninguna de estas reglas toca ese documento. VERA compara
+  28 elementos con 0 desviaciones de hueco en el ejemplo. El corpus
+  queda en 93/145/72 y 19/22/0 (ver arriba).
+
 ## Cifrado
 
 PDF protegidos con **AES-256** (revisiones 5 y 6) y RC4 se abren con la
 contraseña. Sin contraseña, o con una incorrecta, la conversión se niega
 con el error **E006** y el código de salida no es 0.
 
-## Límites conocidos (v0.61, variante pública)
+## Límites conocidos (v0.62, variante pública)
 
 - Las páginas escaneadas sin capa de texto salen como imagen, sin
   texto editable: la variante pública no incluye Nwish OCR (pieza
   privada aparte).
-- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.61 deja
+- En PDFs de Chromium/Skia con texto glifo por glifo, la v0.62 deja
   fluir el texto sin salto forzado por página y emite el espacio
   después solo cuando el paso de línea no lo lleva ya; el Word de ese
   PDF queda en 16 páginas en vez de ~14 (eran 15 en la v0.57, 18 en la
@@ -134,8 +161,8 @@ con el error **E006** y el código de salida no es 0.
   que abren una página salen en línea y se ven (v0.59) y las dos fotos
   quedan en la p. 2 del convertido junto con las formas (v0.59); el
   convertido pagina en 4 páginas frente a 3 del original (eran 5 hasta
-  la v0.54). En la v0.61 el demo cambia respecto a la v0.60 (R21 quita
-  una sangría derecha imposible de un párrafo). La similitud visual que reporta el motor baja a 63,3%
+  la v0.54). En la v0.62 el demo no cambia respecto a la v0.61
+  (document.xml idéntico). La similitud visual que reporta el motor baja a 63,3%
   (era 99,2%) porque su modelo de página va por saltos explícitos y el
   convertido ya casi no lleva — el render trae las 733 palabras.
 - Las fotos que van fuera de las celdas de una tabla siguen sin
@@ -147,21 +174,45 @@ con el error **E006** y el código de salida no es 0.
   Microsoft Word real. Desde la v0.61 VERA compara además contención
   (texto dentro de su forma, fondo sin duplicar, dos columnas): 0
   desviaciones en los documentos de control; en el documento de
-  referencia quedan 52 (etiquetas de figuras vectoriales, rótulos de
-  barras y artefactos del apéndice) como límites declarados.
-- El color de un panel de la contraportada sale #C9CCCE en vez del gris
-  #D8D7D7 medido: el color pasa por un perfil ICC que el motor convierte
-  sin aplicar el perfil. Un motor ICC real es una decisión de capacidad,
-  no un arreglo de esta versión.
-- Las etiquetas de las figuras vectoriales agrupadas (sin un rectángulo
-  que las encierre) quedan como párrafos sueltos junto a su figura:
-  agrupar el vector y anclar cada etiqueta queda fuera del alcance de
-  esta versión (límite declarado R14a).
-- Un encabezado numerado en la misma línea que su párrafo («4. …» con
-  el cuerpo en el mismo renglón) sigue fundido con él: partir una línea
-  de tamaño mixto queda para una regla futura.
+  referencia quedan 29 (R23 ancló las etiquetas de figuras
+  vectoriales sobre su gráfico: quedan rótulos de barras y artefactos
+  del apéndice) como límites declarados.
+- El color de un panel gris de la portada del libro de prueba A sale
+  #C9CCCE en vez del gris #D8D7D7 medido (R31: 89.759 px en Poppler,
+  desviación Δ(15,11,9)): el gris vive en un perfil ICC CMYK que el
+  motor convierte por su alternativa sin aplicar el perfil. Aplicar el
+  perfil exige un motor ICC (cientos de líneas, fuera de presupuesto);
+  un arreglo estrecho para este gris sería un parche para un documento.
+  Declarado límite (R31).
+- Las etiquetas de las figuras vectoriales agrupadas ya se anclan sobre
+  su figura cuando caen dentro de su caja (R23, dibujo de al menos
+  80×40 pt); las que caen fuera de la caja, o en dibujos pequeños,
+  siguen como párrafos sueltos junto a su figura (residual de R23, no
+  del límite R14a, que queda cerrado para el caso medido).
 - La caja de texto canónica sigue pendiente de confirmación en Word
   real (teléfono): su causa en Word no está establecida de primera mano.
-- La regla horizontal del encabezado sale como líneas sueltas en el
-  cuerpo en vez de vivir en el encabezado: las páginas 2+ quedan sin
-  regla bajo el encabezado.
+- La regla horizontal del encabezado no se reproduce en ningún
+  documento de control (R29: barrido de 11 documentos; ningún
+  encabezado corrido con regla emitida como líneas sueltas). Sin caso
+  no hay regla general que escribir; se declara sin código. Hallazgo
+  adyacente medido (registro de prueba, no es la regla R29): su
+  encabezado repetido queda 740 veces como párrafos del cuerpo porque
+  su posición queda fuera de la zona de encabezado (60 pt); ampliar
+  la zona es otra regla con riesgo en todos los controles y queda como
+  defecto medido para priorizar.
+- La correspondencia «una página del PDF = una página de Word» del
+  modo fiel queda declarada límite (R28): el documento de referencia
+  sale en 44 páginas en WordCraft y 52 en LibreOffice frente a 32 del
+  PDF, con 0 saltos de página explícitos; la deriva medida por anclas
+  llega a +12. Forzar un salto por página ya se midió en la v0.55 y
+  cuesta +7 páginas en el documento de Chromium; cerrar el 32→44
+  exacto exigiría igualar la altura de cada bloque con la del PDF,
+  fuera de presupuesto.
+- El margen derecho ya se mide y aplica desde la v0.31 (R30): sección
+  principal frente a margen derecho del PDF en la página 1 — libro A
+  50 frente a 54 pt, registro 36 frente a 30, boleta 22 frente a 20,
+  Chromium 36 frente a 37, documento de referencia 58 frente a 58
+  (exacto); todas dentro de ±6 pt. El margen varía por página en el
+  propio PDF, así que ningún margen único por sección puede ser «el»
+  margen derecho de cada página: es un límite del modelo de secciones
+  de Word, no un defecto del motor.
