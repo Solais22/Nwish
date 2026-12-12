@@ -1,6 +1,6 @@
-# TESTS.md — Resultados de pruebas, v0.62 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.63 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.62.0** (2026-12-10), variante pública
+Análisis de pruebas de Nwish **v0.63.0** (2026-12-12), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
@@ -12,7 +12,7 @@ los nombres de archivo del árbol.
 cargo test --release
 ```
 
-**690 pruebas de biblioteca + 11 + 2 + 11 del binario, 0 fallos**, medido en el
+**694 pruebas de biblioteca + 11 + 2 + 11 del binario, 0 fallos**, medido en el
 árbol público (variante sin OCR y sin la aplicación móvil). Las cifras de palabras
 son el conteo del motor; el `.docx` generado puede contar distinto
 porque Word une corridas sin separador al contar.
@@ -35,10 +35,10 @@ documento de prueba y no forman parte del repositorio).
 
 | Corpus | Limpio | Avisos | Falla |
 |---|---|---|---|
-| Muestra de 310 PDFs | 93 | 145 | 72 |
+| Muestra de 310 PDFs | 93 | 147 | 70 |
 | Colección pequeña de 41 PDFs | 19 | 22 | 0 |
 
-La variante pública v0.62 no se volvió a medir sobre el corpus: en PDFs
+La variante pública v0.63 no se volvió a medir sobre el corpus: en PDFs
 con capa de texto se comporta como la variante con OCR (mismo código,
 sin OCR); las páginas escaneadas salen como imagen, sin texto editable.
 Tres archivos cambian de clase entre v0.61 y v0.62 (medido en la variante con OCR:
@@ -51,16 +51,26 @@ re-ejecutados en solitario convierten con avisos; verificado no
 regresión en los tres casos).
 La puerta que manda es que
 ninguna corrección mejore un documento y empeore otro: cada arreglo se
-mide en los 4 documentos de control y se rechaza si regresa alguno.
+mide en los documentos de control y se rechaza si regresa alguno.
 
-## Documentos de control (v0.62, variante pública)
+## Documentos de control (v0.63)
 
 | Documento | Palabras | Tablas | Imágenes | Páginas (LibreOffice) |
 |---|---|---|---|---|
-| Libro de prueba A (230 pp) | 57.139 / 57.522 = **99,33 %** | **33** | 291 / 291 | 255 |
-| Registro de prueba (740 pp) | 155.433 / 155.433 = **100 %** | **741** | 3 / 3 | **740 exactas** |
+| Libro de prueba A (230 pp) | 57.583 (conteo directo en el .docx) | **32** | 291 / 291 | 254 (242 en WordCraft) |
+| Registro de prueba (740 pp) | 150.993 de cuerpo + encabezado corrido en su header | **741** | 3 / 3 | **740 exactas** |
 | Boleta de prueba (12 pp) | 2.150 / 1.992 (motor), 2.112 (docx) | **36** | 33 / 33 | 15 |
-| Documento de prueba D | 678 / 698 | 0 | 14 / 14 | 22 |
+| Documento de prueba D | 680 / 698 | 0 | 14 / 14 | 23 |
+| Documento de Chromium (14 pp) | 6.170 | 34 | 141 | 16 |
+| Documento de referencia (32 pp) | cobertura real **99,7 %** | 46 | 154 / 154 | 52 (44 en WordCraft) |
+
+En el documento de referencia, VERA reporta 8 desviaciones de
+contención (paneles de ejemplo del apéndice) y 29 de huecos verticales
+de 76 comparados, declaradas como límites; la correspondencia exacta
+de páginas (32 del PDF frente a 44/52 del convertido) es un límite
+medido, no una regresión. En el registro de prueba, el encabezado
+corrido de cada página vive en el header de Word desde la v0.63 (antes
+se repetía como párrafos de cuerpo 740 veces).
 
 - **Libro de prueba A**: VERA compara 1.426 elementos sin
   desincronización (eran 1.444 en la v0.58: la R6 funde el párrafo
