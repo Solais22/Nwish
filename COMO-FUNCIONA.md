@@ -1,4 +1,4 @@
-# COMO-FUNCIONA.md — Cómo funciona Nwish (v0.49)
+# COMO-FUNCIONA.md — Cómo funciona Nwish (v0.64)
 
 Nwish es el motor de conversión de Amaranto. Este documento explica qué es,
 cómo funciona por dentro, por qué se hizo así y qué lo hace distinto. Está
@@ -6,8 +6,11 @@ escrito para quien abre el repositorio y quiere entender el motor sin leer
 73.109 líneas de código: cada afirmación se puede comprobar en el árbol
 (`src/`, `Cargo.toml`) y los números de pruebas están en `TESTS.md`.
 
-> **Versión del documento:** v0.49.0 (2026-12-06). Cuando el motor cambia, este
-> documento se actualiza con él.
+> **Versión del documento:** actualizada a la v0.64 (2026-12-12; la release
+> publicada más reciente es la v0.63.0). Las secciones de arquitectura y
+> librerías describen el motor tal como nació y siguen vigentes; el paso de
+> VERA y los límites están al día. Cuando el motor cambia, este documento
+> se actualiza con él.
 >
 > **Diagrama de flujo animado:** [demo/diagrama-flujo.html](demo/diagrama-flujo.html) —
 > el recorrido completo del motor (leer → extraer → reconstruir → escribir →
@@ -127,9 +130,15 @@ escribir encima del PDF original, como una hoja transparente, y compara
 elemento por elemento: cada elemento tiene un valor —color, posición,
 tamaño, acomodo— en la capa PDF y en la capa Word. Si un elemento está en
 un sitio en el PDF y en otro en el Word, el motor lo mueve para que queden
-lo más parecidos posible. Después vuelve a medir. Máximo dos pasadas
-(borrador → medir → ajustar → reescribir → medir); el `.docx` que se
-entrega ya es el ajustado.
+lo más parecidos posible. Desde la v0.64 el bucle es de **tres
+comprobaciones con reacomodo del motor entre ellas**: VERA analiza y
+comunica las desviaciones, el motor reacomoda, VERA hace un segundo
+análisis, el motor corrige, VERA hace el análisis final y el motor da el
+último ajuste. Cada ronda se resume en una métrica de desviación; si una
+ronda empeora la medición siguiente, se revierte y se entrega el mejor
+estado medido (guarda de convergencia). El `.docx` que se entrega ya es
+el ajustado. La serie paso a paso con una hoja real está en el
+[README](README.md#el-proceso-paso-a-paso-con-una-hoja-real).
 
 Cómo funciona VERA, con honestidad:
 
@@ -168,7 +177,7 @@ coloca las tablas repitiendo la fila de encabezado, las imágenes y los
 encabezados y pies) y `src/pdf.rs` escribe el PDF. El trazado de glifos lo
 hace `rustybuzz` y la lectura de fuentes `ttf-parser`.
 
-### Módulos principales (v0.49, líneas medidas en el árbol)
+### Módulos principales (líneas medidas en el árbol de la v0.49; la estructura sigue vigente)
 
 | Módulo | Líneas | Papel |
 | ------ | ------ | ----- |
@@ -201,7 +210,7 @@ corazón del motor es propio**. Leer un PNG o multiplicar matrices no es el
 motor. Interpretar un PDF, decidir qué es una tabla o ajustar la geometría
 sí lo es, y eso se escribe aquí.
 
-### Dependencias externas reales (`Cargo.toml`, v0.49.0)
+### Dependencias externas reales (`Cargo.toml`)
 
 | Dependencia | Versión | Para qué se usa |
 | ----------- | ------- | --------------- |
@@ -365,7 +374,8 @@ pierde por no estar en una lista.
   tablas, imágenes, páginas en LibreOffice y revisión visual), y la
   prueba decisiva es abrir el `.docx` en Microsoft Word real.
 
-Resultados de la v0.49 (detalle en `TESTS.md`): suite unitaria **532
+Resultados históricos de la v0.49 (los vigentes, v0.63 publicada y nota
+de la v0.64, están en `TESTS.md`): suite unitaria **532
 pruebas de biblioteca + 11 del binario, 0 fallos**; corpus de regresión de
 310 PDFs **92 limpios / 150 con avisos / 68 con falla** y colección pequeña
 de 41 PDFs **15 / 26 / 0**, sin cambios de clase entre v0.48 y v0.49;

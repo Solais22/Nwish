@@ -1,70 +1,138 @@
 # Nwish — motor offline de conversión PDF ⇄ Word, en Rust
 
+Nwish convierte PDF a Word (`.docx`) y Word (`.docx`) a PDF **sin internet,
+sin servidor y sin ningún SDK rentado**. Todo el código —lectura de PDF y
+de `.docx`, reconstrucción de líneas, párrafos, columnas y tablas, diseño
+y paginación, escritura de PDF y de `.docx`— está escrito en Rust en este
+repositorio, con reglas propias medidas documento a documento.
 
-![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.63](demo/antes-despues.svg)
+**Estado:** la release publicada más reciente es la **v0.63.0** (ver
+[Releases](../../releases)); este frente describe además la **v0.64**, ya
+entregada y en preparación para publicar, cuyo cambio principal es que
+VERA hace **3 comprobaciones por conversión** con reacomodo del motor
+entre ellas. Licencia: **Apache License 2.0** (ver `LICENSE`).
 
+![Diagrama del proceso de Nwish con las 3 rondas de VERA](demo/proceso/diagrama-proceso.svg)
 
-**Qué muestra la comparación (v0.63, documento de ejemplo de 3 páginas):** el Word trae 733 palabras (el PDF, 738 por pdftotext y 744 por el conteo del motor; la diferencia es tokenización), las 2 tablas (la de datos, 6 filas × 4 columnas con las 24 celdas exactas, y la de las fotos, sin bordes), las 3 formas nativas (rectángulo azul, elipse verde, línea roja) en su página y visibles como en el original (en la v0.58 la elipse y la línea no se veían en Word porque flotaban ancladas fuera de la página; desde la v0.59 las formas que abren una página salen en línea, en su propio párrafo), y el texto dentro de su cuadro, sin encimarse con el párrafo, la figura y las dos fotos en su sitio, con su tamaño original. El párrafo de introducción de «Imágenes» ya no se parte (en la v0.58 dejaba «El» solo en una línea). El convertido pagina en 4 páginas frente a 3 del original (eran 5 en la v0.54): queda un derrame de 16 palabras en la página 3. En la v0.62 el demo no cambia respecto a la v0.61 (document.xml idéntico): las reglas nuevas — las etiquetas de figuras vectoriales ancladas sobre su figura (R23), los encabezados numerados partidos de su cuerpo (R24), las regiones de una línea que vuelven a texto (R25) y las imágenes con máscara de suavizado compuesta (R27) — no tocan este documento (ver TESTS.md). Nota: la similitud visual que reporta el motor baja a 63,3% (era 99,2%) porque su modelo de página va por saltos explícitos y el convertido ya casi no lleva — el render trae las 733 palabras y la comparación por contenido da 98,5%.
+## El proceso paso a paso, con una hoja real
 
+La serie usa una hoja cargada de contenido —la página 6 de un artículo
+científico público de 32 páginas a dos columnas (OmniDocBench,
+arXiv:2412.07626), con cuatro tablas de resultados y texto a dos
+columnas— convertida con el binario v0.64 en modo fiel. Los renders del
+Word son de **WordCraft** (renderizador de prueba); el documento final se
+comprueba en Microsoft Word real, que puede paginar distinto.
 
-Nwish es el motor de conversión de documentos de [Amaranto](https://github.com/Solais22/amaranto):
+**Paso 1 — La hoja original.** Así llega el PDF: no guarda «párrafos» ni
+«tablas», guarda instrucciones de dibujo (letras en coordenadas,
+rectángulos, líneas). El motor tiene que reconstruir la estructura.
 
-convierte PDF a Word (`.docx`) y Word (`.docx`) a PDF, **sin internet, sin
-servidor y sin ningún SDK rentado**. Todo el código —lectura de PDF y de
-`.docx`, reconstrucción de líneas, párrafos y tablas, diseño y paginación,
-escritura de PDF y de `.docx`— está escrito en Rust en este repositorio.
+![Hoja original del PDF](demo/proceso/paso1-original.svg)
 
+**Paso 2 — Análisis y extracción.** El motor extrae el texto con su
+posición y detecta la estructura: líneas, las dos columnas y las tablas
+con sus pies. Las cajas de la imagen son las líneas de texto extraídas
+(azul), las columnas (rojo y verde) y las regiones de tabla (naranja),
+medidas sobre la propia hoja.
 
-Versión actual: **0.63.0**. Licencia: **Apache License 2.0** (ver `LICENSE`).
+![Extracción con cajas detectadas](demo/proceso/paso2-extraccion.svg)
 
+**Paso 3 — Reconstrucción.** Con esa estructura el motor escribe el
+borrador del Word: párrafos y títulos con estilo, tablas reales de Word,
+columnas de Word, formas e imágenes en su sitio. Como el contenido
+fluye, esta hoja cae en otra página del Word convertido (el documento
+completo pasa de 32 páginas en PDF a 44 en el render de prueba).
+
+![Documento reconstruido](demo/proceso/paso3-reconstruccion.svg)
+
+**Paso 4 — VERA, primera comprobación.** VERA (Verificación Estructural
+por Referencia y Ajuste) compara el borrador contra el PDF original
+elemento por elemento —posición, tamaño, color, huecos entre
+elementos— y le comunica al motor las desviaciones. En este documento:
+29 huecos verticales desviados y una métrica total de desviación de
+2.336 pt; VERA pidió 73 ajustes.
+
+![VERA primera comprobación](demo/proceso/paso4-vera.svg)
+
+**Paso 5 — El motor reacomoda y VERA verifica.** El motor mueve y
+reacomoda según el análisis (espaciados, anclas, tamaños, colores) y
+VERA hace la segunda comprobación sobre el documento ya reacomodado:
+los huecos bajan a 24 y la métrica a 1.419 pt.
+
+![Reacomodo y segunda comprobación](demo/proceso/paso5-vera.svg)
+
+**Paso 6 — Tercera comprobación y último ajuste.** VERA hace el
+análisis final (20 huecos, métrica 1.178 pt) y el motor da el último
+ajuste, verificado: si una ronda empeorara la medición siguiente, se
+revierte y se entrega el mejor estado medido. Resultado de las 3
+rondas en este documento: **huecos 29 → 17**, sin reversiones.
+
+![Tercera comprobación y último ajuste](demo/proceso/paso6-vera.svg)
+
+**Paso 7 — Resultado.** Original contra Word convertido. En el
+documento completo de prueba la v0.64 conserva el **99,7 % del
+contenido** y las **154 de 154 imágenes**, con 46 tablas reales de
+Word. Lo que todavía no sale igual está declarado abajo, en «Qué no
+hace todavía».
+
+![Original contra Word convertido](demo/proceso/paso7-lado-a-lado.svg)
 
 ## Qué hace
 
-
 - **PDF → Word** (`.pdf` → `.docx`): extrae el texto con su posición, lo
-  reconstruye en líneas, párrafos, títulos y tablas, y escribe un `.docx`
-  real (ZIP + XML de Word). Detecta tablas (con y sin bordes, giradas),
-  columnas, listas, notas al pie y texto girado; convierte las imágenes
+  reconstruye en líneas, párrafos, títulos, listas, columnas y tablas, y
+  escribe un `.docx` real (ZIP + XML de Word). Detecta tablas (con y sin
+  bordes, giradas), notas al pie y texto girado; convierte las imágenes
   incrustadas (JPEG, PNG, JPEG 2000, CCITT G3/G4, JBIG2, CMYK/YCCK) y
   conserva fuentes, tamaños, colores y posiciones.
-
 - **Word → PDF** (`.docx` → `.pdf`): lee `word/document.xml`,
-  `word/styles.xml` y `word/numbering.xml`, mide el texto con las métricas
-  reales de las fuentes, corta renglones, justifica, pagina y escribe el
-  PDF con las fuentes incrustadas.
+  `word/styles.xml` y `word/numbering.xml`, mide el texto con las
+  métricas reales de las fuentes, corta renglones, justifica, pagina y
+  escribe el PDF con las fuentes incrustadas.
+- **PDF cifrado**: abre PDFs protegidos con **AES-256** (revisiones 5 y
+  6) y RC4 con contraseña de usuario o de propietario. Sin contraseña,
+  o con una incorrecta, la conversión se niega con el error **E006** y
+  el código de salida 1.
+- **VERA en 3 rondas** (v0.64): tras reconstruir, VERA analiza el
+  borrador contra el PDF, el motor reacomoda, VERA verifica, el motor
+  corrige, VERA hace el análisis final y el motor da el último ajuste
+  verificado. `vera-ojos` (binario aparte) hace la comparación **por
+  píxeles** renderizando ambos documentos.
+- **Nunca inventa contenido**: si el PDF no trae índice, el Word no
+  trae índice. Cada arreglo del motor es una regla general para
+  cualquier PDF, medida en documentos de control y corpus de
+  regresión; si mejora un documento y rompe otro, se rechaza.
 
-- **PDF cifrado**: abre PDFs protegidos con **AES-256** (revisión 5 y 6) y
-  RC4 con contraseña de usuario o de propietario. Sin contraseña, o con
-  una incorrecta, la conversión se niega con el error **E006** y el
-  código de salida 1.
+## Qué no hace todavía (límites declarados)
 
-- **VERA** (Verificación Estructural por Referencia y Ajuste): compara la
-  geometría declarada del `.docx` generado contra el PDF original
-  (posición, tamaño y color de cada elemento) y la ajusta; `vera-ojos`
-  (binario aparte, `src/bin/vera_ojos.rs`) hace la misma comparación
-  **por píxeles**, renderizando ambos documentos.
+- **Correspondencia exacta de páginas**: el contenido fluye y Word
+  pagina con sus medidas (el documento de prueba: 32 páginas en PDF,
+  44 en el render WordCraft). Es el hueco más visible en modo fiel.
+- **Capas y texto de figuras**: en algunos documentos un panel de
+  fondo puede quedar delante del texto, y las etiquetas de una figura
+  vectorial pueden salir despegadas de su figura. VERA lo mide y lo
+  reporta; la corrección está en curso.
+- **Gráficas nativas, SmartArt complejo y video** no se convierten a
+  objetos nativos de Word: quedan como imagen de respaldo o aviso.
+- **Fórmulas** quedan como texto, no como ecuaciones de Word.
+- **Cifrado por certificado** y poner contraseña al `.docx` de salida
+  no están implementados. El color ICC completo tampoco (algún panel
+  puede salir con un tono ligeramente distinto).
+- **Texto girado** se lee, pero se escribe horizontal.
+- **Nwish OCR no está incluido**: es una pieza privada aparte (lee
+  texto de páginas escaneadas); este repositorio es solo el motor de
+  conversión, que funciona sin él.
 
+## Ejemplo visual anterior (demo de 3 páginas)
 
-## Ejemplo visual
+![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.63](demo/antes-despues.svg)
 
-
-[EJEMPLO.html](EJEMPLO.html) muestra, página por página, un documento
-antes y después de la conversión: a la izquierda el PDF original y a la
-derecha el Word que genera Nwish. El documento es un ejemplo original
-de 3 páginas sobre el propio motor (encabezados, tabla, figura, cuatro
-formas vectoriales, dos fotografías reales del autor — un atardecer en
-la playa en vertical y otro en horizontal, una al lado de la otra — y
-listas), generado con el script `demo/generar-ejemplo.py` (la figura con
-`demo/generar-diagrama.py`; las dos fotos van en la carpeta `fotos/`
-junto al script y no forman parte del repositorio); la página se
-regenera con `demo/construir-ejemplo-html.py` y **se actualiza con cada
-versión del motor, con el mismo documento original, para que se vea cómo
-mejora la conversión versión a versión**. Las imágenes van incrustadas en
-el HTML porque el repositorio no incluye binarios sueltos. El Word
-convertido, renderizado con LibreOffice, sale en 4 páginas (eran 5 hasta
-la v0.54), así que los pares de la página se arman
-por contenido, no por número de página.
-
+El demo de 3 páginas sobre el propio motor (encabezados, tabla, figura,
+formas vectoriales, fotos y listas) se regenera con cada versión y se
+puede ver página por página en [EJEMPLO.html](EJEMPLO.html). La imagen
+de arriba es el render de la v0.63: el Word trae 733 palabras, las 2
+tablas con sus celdas exactas y las 3 formas nativas en su sitio;
+pagina en 4 páginas frente a 3 del original.
 
 ## Construir
 
@@ -145,7 +213,7 @@ Los permisos del documento (`/Perms`) se leen pero no se imponen.
 cargo test --release
 ```
 
-La suite tiene **694 pruebas de biblioteca + 11 + 2 + 11 del binario** (v0.63,
+La suite tiene **695 pruebas de biblioteca + 11 + 2 + 11 del binario** (v0.64,
 0 fallos). La mayoría son pruebas unitarias autocontenidas; unas pocas
 necesitan archivos de prueba que **no forman parte de este repositorio**
 y se saltan si no están:
@@ -196,11 +264,13 @@ credenciales de ningún servicio.
 
 ## Documentación
 
-- `TESTS.md` — resultados de pruebas anonimizados (v0.63): suite,
+- `TESTS.md` — resultados de pruebas anonimizados (v0.63, con nota de la v0.64): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas,
 algoritmos, VERA, color, cifrado, límites).
-- `demo/diagrama-flujo.html` — diagrama de flujo animado del motor (leer → extraer → reconstruir → escribir → verificar → Word), con sus ramas.
+- `demo/proceso/` — diagrama del proceso y serie paso a paso con una hoja real (las imágenes de arriba).
+- `demo/diagrama-flujo.html` — diagrama de flujo animado del motor (leer → extraer → reconstruir → escribir → verificar → Word), con sus ramas; la tarjeta de datos es de una versión anterior, el flujo sigue vigente.
+- El historial de versiones publicadas está en [Releases](../../releases), un release por versión con el zip del motor.
 - `examples/` — sondas de texto para inspeccionar PDFs durante el
   desarrollo (`cargo run --example inspeccionar -- archivo.pdf`).
 

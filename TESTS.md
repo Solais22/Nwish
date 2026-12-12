@@ -6,6 +6,14 @@ este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
 los nombres de archivo del árbol.
 
+> **Nota v0.64** (entregada, en preparación para publicar): VERA hace 3
+> comprobaciones por conversión con reacomodo entre rondas. En el
+> documento de prueba de 32 páginas: huecos verticales 29 → 17 ronda a
+> ronda, contenido 99,7 %, imágenes 154/154, 46 tablas; un registro de
+> 740 páginas sigue en 740 páginas exactas. Suite pública en frío:
+> 695 + 11 + 2 + 11, 0 fallos; corpus sin regresiones. Las tablas de
+> abajo son las de la v0.63 publicada.
+
 ## Suite unitaria
 
 ```sh
