@@ -4008,6 +4008,10 @@ fn detras_portador(bloque: &Bloque) -> Option<bool> {
         } => Some(*detras),
         Bloque::Dibujo { anclado: true, .. } => Some(false),
         Bloque::ImagenAnclada { detras, .. } => Some(*detras),
+        // (v0.63, R36) Una caja de texto anclada siempre va delante
+        // (behindDoc=0 en `xml_cuadro_texto_anclado`): es portadora
+        // y se fusiona en racha como las formas.
+        Bloque::CuadroTexto { anclado: true, .. } => Some(false),
         _ => None,
     }
 }
@@ -4017,7 +4021,24 @@ fn detras_portador(bloque: &Bloque) -> Option<bool> {
 /// (v0.39, ítem 4: las rachas de portadores se fusionan en un solo
 /// párrafo; cada portador suelto cuesta ~3.3 pt de flujo en
 /// LibreOffice aunque nominalmente mida 1 pt).
-fn xml_dibujo_portador(bloque: &Bloque, ctx: &Ctx, id_dibujo: &mut u32) -> Option<String> {
+fn xml_dibujo_portador(
+    bloque: &Bloque,
+    ctx: &Ctx,
+    id_dibujo: &mut u32,
+    dy_extra_pt: f32,
+) -> Option<String> {
+    // (v0.63, R36) En una racha fusionada, el portador k comparte
+    // el párrafo del primero: si su ancla es relativa al párrafo,
+    // su dy crece en la altura nominal de los portadores que ya
+    // no ocupan flujo (1 pt exacto cada uno), para que la caja
+    // caiga donde caía con su propio portador.
+    let dy = |ancla_parrafo: bool, y_pt: f32| {
+        if ancla_parrafo {
+            y_pt + dy_extra_pt
+        } else {
+            y_pt
+        }
+    };
     match bloque {
         Bloque::Forma {
             forma,
@@ -4039,7 +4060,7 @@ fn xml_dibujo_portador(bloque: &Bloque, ctx: &Ctx, id_dibujo: &mut u32) -> Optio
             let d = xml_forma_anclada(
                 *forma,
                 *x_pt,
-                *y_pt,
+                dy(*ancla_parrafo, *y_pt),
                 *ancho_pt,
                 *alto_pt,
                 *grosor_pt,
@@ -4067,7 +4088,13 @@ fn xml_dibujo_portador(bloque: &Bloque, ctx: &Ctx, id_dibujo: &mut u32) -> Optio
         } => {
             let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
             let d = xml_dibujo_anclado_cuerpo(
-                &rid, *x_pt, *y_pt, *ancho_pt, *alto_pt, *id_dibujo, *ancla_parrafo,
+                &rid,
+                *x_pt,
+                dy(*ancla_parrafo, *y_pt),
+                *ancho_pt,
+                *alto_pt,
+                *id_dibujo,
+                *ancla_parrafo,
             );
             *id_dibujo += 1;
             Some(d)
@@ -4091,13 +4118,43 @@ fn xml_dibujo_portador(bloque: &Bloque, ctx: &Ctx, id_dibujo: &mut u32) -> Optio
             let d = xml_imagen_anclada(
                 &rid,
                 *x_pt,
-                *y_pt,
+                dy(*ancla_parrafo, *y_pt),
                 *ancho_pt,
                 *alto_pt,
                 *id_dibujo,
                 descripcion.as_deref(),
                 *detras,
                 *ancla_parrafo,
+            );
+            *id_dibujo += 1;
+            Some(d)
+        }
+        Bloque::CuadroTexto {
+            x_pt,
+            y_pt,
+            ancho_pt,
+            alto_pt,
+            parrafos,
+            borde,
+            relleno,
+            ancla_parrafo,
+            anclado: true,
+            ..
+        } => {
+            // (v0.63, R36) La caja de texto anclada es portadora:
+            // las etiquetas de una figura (R23) llegan en racha y
+            // cada portador suelto costaba su línea de flujo.
+            let d = xml_cuadro_texto_anclado(
+                parrafos,
+                *x_pt,
+                dy(*ancla_parrafo, *y_pt),
+                *ancho_pt,
+                *alto_pt,
+                *borde,
+                *relleno,
+                *ancla_parrafo,
+                *id_dibujo,
+                ctx,
             );
             *id_dibujo += 1;
             Some(d)
@@ -4290,17 +4347,25 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
         // `detras_portador`). Cada lado queda en su propio párrafo
         // portador; los anclajes son absolutos de página, así que la
         // posición no cambia.
+        // (v0.63, R36) Las cajas de texto ancladas también son
+        // portadoras: las etiquetas de una figura vectorial (R23)
+        // llegan en racha y cada una pagaba su párrafo de 1 pt,
+        // inflando el flujo (OmniDocBench: 164 cajas). Al fusionar,
+        // el dy de cada ancla relativa al párrafo crece 1 pt por
+        // portador previo de la racha (ver `xml_dibujo_portador`).
         if matches!(
             bloque,
             Bloque::Forma { anclado: true, .. }
                 | Bloque::Dibujo { anclado: true, .. }
                 | Bloque::ImagenAnclada { .. }
+                | Bloque::CuadroTexto { anclado: true, .. }
         ) && matches!(
             bloques.peek(),
             Some(
                 Bloque::Forma { anclado: true, .. }
                     | Bloque::Dibujo { anclado: true, .. }
                     | Bloque::ImagenAnclada { .. }
+                    | Bloque::CuadroTexto { anclado: true, .. }
             )
         ) {
             let mut dibujos: Vec<String> = Vec::new();
@@ -4312,15 +4377,17 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                     ..
                 }
             );
-            if let Some(d) = xml_dibujo_portador(bloque, ctx, &mut id_dibujo) {
+            if let Some(d) = xml_dibujo_portador(bloque, ctx, &mut id_dibujo, 0.0) {
                 dibujos.push(d);
             }
+            let mut en_racha = 1usize;
             while matches!(
                 bloques.peek(),
                 Some(
                     Bloque::Forma { anclado: true, .. }
                         | Bloque::Dibujo { anclado: true, .. }
                         | Bloque::ImagenAnclada { .. }
+                        | Bloque::CuadroTexto { anclado: true, .. }
                 )
             ) && bloques
                 .peek()
@@ -4335,9 +4402,12 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         ..
                     }
                 );
-                if let Some(d) = xml_dibujo_portador(sig, ctx, &mut id_dibujo) {
+                if let Some(d) =
+                    xml_dibujo_portador(sig, ctx, &mut id_dibujo, en_racha as f32)
+                {
                     dibujos.push(d);
                 }
+                en_racha += 1;
             }
             // (v0.42, punto 10) pPr por el constructor PPr: keepNext
             // < pageBreakBefore < spacing < rPr. En v0.41 salía
@@ -6468,6 +6538,47 @@ mod pruebas_portadores {
         assert_eq!(xml.matches("<wp:anchor").count(), 3);
         assert_eq!(xml.matches("<w:p>").count(), 1);
         assert!(xml.contains("<w:keepNext/>"), "el párrafo fusionado hereda keepNext");
+    }
+
+    fn cuadro_anclado(y: f32) -> Bloque {
+        Bloque::CuadroTexto {
+            x_pt: 10.0,
+            y_pt: y,
+            ancho_pt: 80.0,
+            alto_pt: 12.0,
+            parrafos: vec![],
+            borde: None,
+            relleno: None,
+            sobre_foto: true,
+            ancla_parrafo: true,
+            anclado: true,
+            espacio_antes_pt: 0.0,
+        }
+    }
+
+    #[test]
+    fn r36_racha_de_cuadros_se_fusiona_con_dy_ajustado() {
+        // (v0.63, R36) Tres cajas de texto ancladas seguidas (las
+        // etiquetas de una figura, R23) van en un solo párrafo
+        // portador; el dy relativo al párrafo de la segunda y la
+        // tercera crece 1 pt por portador fusionado (10→11→12 pt),
+        // para caer donde caían con su propio portador.
+        let mut doc = DocumentoSalida::default();
+        doc.bloques = vec![cuadro_anclado(10.0), cuadro_anclado(10.0), cuadro_anclado(10.0)];
+        let ctx = construir_ctx(&doc);
+        let xml = xml_documento(&doc, &ctx);
+        assert_eq!(xml.matches("<wp:anchor").count(), 3);
+        assert_eq!(xml.matches("<w:p>").count(), 1, "xml={}", xml);
+        // posOffset verticales: 10, 11 y 12 pt en EMU (12700/pt).
+        for pt in [10, 11, 12] {
+            let emu = pt * 12700;
+            assert!(
+                xml.contains(&format!("<wp:posOffset>{}</wp:posOffset>", emu)),
+                "falta dy de {} pt en {}",
+                pt,
+                xml
+            );
+        }
     }
 
     fn forma_anclada_detras(x: f32) -> Bloque {

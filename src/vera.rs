@@ -208,7 +208,14 @@ impl ResumenComparador {
             "; huecos verticales: {} comparados, {} desviaciones",
             self.comparados_hueco, self.desviaciones_hueco
         ));
-        for h in self.huecos.iter().take(3) {
+        // Traza de diagnóstico (NWISH_DEBUG_VERA=1): todas las
+        // desviaciones, no solo las 3 primeras del informe.
+        let tope = if std::env::var_os("NWISH_DEBUG_VERA").is_some() {
+            usize::MAX
+        } else {
+            3
+        };
+        for h in self.huecos.iter().take(tope) {
             s.push_str(&format!(
                 "; hueco «{}»→«{}»: DOCX {:.1} pt vs PDF {:.1} pt (p. {})",
                 h.texto_a, h.texto_b, h.hueco_docx_pt, h.hueco_pdf_pt, h.pagina_pdf
@@ -219,7 +226,7 @@ impl ResumenComparador {
                 "; contención: {} desviación(es)",
                 self.desviaciones_contencion
             ));
-            for d in self.contencion.iter().take(3) {
+            for d in self.contencion.iter().take(tope) {
                 s.push_str(&format!(
                     "; {} «{}» (p. {})",
                     d.kind, d.texto, d.pagina_pdf
@@ -2710,12 +2717,20 @@ fn medir_contencion(
             }
         }
         let (suelto, es_titulo) = parrafo_suelto(&texto_panel);
-        let en_forma = ancla
-            .map(|a| {
-                let t = compacto(&a.texto);
-                !t.is_empty() && (t.contains(&texto_panel) || texto_panel.contains(&t))
-            })
-            .unwrap_or(false);
+        // (v0.63, R34) El texto también está «en su forma» si vive
+        // dentro de cualquier forma/cuadro anclado, aunque el ancla
+        // sea relativa al párrafo y no case por posición con el
+        // panel: las etiquetas de una figura vectorial (R23) van en
+        // cuadros anclados a su párrafo portador sobre el dibujo
+        // rasterizado, y VERA las contaba como texto fuera de su
+        // forma porque solo casaba anclas relativas a página.
+        let en_forma = geo.anclas.iter().any(|a| {
+            if a.clase() != "forma" && a.clase() != "cuadro" {
+                return false;
+            }
+            let t = compacto(&a.texto);
+            !t.is_empty() && (t.contains(&texto_panel) || texto_panel.contains(&t))
+        });
         match ancla {
             Some(a) if a.clase() == "forma" || a.clase() == "cuadro" => {
                 if !a.detras && suelto && !en_forma {
@@ -2738,7 +2753,7 @@ fn medir_contencion(
                 // aparte. Solo paneles bajos (un rótulo, no un área
                 // de figura ni una portada) y texto de cuerpo (no un
                 // título sobre su banda).
-                if suelto && !es_titulo && r.alto <= 120.0 {
+                if suelto && !en_forma && !es_titulo && r.alto <= 120.0 {
                     desv.push(DesviacionContencion {
                         kind: "texto fuera de su forma",
                         texto: etiqueta,
@@ -4095,6 +4110,27 @@ mod pruebas {
         let (lineas, cands) = panel_con_texto();
         let geo = GeometriaWord {
             anclas: vec![ancla_forma(false, "¡ATENCIÓN! Texto del panel")],
+            ..Default::default()
+        };
+        let r = medir_contencion_geo(&geo, &lineas, &cands);
+        assert_eq!(r.desviaciones_contencion, 0, "sin desviaciones: {:?}", r.contencion);
+    }
+
+    #[test]
+    fn r34_etiqueta_en_cuadro_relativo_a_parrafo_no_es_desviacion() {
+        // (v0.63, R34) Etiqueta de figura vectorial (R23): el texto
+        // del panel vive en un cuadro anclado a su párrafo portador
+        // (relativo a párrafo, no a página) y también aparece en un
+        // párrafo del flujo. No está fuera de su forma.
+        let (lineas, cands) = panel_con_texto();
+        let mut cuadro = ancla_forma(false, "¡ATENCIÓN! Texto del panel");
+        cuadro.nombre = "Cuadro de texto 3".to_string();
+        cuadro.relativo_pagina = false;
+        cuadro.x_pt = 12.0;
+        cuadro.y_pt = 4.0;
+        let geo = GeometriaWord {
+            anclas: vec![cuadro],
+            parrafos: vec![parrafo_word("¡ATENCIÓN! Texto del panel")],
             ..Default::default()
         };
         let r = medir_contencion_geo(&geo, &lineas, &cands);

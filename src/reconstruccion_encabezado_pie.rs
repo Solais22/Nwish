@@ -31,11 +31,18 @@ use crate::reconstruccion_figuras::es_marca_produccion;
 use std::collections::HashMap;
 
 /// Ancho de la zona de encabezado, en puntos desde arriba (igual
-/// que el folio: `es_folio_pagina`).
+/// que el folio: `es_folio_pagina`). En páginas más altas que
+/// carta/A4 la zona escala con el alto (ver `limite_encabezado`).
 pub(crate) const ZONA_ENCABEZADO_PT: f32 = 60.0;
 /// Ancho de la zona de pie, en puntos desde abajo (igual que el pie
-/// del cuerpo: alto − 55).
+/// del cuerpo: alto − 55). En páginas altas escala igual que la de
+/// encabezado (ver `limite_pie`).
 pub(crate) const ZONA_PIE_PT: f32 = 55.0;
+/// Alto a partir del cual la zona escala: por encima de carta
+/// (792 pt) y A4 (842 pt) — legal, tabloide — el margen superior
+/// crece con el formato y un fijo de 60 pt deja el encabezado
+/// corrido en el cuerpo, repetido en cada página.
+const ALTO_PAGINA_GRANDE_PT: f32 = 850.0;
 /// Tolerancia de posición vertical de una línea repetida, en puntos.
 const TOLERANCIA_Y_PT: f32 = 6.0;
 /// Umbral de mayoría: la plantilla debe aparecer en al menos el
@@ -316,12 +323,41 @@ fn cubo_alineacion(x0: f32, x1: f32, ancho_pagina: f32) -> &'static str {
     }
 }
 
+/// Límite de la zona de encabezado según el alto de página
+/// (v0.63, R33): 60 pt en carta/A4; en páginas más altas escala
+/// al 16% del alto (tope 200 pt), porque el margen superior de
+/// los formatos grandes (legal, tabloide) es proporcionalmente
+/// más profundo y el encabezado corrido caía fuera de la zona
+/// fija, repetido como párrafos del cuerpo en cada página. El
+/// tope deja fuera la fila de encabezado de una tabla que abre
+/// la página (en el caso medido, tabloide 1224 pt: encabezado a
+/// y≈176, fila de tabla a y≈227, límite 196).
+fn limite_encabezado(alto: f32) -> f32 {
+    if alto > ALTO_PAGINA_GRANDE_PT {
+        (alto * 0.16).clamp(ZONA_ENCABEZADO_PT, 200.0)
+    } else {
+        ZONA_ENCABEZADO_PT
+    }
+}
+
+/// Límite de la zona de pie según el alto de página (v0.63, R33):
+/// 55 pt en carta/A4; en páginas altas, el 7% del alto (la misma
+/// proporción que 55 pt en carta), con tope de 110 pt.
+fn limite_pie(alto: f32) -> f32 {
+    if alto > ALTO_PAGINA_GRANDE_PT {
+        (alto * 0.07).clamp(ZONA_PIE_PT, 110.0)
+    } else {
+        ZONA_PIE_PT
+    }
+}
+
 /// Zona de una línea por su y (desde arriba): encabezado si está
-/// en los primeros 60 pt, pie si está en los últimos 55 pt.
+/// en la zona superior, pie si está en la zona inferior (ambas
+/// escalan en páginas grandes, R33).
 fn zona_de(y: f32, alto: f32) -> Option<Zona> {
-    if y < ZONA_ENCABEZADO_PT {
+    if y < limite_encabezado(alto) {
         Some(Zona::Encabezado)
-    } else if y > alto - ZONA_PIE_PT {
+    } else if y > alto - limite_pie(alto) {
         Some(Zona::Pie)
     } else {
         None
@@ -723,10 +759,17 @@ pub(crate) fn detectar_repetidos(paginas: &[PaginaExtraida]) -> RepetidosDetecta
         };
         lista.push(segmento);
     }
-    // Máximo 3 líneas por zona, las de más páginas.
+    // Máximo 3 líneas por zona, las de más páginas; se emiten en
+    // orden vertical (v0.63, R33: con dos líneas de encabezado el
+    // orden del HashMap las invertía en la parte header).
     for lista in [&mut resultado.encabezado, &mut resultado.pie] {
         lista.sort_by_key(|s| std::cmp::Reverse(s.paginas));
         lista.truncate(MAX_LINEAS_ZONA);
+        lista.sort_by(|a, b| {
+            a.y_mediana
+                .partial_cmp(&b.y_mediana)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
     }
     resultado
 }
@@ -1077,6 +1120,61 @@ mod pruebas_encabezado_pie {
         assert_eq!(mascara.len(), 2);
         assert!(!mascara[0], "el cuerpo no se marca");
         assert!(mascara[1], "el pie se marca");
+    }
+
+    /// Página tabloide (792×1224) con encabezado corrido profundo
+    /// (y=176, fuera de la zona fija de 60 pt) y fila de encabezado
+    /// de tabla repetida a y=227 (R33).
+    fn paginas_tabloide() -> Vec<PaginaExtraida> {
+        (1..=4)
+            .map(|n| {
+                let mut p = pagina(
+                    n,
+                    vec![
+                        fragmento("PADRÓN OFICIAL", 300.0, 176.0, 14.0, 190.0),
+                        fragmento("NÚMERO NOMBRE", 60.0, 227.0, 12.0, 300.0),
+                        fragmento(&format!("Persona {}", n), 60.0, 260.0, 12.0, 200.0),
+                    ],
+                );
+                p.ancho_pt = 792.0;
+                p.alto_pt = 1224.0;
+                p
+            })
+            .collect()
+    }
+
+    #[test]
+    fn r33_encabezado_profundo_en_pagina_grande_se_detecta() {
+        // En tabloide la zona escala (16% de 1224 = 196): el
+        // encabezado a y=176 entra; la fila de tabla a y=227 no.
+        let paginas = paginas_tabloide();
+        let rep = detectar_repetidos(&paginas);
+        assert_eq!(rep.encabezado.len(), 1, "solo el encabezado corrido");
+        assert_eq!(rep.encabezado[0].paginas, 4);
+        let mascara = marcar_repetidos(&paginas[1].fragmentos, &paginas[1], &rep);
+        assert!(mascara[0], "el encabezado se suprime del cuerpo");
+        assert!(!mascara[1], "la fila de tabla no se suprime");
+        assert!(!mascara[2], "el cuerpo no se suprime");
+    }
+
+    #[test]
+    fn r33_en_carta_la_zona_no_cambia() {
+        // La misma y=176 en carta sigue siendo cuerpo: la zona
+        // fija de 60 pt no se mueve para carta/A4.
+        let paginas: Vec<PaginaExtraida> = (1..=4)
+            .map(|n| {
+                pagina(
+                    n,
+                    vec![
+                        fragmento("PADRÓN OFICIAL", 200.0, 176.0, 14.0, 190.0),
+                        fragmento(&format!("Persona {}", n), 60.0, 260.0, 12.0, 200.0),
+                    ],
+                )
+            })
+            .collect();
+        let rep = detectar_repetidos(&paginas);
+        assert!(rep.encabezado.is_empty());
+        assert!(rep.pie.is_empty());
     }
 
     #[test]
