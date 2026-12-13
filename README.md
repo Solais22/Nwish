@@ -132,16 +132,16 @@ hace todavía».
   texto de páginas escaneadas); este repositorio es solo el motor de
   conversión, que funciona sin él.
 
-## Ejemplo visual anterior (demo de 3 páginas)
+## Ejemplo visual (demo de 3 páginas)
 
-![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.63](demo/antes-despues.svg)
+![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.72](demo/antes-despues.svg)
 
 El demo de 3 páginas sobre el propio motor (encabezados, tabla, figura,
 formas vectoriales, fotos y listas) se regenera con cada versión y se
 puede ver página por página en [EJEMPLO.html](EJEMPLO.html). La imagen
-de arriba es el render de la v0.63: el Word trae 733 palabras, las 2
-tablas con sus celdas exactas y las 3 formas nativas en su sitio;
-pagina en 4 páginas frente a 3 del original.
+de arriba es el render de la v0.72: las tablas y las formas nativas
+salen en su sitio, y el límite de paginación se ve tal cual — pagina
+en 4 páginas frente a 3 del original, declarado sin maquillar.
 
 ## Construir
 
