@@ -1,18 +1,27 @@
-# TESTS.md — Resultados de pruebas, v0.63 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.72 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.63.0** (2026-12-12), variante pública
+Análisis de pruebas de Nwish **v0.72.0** (2026-12-13), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
 los nombres de archivo del árbol.
 
-> **Nota v0.64** (entregada, en preparación para publicar): VERA hace 3
-> comprobaciones por conversión con reacomodo entre rondas. En el
-> documento de prueba de 32 páginas: huecos verticales 29 → 17 ronda a
-> ronda, contenido 99,7 %, imágenes 154/154, 46 tablas; un registro de
-> 740 páginas sigue en 740 páginas exactas. Suite pública en frío:
-> 695 + 11 + 2 + 11, 0 fallos; corpus sin regresiones. Las tablas de
-> abajo son las de la v0.63 publicada.
+> **Nota v0.64–v0.72** (primera publicación desde la v0.63.0): VERA hace
+> 3 comprobaciones por conversión con reacomodo entre rondas (v0.64);
+> mide capas y relaciones y el motor pasa los fondos detrás del texto
+> y ata etiquetas a su figura (v0.65); polilíneas, curvas, conectores
+> y formas giradas salen como formas nativas, con métrica de trazos
+> nativos contra rasterizados en cada reporte (v0.66); el verificador
+> de palabras se corrigió (v0.67); la contención del documento de
+> prueba llegó a 0 (v0.68); la deriva de paginación se atacó en su
+> causa (v0.69); autores como párrafos centrados y referencias dentro
+> de las columnas (v0.70); sello lateral girado en su margen (v0.71);
+> en los diagramas, cada texto vive dentro de su figura (v0.72).
+> Documento de prueba de 32 páginas: huecos verticales 29 → 5,
+> contención 8 → 0, contenido 99,7 %, imágenes 154/154, 45 tablas,
+> trazos nativos 505/524, 43 páginas en el render de prueba. Suite
+> pública en frío: 723 + 11 + 2 + 11, 0 fallos. Las tablas históricas
+> de abajo son las de la v0.63 publicada.
 
 ## Suite unitaria
 

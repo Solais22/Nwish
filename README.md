@@ -6,11 +6,11 @@ de `.docx`, reconstrucción de líneas, párrafos, columnas y tablas, diseño
 y paginación, escritura de PDF y de `.docx`— está escrito en Rust en este
 repositorio, con reglas propias medidas documento a documento.
 
-**Estado:** la release publicada más reciente es la **v0.63.0** (ver
-[Releases](../../releases)); este frente describe además la **v0.64**, ya
-entregada y en preparación para publicar, cuyo cambio principal es que
-VERA hace **3 comprobaciones por conversión** con reacomodo del motor
-entre ellas. Licencia: **Apache License 2.0** (ver `LICENSE`).
+**Estado:** la release publicada más reciente es la **v0.72.0** (ver
+[Releases](../../releases)), la primera desde la v0.63.0: reúne nueve
+versiones de trabajo (v0.64–v0.72) — VERA en 3 rondas, capas y
+relaciones, figuras y conectores nativos, y cada nombre dentro de su
+caja en los diagramas. Licencia: **Apache License 2.0** (ver `LICENSE`).
 
 ![Diagrama del proceso de Nwish con las 3 rondas de VERA](demo/proceso/diagrama-proceso.svg)
 
@@ -19,7 +19,7 @@ entre ellas. Licencia: **Apache License 2.0** (ver `LICENSE`).
 La serie usa una hoja cargada de contenido —la página 6 de un artículo
 científico público de 32 páginas a dos columnas (OmniDocBench,
 arXiv:2412.07626), con cuatro tablas de resultados y texto a dos
-columnas— convertida con el binario v0.64 en modo fiel. Los renders del
+columnas— convertida con el binario v0.72 en modo fiel. Los renders del
 Word son de **WordCraft** (renderizador de prueba); el documento final se
 comprueba en Microsoft Word real, que puede paginar distinto.
 
@@ -41,7 +41,7 @@ medidas sobre la propia hoja.
 borrador del Word: párrafos y títulos con estilo, tablas reales de Word,
 columnas de Word, formas e imágenes en su sitio. Como el contenido
 fluye, esta hoja cae en otra página del Word convertido (el documento
-completo pasa de 32 páginas en PDF a 44 en el render de prueba).
+completo pasa de 32 páginas en PDF a 43 en el render de prueba).
 
 ![Documento reconstruido](demo/proceso/paso3-reconstruccion.svg)
 
@@ -70,9 +70,10 @@ rondas en este documento: **huecos 29 → 17**, sin reversiones.
 ![Tercera comprobación y último ajuste](demo/proceso/paso6-vera.svg)
 
 **Paso 7 — Resultado.** Original contra Word convertido. En el
-documento completo de prueba la v0.64 conserva el **99,7 % del
-contenido** y las **154 de 154 imágenes**, con 46 tablas reales de
-Word. Lo que todavía no sale igual está declarado abajo, en «Qué no
+documento completo de prueba la v0.72 conserva el **99,7 % del
+contenido** y las **154 de 154 imágenes**, con 45 tablas reales de
+Word (el bloque de autores ya no se cuenta como tabla) y 505 de 524
+trazos vectoriales como formas nativas editables. Lo que todavía no sale igual está declarado abajo, en «Qué no
 hace todavía».
 
 ![Original contra Word convertido](demo/proceso/paso7-lado-a-lado.svg)
@@ -96,8 +97,16 @@ hace todavía».
 - **VERA en 3 rondas** (v0.64): tras reconstruir, VERA analiza el
   borrador contra el PDF, el motor reacomoda, VERA verifica, el motor
   corrige, VERA hace el análisis final y el motor da el último ajuste
-  verificado. `vera-ojos` (binario aparte) hace la comparación **por
-  píxeles** renderizando ambos documentos.
+  verificado. Mide posición, huecos, contención, capas, relaciones y
+  tipo de elemento. `vera-ojos` (binario aparte) hace la comparación
+  **por píxeles** renderizando ambos documentos.
+- **Figuras nativas** (v0.66–v0.72): polilíneas, curvas, conectores y
+  formas giradas salen como formas nativas de Word con sus coordenadas
+  exactas, no como imagen; cada reporte declara cuántos trazos salieron
+  nativos y cuántos rasterizados. En los diagramas, el texto que vive
+  dentro de una figura cerrada va **dentro de la forma** y viaja con
+  ella (v0.72). Los paneles de fondo quedan detrás del texto y las
+  etiquetas se atan a su figura (v0.65).
 - **Nunca inventa contenido**: si el PDF no trae índice, el Word no
   trae índice. Cada arreglo del motor es una regla general para
   cualquier PDF, medida en documentos de control y corpus de
@@ -107,18 +116,18 @@ hace todavía».
 
 - **Correspondencia exacta de páginas**: el contenido fluye y Word
   pagina con sus medidas (el documento de prueba: 32 páginas en PDF,
-  44 en el render WordCraft). Es el hueco más visible en modo fiel.
-- **Capas y texto de figuras**: en algunos documentos un panel de
-  fondo puede quedar delante del texto, y las etiquetas de una figura
-  vectorial pueden salir despegadas de su figura. VERA lo mide y lo
-  reporta; la corrección está en curso.
+  43 en el render WordCraft). Es el hueco más visible en modo fiel.
+- **Racimos multicolor**: un grupo denso de trazos de muchos colores
+  puede salir como imagen (una forma libre de Word lleva una sola
+  pintura); se cuenta en la métrica de trazos de cada reporte.
 - **Gráficas nativas, SmartArt complejo y video** no se convierten a
   objetos nativos de Word: quedan como imagen de respaldo o aviso.
 - **Fórmulas** quedan como texto, no como ecuaciones de Word.
 - **Cifrado por certificado** y poner contraseña al `.docx` de salida
   no están implementados. El color ICC completo tampoco (algún panel
   puede salir con un tono ligeramente distinto).
-- **Texto girado** se lee, pero se escribe horizontal.
+- **Texto girado** en el margen lateral sale como cuadro girado en su
+  sitio (v0.71); dentro del cuerpo todavía se escribe horizontal.
 - **Nwish OCR no está incluido**: es una pieza privada aparte (lee
   texto de páginas escaneadas); este repositorio es solo el motor de
   conversión, que funciona sin él.
@@ -213,7 +222,7 @@ Los permisos del documento (`/Perms`) se leen pero no se imponen.
 cargo test --release
 ```
 
-La suite tiene **695 pruebas de biblioteca + 11 + 2 + 11 del binario** (v0.64,
+La suite tiene **723 pruebas de biblioteca + 11 + 2 + 11 del binario** (v0.72,
 0 fallos). La mayoría son pruebas unitarias autocontenidas; unas pocas
 necesitan archivos de prueba que **no forman parte de este repositorio**
 y se saltan si no están:
@@ -264,7 +273,7 @@ credenciales de ningún servicio.
 
 ## Documentación
 
-- `TESTS.md` — resultados de pruebas anonimizados (v0.63, con nota de la v0.64): suite,
+- `TESTS.md` — resultados de pruebas anonimizados (v0.72): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas,
 algoritmos, VERA, color, cifrado, límites).
