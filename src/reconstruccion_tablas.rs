@@ -39,6 +39,136 @@ fn es_lista_referencias(region: &[Linea], config: &Config) -> bool {
     n >= 3
 }
 
+/// (v0.70, R54) Bloque centrado sin rejilla (autores y afiliaciones
+/// de portada, créditos, dedicatorias): «si cada renglón está
+/// centrado en la página, los inicios de segmento no se alinean en
+/// columnas con soporte y no hay rejilla dibujada, no es una tabla:
+/// es un bloque de párrafos centrados». El bloque de autores de un
+/// paper son renglones centrados de nombres cortos separados por
+/// huecos; el detector veía 13 «columnas» con soporte 1 y lo
+/// convertía en tabla dispersa. Una tabla real alinea inicios
+/// (soporte alto en la mayoría de racimos), comparte borde
+/// izquierdo entre filas o trae rejilla dibujada; un bloque
+/// centrado varía su borde izquierdo renglón a renglón porque cada
+/// renglón se centra según su propio ancho. Guardas: pocos
+/// renglones, segmentos cortos, nada de datos numéricos en masa.
+fn es_bloque_centrado_sin_rejilla(
+    region: &[Linea],
+    usadas: &[f32],
+    soporte: &[usize],
+    ancho_pagina: f32,
+    reglas: &[crate::pdf_entrada::ReglaHorizontal],
+    reglas_v: &[crate::pdf_entrada::ReglaVertical],
+    config: &Config,
+) -> bool {
+    if region.len() < 3 || region.len() > 12 || usadas.len() < 4 {
+        return false;
+    }
+    // Soporte débil: casi ningún racimo se repite entre renglones.
+    let fuertes = soporte.iter().filter(|s| **s >= 3).count();
+    let max_soporte = soporte.iter().copied().max().unwrap_or(0);
+    if fuertes * 4 > usadas.len() || max_soporte > (region.len() / 2).max(2) {
+        return false;
+    }
+    let x0 = region
+        .iter()
+        .flat_map(|l| l.fragmentos.iter().map(|f| f.x))
+        .fold(f32::INFINITY, f32::min);
+    let x1 = region
+        .iter()
+        .flat_map(|l| l.fragmentos.iter().map(|f| f.x + f.ancho))
+        .fold(0.0f32, f32::max);
+    let y0 = region.first().map(|l| l.y).unwrap_or(0.0);
+    let y1 = region.last().map(|l| l.y).unwrap_or(0.0);
+    // Rejilla dibujada que cruza el bloque: es tabla de verdad.
+    let ancho = (x1 - x0).max(1.0);
+    let alto = (y1 - y0).max(1.0);
+    if reglas
+        .iter()
+        .any(|r| r.y >= y0 - 6.0 && r.y <= y1 + 6.0 && r.x1 - r.x0 >= 0.5 * ancho)
+    {
+        return false;
+    }
+    // La vertical debe SOLAPAR el bloque en y: el separador de
+    // columnas del cuerpo que sigue debajo no es rejilla de este
+    // bloque (portada: separador desde y=219, autores hasta y=202).
+    if reglas_v.iter().any(|r| {
+        r.x >= x0 - 6.0
+            && r.x <= x1 + 6.0
+            && r.y1.min(y1) - r.y0.max(y0) >= 0.5 * alto
+    }) {
+        return false;
+    }
+    // Renglones centrados en la página, con borde izquierdo variable
+    // y segmentos cortos (nombres, no celdas de datos).
+    let centro = ancho_pagina / 2.0;
+    let mut centrados = 0usize;
+    let mut bordes_izq: Vec<f32> = Vec::new();
+    let mut segmentos = 0usize;
+    let mut numericos = 0usize;
+    let mut palabras_seg: Vec<usize> = Vec::new();
+    for linea in region {
+        let lx0 = linea
+            .fragmentos
+            .iter()
+            .map(|f| f.x)
+            .fold(f32::INFINITY, f32::min);
+        let lx1 = linea
+            .fragmentos
+            .iter()
+            .map(|f| f.x + f.ancho)
+            .fold(0.0f32, f32::max);
+        if ((lx0 + lx1) / 2.0 - centro).abs() <= 0.06 * ancho_pagina {
+            centrados += 1;
+        }
+        bordes_izq.push(lx0);
+        for (_x, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+            let t: String = frags.iter().map(|f| f.texto.as_str()).collect();
+            let t = t.trim();
+            if t.is_empty() {
+                continue;
+            }
+            // Flechas o símbolos de diagrama: es un esquema (árbol
+            // genealógico, organigrama), no un bloque de autores; sus
+            // cajas centradas de nombres sí son estructura tabular.
+            if t.chars().any(|c| {
+                matches!(c, '→' | '←' | '↓' | '↑' | '⇒' | '⇐' | '↔' | '↕' | '│' | '─' | '├' | '└')
+            }) {
+                return false;
+            }
+            segmentos += 1;
+            palabras_seg.push(t.split_whitespace().count());
+            let limpio: String = t
+                .chars()
+                .filter(|c| !matches!(c, '%' | ',' | '.' | '-' | '+' | '(' | ')'))
+                .collect();
+            if !limpio.is_empty() && limpio.chars().all(|c| c.is_ascii_digit()) {
+                numericos += 1;
+            }
+        }
+    }
+    // Al menos la mitad de renglones centrados: los renglones de
+    // superíndices de afiliación se centran sobre los nombres, no
+    // sobre la página, y desplazan su centro (autores: 4 de 7).
+    if centrados * 2 < region.len() {
+        return false;
+    }
+    let izq_min = bordes_izq.iter().copied().fold(f32::INFINITY, f32::min);
+    let izq_max = bordes_izq.iter().copied().fold(0.0f32, f32::max);
+    if izq_max - izq_min < 30.0 {
+        return false;
+    }
+    if segmentos < region.len() * 2 {
+        return false;
+    }
+    palabras_seg.sort_unstable();
+    let mediana = palabras_seg.get(palabras_seg.len() / 2).copied().unwrap_or(0);
+    if mediana > 4 || numericos * 10 > segmentos * 3 {
+        return false;
+    }
+    true
+}
+
 /// (v0.61, R18) Parte una lista de referencias en sus columnas de
 /// página (izquierda y derecha), para emitirla como texto corrido y
 /// no como tabla. Las columnas se fijan por las x de los marcadores
@@ -1292,6 +1422,20 @@ pub(crate) fn region_a_tabla(
             );
             return DestinoRegion::Columnas(cols);
         }
+    }
+    // (v0.70, R54) Bloque centrado sin rejilla (autores/afiliaciones):
+    // párrafos centrados, no tabla dispersa.
+    if es_bloque_centrado_sin_rejilla(
+        region,
+        &usadas,
+        &soporte,
+        ancho_pagina,
+        reglas,
+        reglas_v,
+        config,
+    ) {
+        depurar_region("ninguna:bloque-centrado", region);
+        return DestinoRegion::Ninguna;
     }
 
     // Filas por los bordes dibujados (reglas horizontales) si los hay:
@@ -2986,6 +3130,7 @@ pub(crate) fn bloque_dibujo(
                     reporte.formas_triangulos += 1
                 }
                 crate::pdf_entrada::FormaNativa::Elipse => reporte.formas_elipses += 1,
+                crate::pdf_entrada::FormaNativa::Libre => reporte.formas_libres += 1,
             }
             // Banda de página (v0.35): un rectángulo de color que
             // cubre (casi) todo el ancho de la página y arranca en su
@@ -3095,7 +3240,12 @@ pub(crate) fn bloque_dibujo(
                 let cy = f.y - f.tamano / 2.0;
                 cx >= px0 && cx <= px1 && cy >= py0 && cy <= py1
             });
-            let fuera_texto = y_texto_sup.is_finite()
+            // (v0.66, R44) La forma libre conserva la colocación que
+            // tenía como raster (en línea salvo diapositiva): anclarla
+            // por fuera_texto mejoraba el árbol pero empujaba el
+            // PDF pesado una página; medido en ambos controles.
+            let fuera_texto = forma != crate::pdf_entrada::FormaNativa::Libre
+                && y_texto_sup.is_finite()
                 && !tiene_texto_dentro
                 && p_ancho <= 120.0
                 && (py0 <= y_texto_sup + 2.0 || py1 > y_texto_inf + 8.0);
@@ -3178,6 +3328,16 @@ pub(crate) fn bloque_dibujo(
             let (bx0, by0, bx1, by1) = (bx0, by0, bx1, by1);
             let mut anclado = diapositiva || es_banda_pagina || fuera_texto;
             let mut ancla_parrafo = false;
+            // (v0.72, R57) Forma libre descompuesta de un racimo:
+            // se ancla como la imagen agrupada que sustituye (a su
+            // párrafo portador, en sus coordenadas del PDF, con su
+            // altura reservada una sola vez por la racha de
+            // hermanas). En línea cada hermana ocuparía la altura
+            // entera del racimo y se apilarían en vertical.
+            if dib.de_racimo {
+                anclado = true;
+                ancla_parrafo = !diapositiva;
+            }
             let mut detras = es_banda_pagina || es_tarjeta_blanca;
             if anclar_fondo {
                 // El fondo viaja con su contenido: anclado a su
@@ -3206,6 +3366,7 @@ pub(crate) fn bloque_dibujo(
                 polilineas: dib.polilineas.clone(),
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
+                de_racimo: dib.de_racimo,
             })
         }
         None => {
@@ -3537,6 +3698,7 @@ pub(crate) fn construir_cuadro(
             // como antes (su texto claro se oscurece en el post-pase
             // si no lleva fondo).
             sobre_foto: false,
+            rotacion_grados: 0.0,
             // (v0.53) Ancla absoluta por defecto; el pase de anclaje
             // la pasa a párrafo fuera de diapositivas.
             ancla_parrafo: false,
@@ -4043,6 +4205,7 @@ mod pruebas_fondo_medido_v046 {
             orden: 0,
             rect_original: None,
             grupo_multicolor: None,
+            de_racimo: false,
         }
     }
 
@@ -4803,6 +4966,76 @@ mod pruebas_tablas_v045 {
             }
             DestinoRegion::Tabla(_) => panic!("se esperaba Columnas, no Tabla"),
             DestinoRegion::Ninguna => panic!("se esperaba Columnas, no Ninguna"),
+        }
+    }
+
+    #[test]
+    fn r54_bloque_autores_centrado_no_es_tabla() {
+        // (v0.70, R54) Bloque de autores: renglones centrados de
+        // nombres cortos con huecos, sin rejilla y sin inicios
+        // alineados entre renglones. Antes salía como tabla dispersa;
+        // ahora es Ninguna (párrafos centrados).
+        let region = vec![
+            linea(
+                vec![
+                    frag("Ana Uno1", 110.0, 100.0, 10.0, 70.0),
+                    frag("Beto Dos1", 200.0, 100.0, 10.0, 75.0),
+                    frag("Cora Tres2", 295.0, 100.0, 10.0, 80.0),
+                    frag("Dario Cuatro1", 395.0, 100.0, 10.0, 95.0),
+                ],
+                100.0,
+                10.0,
+            ),
+            linea(
+                vec![
+                    frag("Elena Cinco1", 80.0, 116.0, 10.0, 85.0),
+                    frag("Fabio Seis1", 185.0, 116.0, 10.0, 80.0),
+                    frag("Gala Siete1", 285.0, 116.0, 10.0, 85.0),
+                    frag("Hugo Ocho3", 390.0, 116.0, 10.0, 80.0),
+                    frag("Iris Nueve1", 490.0, 116.0, 10.0, 60.0),
+                ],
+                116.0,
+                10.0,
+            ),
+            linea(
+                vec![
+                    frag("Juan Diez1", 150.0, 132.0, 10.0, 75.0),
+                    frag("Kira Once1", 245.0, 132.0, 10.0, 80.0),
+                    frag("Luis Doce1", 345.0, 132.0, 10.0, 75.0),
+                ],
+                132.0,
+                10.0,
+            ),
+            linea(
+                vec![
+                    frag("1Universidad Alfa", 215.0, 148.0, 8.0, 95.0),
+                    frag("2Instituto Beta", 330.0, 148.0, 8.0, 85.0),
+                ],
+                148.0,
+                8.0,
+            ),
+        ];
+        let config = Config::default();
+        let mut muestras = Vec::new();
+        let degradados: Vec<Degradado> = Vec::new();
+        let reglas: Vec<ReglaHorizontal> = Vec::new();
+        let reglas_v: Vec<ReglaVertical> = Vec::new();
+        let rellenos: Vec<Relleno> = Vec::new();
+        match region_a_tabla(
+            &region,
+            &[80.0, 110.0, 150.0, 185.0, 200.0, 215.0, 245.0, 285.0, 295.0, 330.0, 345.0, 390.0, 395.0, 490.0],
+            612.0,
+            &reglas,
+            &reglas_v,
+            &rellenos,
+            &degradados,
+            None,
+            &mut muestras,
+            &config,
+        ) {
+            DestinoRegion::Ninguna => {}
+            DestinoRegion::Tabla(_) => panic!("se esperaba Ninguna, no Tabla"),
+            DestinoRegion::Columnas(_) => panic!("se esperaba Ninguna, no Columnas"),
         }
     }
 

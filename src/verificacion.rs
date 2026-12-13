@@ -155,11 +155,27 @@ fn contar_xml(
 /// hace agrupar_lineas: el Word los quita (el "Página N" es un campo,
 /// no texto). La comparten la verificación global (palabras_pdf) y la
 /// visual por página (verificacion_visual, v0.35).
+///
+/// (v0.67, R47) Qué pasa: un encabezado con tracking (Skia/Chromium
+/// dibuja glifo a glifo con ~1,48 pt extra entre letras y los
+/// espacios como glifos) salía contado letra a letra: el verificador
+/// filtraba los fragmentos de solo espacio antes de agrupar y unía
+/// con el hueco crudo, que supera 0.1× el tamaño, así que cada letra
+/// era una «palabra» (462 frente a 422 reales en el control de
+/// diagramas: 40 letras contadas de más, artefacto de conteo, no
+/// palabras perdidas). Por qué: la reconstrucción ya restaba el
+/// tracking desde v0.52 (`seguimiento_linea`, W1), pero el
+/// verificador no. Ahora los glifos de espacio se conservan al
+/// agrupar (como en `agrupar_lineas`) y cada línea une con
+/// hueco > seguimiento + espacio_factor × tamaño, igual que
+/// `Linea::corridas`/`texto_linea`.
 pub(crate) fn lineas_texto_pagina(p: &PaginaExtraida, config: &Config) -> Vec<String> {
+    // (v0.67, R47) Solo se quitan los fragmentos sin texto: el de
+    // solo espacios es el espacio de palabra y delata el tracking.
     let mut frags: Vec<&Fragmento> = p
             .fragmentos
             .iter()
-            .filter(|f| !f.texto.trim().is_empty())
+            .filter(|f| !f.texto.is_empty())
             .collect();
         let mut textos_lineas: Vec<String> = Vec::new();
         if p.rotacion == 90 || p.rotacion == 270 {
@@ -187,17 +203,29 @@ pub(crate) fn lineas_texto_pagina(p: &PaginaExtraida, config: &Config) -> Vec<St
                     a.y.partial_cmp(&b.y)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
+                // (v0.67, R47) Tracking de la columna fuera del hueco.
+                let seguimiento = crate::lineas::seguimiento_linea_refs(columna);
                 let mut texto = String::new();
                 for (k, f) in columna.iter().enumerate() {
                     if k > 0 {
                         let prev = columna[k - 1];
-                        if crate::lineas::hueco_entre(prev, f) > config.espacio_factor * f.tamano {
+                        if crate::lineas::hueco_entre(prev, f)
+                            > seguimiento + config.espacio_factor * f.tamano
+                            && !texto.ends_with(char::is_whitespace)
+                        {
                             texto.push(' ');
                         }
                     }
+                    // Dos espacios de glifo seguidos son uno solo
+                    // (mismo criterio que texto_linea, v0.52).
+                    if f.texto.trim().is_empty() && texto.ends_with(char::is_whitespace) {
+                        continue;
+                    }
                     texto.push_str(&crate::docx_salida::sanear_texto(&f.texto, &f.fuente));
                 }
-                textos_lineas.push(texto);
+                if !texto.trim().is_empty() {
+                    textos_lineas.push(texto);
+                }
             }
         } else {
             frags.sort_by(|a, b| {
@@ -220,18 +248,32 @@ pub(crate) fn lineas_texto_pagina(p: &PaginaExtraida, config: &Config) -> Vec<St
                 linea.sort_by(|a, b| {
                     a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
                 });
+                // (v0.67, R47) Tracking de la línea fuera del hueco;
+                // el hueco se mide con hueco_entre, como en
+                // corridas/texto_linea (también vale si la línea se
+                // lee al revés, RTL).
+                let seguimiento = crate::lineas::seguimiento_linea_refs(linea);
                 let mut texto = String::new();
                 for (k, f) in linea.iter().enumerate() {
                     if k > 0 {
                         let prev = linea[k - 1];
-                        let hueco = f.x - (prev.x + prev.ancho);
-                        if hueco > config.espacio_factor * f.tamano {
+                        if crate::lineas::hueco_entre(prev, f)
+                            > seguimiento + config.espacio_factor * f.tamano
+                            && !texto.ends_with(char::is_whitespace)
+                        {
                             texto.push(' ');
                         }
                     }
+                    // Dos espacios de glifo seguidos son uno solo
+                    // (mismo criterio que texto_linea, v0.52).
+                    if f.texto.trim().is_empty() && texto.ends_with(char::is_whitespace) {
+                        continue;
+                    }
                     texto.push_str(&crate::docx_salida::sanear_texto(&f.texto, &f.fuente));
                 }
-                textos_lineas.push(texto);
+                if !texto.trim().is_empty() {
+                    textos_lineas.push(texto);
+                }
             }
         }
         // Palabras partidas por guión al final de renglón (v0.16): se
@@ -486,5 +528,115 @@ mod pruebas_pegado_palabras {
         assert_eq!(espacios, 1);
         assert_eq!(letras, 15);
         assert_eq!(cjk, 2);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_tracking_r47 {
+    use super::*;
+
+    fn fragmento(texto: &str, x: f32, y: f32, tamano: f32, ancho: f32) -> Fragmento {
+        Fragmento {
+            texto: texto.to_string(),
+            x,
+            y,
+            tamano,
+            negrita: false,
+            cursiva: false,
+            ancho,
+            color: None,
+            fuente: String::new(),
+            enlace: None,
+            enlace_interno: None,
+            angulo: 0.0,
+            vertical: false,
+            nota_pie: None,
+            subrayado: false,
+            tachado: false,
+            orden: 0,
+            desplazamiento: 0.0,
+            resaltado: None,
+            mcid: None,
+            orden_estructura: None,
+            rol_estructura: None,
+            lang: None,
+            campo_formulario: None,
+            de_ocr: false,
+        }
+    }
+
+    fn pagina(fragmentos: Vec<Fragmento>) -> PaginaExtraida {
+        PaginaExtraida {
+            numero: 1,
+            ancho_pt: 612.0,
+            alto_pt: 792.0,
+            rotacion: 0,
+            cropbox: None,
+            cropbox_descartado: None,
+            cropbox_descartado_por_figura: false,
+            fragmentos,
+            tiene_imagen: false,
+            imagenes: vec![],
+            imagenes_fallidas: vec![],
+            texto_rotado: false,
+            contenido_truncado: false,
+            uso_fuente_defecto: false,
+            glifos_sin_decodificar: 0,
+            reglas_horizontales: vec![],
+            reglas_verticales: vec![],
+            rellenos: vec![],
+            fondo_pagina_completa: false,
+            lineas_finas: vec![],
+            degradados: vec![],
+            dibujos: vec![],
+            texto_invisible: 0,
+            anotaciones: vec![],
+            fuentes_mapeadas: vec![],
+            contenido_oculto: 0,
+            destinos_enlace: vec![],
+            dibujos_agrupados: 0,
+            racimos_dibujos: 0,
+            sombreados_aproximados: 0,
+            modos_fusion: 0,
+            mascaras_suavizado: 0,
+            tamano_fuente_reserva: vec![],
+            es_panel_impuesto: false,
+            tiene_campos: false,
+        }
+    }
+
+    #[test]
+    fn r47_encabezado_con_tracking_cuenta_palabras_no_letras() {
+        // (v0.67, R47) Encabezado glifo a glifo con tracking de
+        // 1,48 pt (Skia/Chromium) y los espacios como glifos:
+        // «1 · A B R A H Á N» son 3 palabras, no 9. Antes el
+        // verificador filtraba los glifos de espacio y el hueco de
+        // tracking (1,48 > 0,1 × 9 pt) partía cada letra.
+        let glifos = ["1", " ", "·", " ", "A", "B", "R", "A", "H", "Á", "N"];
+        let mut x = 60.0f32;
+        let mut fragmentos = Vec::new();
+        for g in glifos {
+            let ancho = if g == " " || g == "·" { 2.5 } else { 5.0 };
+            fragmentos.push(fragmento(g, x, 100.0, 9.0, ancho));
+            x += ancho + 1.48;
+        }
+        let p = pagina(fragmentos);
+        let lineas = lineas_texto_pagina(&p, &Config::default());
+        assert_eq!(lineas, vec!["1 · ABRAHÁN".to_string()]);
+        assert_eq!(palabras_pagina(&p, &Config::default()), 3);
+    }
+
+    #[test]
+    fn r47_sin_glifo_de_espacio_el_hueco_sigue_siendo_espacio() {
+        // (v0.67, R47) Sin glifo de espacio no hay tracking que
+        // restar (seguimiento = 0): el hueco entre palabras sigue
+        // partiendo, como siempre.
+        let p = pagina(vec![
+            fragmento("Hola", 60.0, 100.0, 12.0, 30.0),
+            fragmento("mundo", 95.0, 100.0, 12.0, 35.0),
+        ]);
+        let lineas = lineas_texto_pagina(&p, &Config::default());
+        assert_eq!(lineas, vec!["Hola mundo".to_string()]);
+        assert_eq!(palabras_pagina(&p, &Config::default()), 2);
     }
 }

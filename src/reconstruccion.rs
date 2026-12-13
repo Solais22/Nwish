@@ -20,7 +20,7 @@ use crate::documento_logico::{
     ReporteReconstruccion, VMerge,
 };
 use crate::config::{Config, ModoSalida};
-use crate::reconstruccion_figuras::{anclar_a_parrafo, buscar_pie_anclada, cajas_fondos_anclados, es_pie_figura, fondos_detras, quitar_fondos_duplicados_de_tabla, recoger_etiquetas_en_dibujos, recoger_figuras_en_columna, recoger_texto_en_formas, unir_figura_con_pie, unir_pie_partido};
+use crate::reconstruccion_figuras::{anclar_a_parrafo, buscar_pie_anclada, cajas_fondos_anclados, es_pie_figura, fondos_detras, quitar_fondos_duplicados_de_tabla, recoger_etiquetas_en_dibujos, recoger_figuras_en_columna, recoger_nombres_en_cajas, recoger_texto_en_formas, unir_figura_con_pie, unir_pie_partido};
 pub(crate) use crate::reconstruccion_parrafos::guion_final_partido;
 use crate::reconstruccion_parrafos::{
     fusionar_fragmentos, lineas_a_parrafos, oscurecer_texto_claro_sin_fondo,
@@ -1673,7 +1673,45 @@ fn anclar_lado_a_lado(
                 let der = (ancho_util - (cx1 - cx0) - izq).max(0.0);
                 (izq, der)
             };
-            if solapa {
+            // (v0.69, R52) Pie con reserva grande: si colocarlo en
+            // flujo exige un espacio-antes mayor de 48 pt, esa
+            // reserva es casi toda la altura de su figura anclada
+            // (el portador cuenta 1 pt en el flujo) y se acumula
+            // página tras página en el documento continuo: cada
+            // versión que ancla más elementos añadía ~1 página de
+            // reflujo. Cuando debajo del pie no sigue flujo en su
+            // columna (lo siguiente es otra figura anclada, su pie
+            // o el fin de la página), el pie se ancla como cuadro
+            // en su posición medida — igual que el caso solapa — y
+            // la reserva desaparece sin solapar nada: figura y pie
+            // se mueven con sus portadores conservando su distancia.
+            // Si sigue cuerpo en su columna, la reserva es la que
+            // impide que el cuerpo se meta bajo la figura: se queda.
+            let antes_reserva = y_pie
+                - (margenes.0
+                    + altura_flujo_hasta(
+                        bloques,
+                        j,
+                        pagina,
+                        margenes,
+                        paso_cuerpo,
+                        despues_cuerpo_pt,
+                    ))
+                - 0.905 * tam_pie;
+            let flujo_debajo = bloques.iter().enumerate().any(|(k, (b, y))| {
+                if k <= j || continuaciones.contains(&k) || *y <= fin_ult + 1.0 {
+                    return false;
+                }
+                match b {
+                    Bloque::Parrafo { fin, .. } => {
+                        let (cx0, cx1, n) = columna_parrafo(pagina, *y, fin.0);
+                        n > 0 && cx0 <= col_x1 + 2.0 && cx1 >= col_x0 - 2.0
+                    }
+                    Bloque::Tabla { .. } => true,
+                    _ => false,
+                }
+            });
+            if solapa || (antes_reserva > 48.0 && !flujo_debajo) {
                 // Anclar el pie con sus continuaciones reunidas
                 // (párrafos y celdas de tabla, en orden de y).
                 let mut corridas = match &bloques[j].0 {
@@ -1799,6 +1837,7 @@ fn anclar_lado_a_lado(
                     // Pie sobre la página blanca (no sobre foto): su
                     // texto claro sí se oscurece en el post-pase.
                     sobre_foto: false,
+                    rotacion_grados: 0.0,
                     // (v0.53) Ancla absoluta por defecto; el pase de
                     // anclaje la pasa a párrafo fuera de diapositivas.
                     ancla_parrafo: false,
@@ -2533,6 +2572,7 @@ fn bloque_tarjeta(
             ancla_parrafo: false,
             espacio_antes_pt: 0.0,
             texto_dentro: Vec::new(),
+            de_racimo: false,
         },
         y0,
     )
@@ -4791,6 +4831,12 @@ pub fn reconstruir(
     // (v0.32): un pliego partido comparte número en sus dos mitades
     // y el marcador "dest_N" solo se emite una vez.
     let mut marcadores_emitidos: HashSet<u32> = HashSet::new();
+    // (v0.70, R55) Geometría de dos columnas de la página anterior
+    // (borde derecho de la izquierda, borde izquierdo de la derecha,
+    // hueco): una página que continúa el texto a dos columnas pero
+    // solo llena la izquierda no tiene banda que detectar y salía a
+    // una columna (refs [52]-[55] fuera de las columnas).
+    let mut columnas_pagina_previa: Option<(f32, f32, f32)> = None;
     for (indice_pagina, pagina) in paginas.iter().enumerate() {
         // Orden de lectura por estructura (v0.14): si al menos la mitad
         // de los fragmentos de texto de la página trae orden del árbol,
@@ -5831,6 +5877,14 @@ pub fn reconstruir(
             // los rotados no verticales queden en la tabla.
             let (verticales, resto): (Vec<Fragmento>, Vec<Fragmento>) =
                 rotados.iter().cloned().partition(|f| f.vertical);
+            // (v0.71, R56) Solo en fiel y sin /Rotate el sello lateral
+            // rotado sale como cuadro girado; en limpio o página
+            // girada se horizontaliza como siempre.
+            let lateral = if config.modo == ModoSalida::Fiel && pagina.rotacion == 0 {
+                Some((pagina.ancho_efectivo(), doc.margenes.3, doc.margenes.1))
+            } else {
+                None
+            };
             if let Some(tabla) = tabla_en_rotados(&resto, pagina, config) {
                 // Tabla con bordes en página girada (v0.23): sale como
                 // tabla en vez de párrafos. La sonda solo acepta si
@@ -5841,13 +5895,13 @@ pub fn reconstruir(
                 }
                 bloques_pagina.push((tabla, y0));
                 bloques_pagina.extend(
-                    reconstruir_rotados(&verticales, &mut estado_listas, config)
+                    reconstruir_rotados(&verticales, &mut estado_listas, config, lateral)
                         .into_iter()
                         .map(|(b, _)| (b, y0)),
                 );
             } else {
                 bloques_pagina.extend(
-                    reconstruir_rotados(&rotados, &mut estado_listas, config)
+                    reconstruir_rotados(&rotados, &mut estado_listas, config, lateral)
                         .into_iter()
                         .map(|(b, _)| (b, y0)),
                 );
@@ -5946,6 +6000,7 @@ pub fn reconstruir(
                 relleno: None,
                 // (fusión v0.43) La nota no va sobre una foto.
                 sobre_foto: false,
+                rotacion_grados: 0.0,
                 // (v0.53) Ancla absoluta por defecto; el pase de
                 // anclaje la pasa a párrafo fuera de diapositivas.
                 ancla_parrafo: false,
@@ -6040,6 +6095,7 @@ pub fn reconstruir(
                 // Anotación /FreeText: como antes (su texto claro se
                 // oscurece en el post-pase si no lleva fondo).
                 sobre_foto: false,
+                rotacion_grados: 0.0,
                 // (v0.53) Ancla absoluta por defecto; el pase de
                 // anclaje la pasa a párrafo fuera de diapositivas.
                 ancla_parrafo: false,
@@ -6102,6 +6158,11 @@ pub fn reconstruir(
                 &pagina.fragmentos,
                 pagina.ancho_efectivo(),
             );
+            // (v0.72, R58) Nombre dentro de su caja de diagrama:
+            // el texto corto dentro de una forma cerrada anclada
+            // va en la forma, no en la celda/párrafo suelto que
+            // Word separa de ella al repaginar.
+            recoger_nombres_en_cajas(&mut bloques_pagina, &pagina.fragmentos);
             // (v0.62, R23) Etiquetas de figuras vectoriales agrupadas:
             // los rótulos de letra pequeña dentro de la caja de un
             // dibujo rasterizado se emiten como cuadros de texto
@@ -6229,7 +6290,14 @@ pub fn reconstruir(
                         *anclado = true;
                         *ancla_parrafo = true;
                     }
-                    Bloque::CuadroTexto { ancla_parrafo, .. } => {
+                    // (v0.71, R56) El cuadro girado lateral conserva
+                    // su ancla absoluta de página: es un sello en el
+                    // margen, no viaja con ningún párrafo.
+                    Bloque::CuadroTexto {
+                        ancla_parrafo,
+                        rotacion_grados,
+                        ..
+                    } if *rotacion_grados == 0.0 => {
                         *ancla_parrafo = true;
                     }
                     _ => {}
@@ -6293,6 +6361,128 @@ pub fn reconstruir(
             // 0, así que lo ya medido no cambia.
             espaciado_alrededor_imagenes(&mut bloques_pagina, pagina.es_panel_impuesto);
         }
+        // (v0.70, R55) Continuación de columnas entre páginas: «si la
+        // página anterior era a dos columnas y esta solo trae texto
+        // dentro de la banda de la columna izquierda, con la misma
+        // geometría, es la misma sección a dos columnas aunque la
+        // derecha venga vacía». Sin esto, la última página de las
+        // referencias salía a una columna a todo lo ancho y pegada
+        // (refs [52]-[55]). Guardas: un solo grupo, sin tablas ni
+        // cambio de columnas ya emitido, texto abundante confinado a
+        // la banda izquierda y ancho de columna real.
+        let mut continuacion_columnas = false;
+        // Geometría de dos columnas de ESTA página: la sección se
+        // detecta por región dentro de reconstruir_pagina (bloques
+        // CambioColumnas num>=2), no por grupos de página; las bandas
+        // se miden de los fragmentos a cada lado del centro.
+        let frags_pagina: Vec<&Fragmento> = grupos
+            .iter()
+            .flat_map(|g| g.fragmentos.iter())
+            .filter(|f| !f.texto.trim().is_empty() && f.angulo == 0.0)
+            .collect();
+        let columnas_esta_pagina: Option<(f32, f32, f32)> = {
+            let ancho = pagina.ancho_efectivo();
+            let centro = ancho / 2.0;
+            let hay_seccion = bloques_pagina.iter().any(|(b, _)| {
+                matches!(b, Bloque::CambioColumnas { num, .. } if *num >= 2)
+            });
+            let x1_izq = frags_pagina
+                .iter()
+                .filter(|f| f.x + f.ancho <= centro + 6.0)
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max);
+            let x0_der = frags_pagina
+                .iter()
+                .filter(|f| f.x >= centro - 6.0)
+                .map(|f| f.x)
+                .fold(f32::INFINITY, f32::min);
+            if hay_seccion
+                && x1_izq > 0.25 * ancho
+                && x0_der < 0.75 * ancho
+                && x0_der > x1_izq
+            {
+                Some((x1_izq, x0_der, x0_der - x1_izq))
+            } else {
+                None
+            }
+        };
+        if let Some((x1_izq, _x0_der, espacio)) = columnas_pagina_previa {
+            let ancho = pagina.ancho_efectivo();
+            let frags: &Vec<&Fragmento> = &frags_pagina;
+            let x_min = frags.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
+            let x_max = frags
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max);
+            let n_parrafos = bloques_pagina
+                .iter()
+                .filter(|(b, _)| matches!(b, Bloque::Parrafo { .. }))
+                .count();
+            let sin_tabla_ni_cambio = !bloques_pagina.iter().any(|(b, _)| {
+                matches!(
+                    b,
+                    Bloque::Tabla { .. } | Bloque::CambioColumnas { .. }
+                )
+            });
+            if grupos.len() == 1
+                && !diapositiva
+                && frags.len() >= 40
+                && n_parrafos >= 3
+                && sin_tabla_ni_cambio
+                && x_max <= x1_izq + 6.0
+                && x_min >= doc.margenes.3 - 12.0
+                && x_max - x_min >= 0.30 * ancho
+                && x_max - x_min <= 0.55 * ancho
+            {
+                if let (Some(primero), Some(ultimo)) = (
+                    bloques_pagina
+                        .iter()
+                        .position(|(b, _)| matches!(b, Bloque::Parrafo { .. })),
+                    bloques_pagina
+                        .iter()
+                        .rposition(|(b, _)| matches!(b, Bloque::Parrafo { .. })),
+                ) {
+                    let y_abre = bloques_pagina[primero].1 - 0.5;
+                    let y_cierra = bloques_pagina[ultimo].1 + 0.5;
+                    bloques_pagina.insert(
+                        primero,
+                        (
+                            Bloque::CambioColumnas {
+                                num: 2,
+                                espacio_pt: espacio,
+                                ancho_pt: ancho,
+                                alto_pt: pagina.alto_efectivo(),
+                                minimo: false,
+                            },
+                            y_abre,
+                        ),
+                    );
+                    bloques_pagina.insert(
+                        ultimo + 2,
+                        (
+                            Bloque::CambioColumnas {
+                                num: 1,
+                                espacio_pt: 18.0,
+                                ancho_pt: ancho,
+                                alto_pt: pagina.alto_efectivo(),
+                                minimo: false,
+                            },
+                            y_cierra,
+                        ),
+                    );
+                    continuacion_columnas = true;
+                    reporte.columnas_texto += 1;
+                }
+            }
+        }
+        // Estado para la página siguiente: la geometría de esta si
+        // fue a dos columnas; si fue continuación, se conserva (puede
+        // seguir otra); en cualquier otro caso se olvida.
+        if columnas_esta_pagina.is_some() {
+            columnas_pagina_previa = columnas_esta_pagina;
+        } else if !continuacion_columnas {
+            columnas_pagina_previa = None;
+        }
         // Posiciones de los párrafos de esta página (para anclar los
         // comentarios de texto a su párrafo): se calculan aquí, con
         // los bloques ya definitivos — las inserciones de marcador,
@@ -6338,7 +6528,30 @@ pub fn reconstruir(
             .filter(|(_, r)| **r)
             .map(|(f, _)| f.y + f.tamano)
             .fold(0.0f32, f32::max);
+        // (v0.72, R58) Página de diagrama: muchas cajas con su
+        // nombre dentro (≥8 formas con texto) es una lámina — su
+        // contenido va anclado y el flujo no reproduce su altura,
+        // así que sin salto la sección siguiente se encimaba con
+        // el diagrama al repaginar. Cada página del PDF cierra con
+        // salto, como una diapositiva.
+        let cajas_con_nombre = bloques_pagina
+            .iter()
+            .filter(|(b, _)| {
+                matches!(b, Bloque::Forma { texto_dentro, .. } if !texto_dentro.is_empty())
+            })
+            .count();
+        let parrafos_texto = bloques_pagina
+            .iter()
+            .filter(|(b, _)| match b {
+                Bloque::Parrafo { corridas, .. } => {
+                    corridas.iter().any(|c| !c.texto.trim().is_empty())
+                }
+                _ => false,
+            })
+            .count();
+        let pagina_diagrama = cajas_con_nombre >= 8 && parrafos_texto <= 12;
         let salto_necesario = config.modo != ModoSalida::Fiel
+            || pagina_diagrama
             || salto_pagina_necesario(
                 &bloques_pagina,
                 pagina.alto_efectivo(),
@@ -7436,6 +7649,7 @@ mod pruebas_pagina_capitulo {
                     polilineas: vec![],
                     espacio_antes_pt: 0.0,
                     texto_dentro: Vec::new(),
+                    de_racimo: false,
                 },
                 -5.2,
             ),
@@ -7536,6 +7750,7 @@ mod pruebas_pagina_capitulo {
                 polilineas: vec![],
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
+                de_racimo: false,
             },
             -5.2,
         )
@@ -8037,6 +8252,7 @@ mod pruebas_pagina_capitulo {
             orden: 0,
             rect_original: pintado,
             grupo_multicolor: None,
+            de_racimo: false,
         }
     }
 
@@ -8524,6 +8740,7 @@ mod pruebas_pagina_capitulo {
             borde: None,
             relleno: None,
             sobre_foto: false,
+            rotacion_grados: 0.0,
             ancla_parrafo,
             anclado: true,
             espacio_antes_pt: 0.0,
@@ -8641,6 +8858,7 @@ mod pruebas_marco_imagen {
             orden: 0,
             rect_original: None,
             grupo_multicolor: None,
+            de_racimo: false,
         }
     }
 
@@ -11132,6 +11350,7 @@ mod pruebas_w4_duplicado_y_palido {
             borde: None,
             relleno,
             sobre_foto: false,
+            rotacion_grados: 0.0,
             ancla_parrafo: false,
             anclado: true,
             espacio_antes_pt: 0.0,
@@ -13154,6 +13373,7 @@ mod pruebas_pie_columna {
                     polilineas: vec![],
                     espacio_antes_pt: 0.0,
                     texto_dentro: Vec::new(),
+                    de_racimo: false,
                 },
                 73.6,
             ),
@@ -13225,6 +13445,7 @@ mod pruebas_pie_columna {
                     polilineas: vec![],
                     espacio_antes_pt: 0.0,
                     texto_dentro: Vec::new(),
+                    de_racimo: false,
                 },
                 180.0,
             ),
@@ -13407,6 +13628,7 @@ mod pruebas_anclas {
                 polilineas: vec![],
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
+                de_racimo: false,
             },
             -5.2,
         )
@@ -13640,7 +13862,7 @@ mod pruebas_anclas {
         ];
         let (n, pies) = anclar_lado_a_lado(&mut bloques, &pag, margenes(), 1.25, 6.0, &Config::default());
         assert_eq!(n, 1, "una figura anclada");
-        assert_eq!(pies, 0, "el pie no se solapa: va en flujo");
+        assert_eq!(pies, 1, "R52: reserva grande sin flujo debajo: pie anclado");
         // La foto queda anclada en su posición medida.
         assert!(
             matches!(&bloques[1].0, Bloque::ImagenAnclada { x_pt, y_pt, .. } if (*x_pt - 229.2).abs() < 0.1 && (*y_pt - 73.6).abs() < 0.1),
@@ -13671,24 +13893,18 @@ mod pruebas_anclas {
             })
             .expect("falta el espaciador antes del cuerpo");
         assert!((esp - 140.7).abs() < 1.0, "espaciador: {:.1}, se esperaban ~140.7", esp);
-        // El pie va en flujo (no se solapa con el cuerpo, que
-        // termina en 254), pero estrechado a su columna medida
-        // bajo su foto: izquierda 230-53=177, derecha
-        // 508-(493.6-230)-177=67.4.
+        // (v0.69, R52) El pie no se solapa con el cuerpo (termina
+        // en 254) y debajo no sigue flujo en su columna: en vez de
+        // reservar en flujo la altura de la foto (440,9 pt) con un
+        // espacio-antes enorme, se ancla como cuadro en su columna
+        // medida bajo su foto (x 230, ancho 263,6).
         let pie = bloques
             .iter()
-            .find(|(b, _)| matches!(b, Bloque::Parrafo { corridas, .. } if corridas.iter().any(|c| c.texto.starts_with("Figura 15.3"))))
+            .find(|(b, _)| matches!(b, Bloque::CuadroTexto { parrafos, .. } if parrafos.iter().any(|p| p.corridas.iter().any(|c| c.texto.starts_with("Figura 15.3")))))
             .unwrap();
-        if let Bloque::Parrafo {
-            sangria_derecha_pt,
-            sangria_izquierda_pt,
-            ..
-        } = &pie.0
-        {
-            let izq = sangria_izquierda_pt.expect("el pie lleva sangría izquierda");
-            let der = sangria_derecha_pt.expect("el pie lleva sangría derecha");
-            assert!((izq - 177.0).abs() < 0.5, "izq pie: {:.1}", izq);
-            assert!((der - 67.4).abs() < 0.5, "der pie: {:.1}", der);
+        if let Bloque::CuadroTexto { x_pt, ancho_pt, .. } = &pie.0 {
+            assert!((*x_pt - 230.0).abs() < 0.5, "x pie: {:.1}", x_pt);
+            assert!((*ancho_pt - 263.6).abs() < 0.5, "ancho pie: {:.1}", ancho_pt);
         }
     }
 
@@ -13721,7 +13937,7 @@ mod pruebas_anclas {
         ];
         let (n, pies) = anclar_lado_a_lado(&mut bloques, &pag, margenes(), 1.25, 6.0, &Config::default());
         assert_eq!(n, 2, "dos figuras ancladas");
-        assert_eq!(pies, 0, "ningún pie se solapa: van en flujo");
+        assert_eq!(pies, 2, "R52: reserva grande sin flujo debajo: pies anclados");
         // Las dos llevan keepNext con su pie.
         assert!(matches!(
             &bloques[1].0,
@@ -13731,46 +13947,18 @@ mod pruebas_anclas {
             &bloques[2].0,
             Bloque::ImagenAnclada { keep_next: true, .. }
         ));
-        // El pie 18.2 se estrecha a su columna (x 398.1-542.4).
-        let pie182 = bloques
-            .iter()
-            .find(|(b, _)| matches!(b, Bloque::Parrafo { corridas, .. } if corridas.iter().any(|c| c.texto.starts_with("Figura 18.2"))))
-            .unwrap();
-        if let Bloque::Parrafo {
-            sangria_izquierda_pt,
-            sangria_derecha_pt,
-            ..
-        } = &pie182.0
-        {
-            let izq = sangria_izquierda_pt.expect("el pie 18.2 lleva sangría izquierda");
-            let der = sangria_derecha_pt.expect("el pie 18.2 lleva sangría derecha");
-            assert!((izq - 345.1).abs() < 0.5, "izq 18.2: {:.1}", izq);
-            assert!((der - 18.6).abs() < 0.5, "der 18.2: {:.1}", der);
-        }
-        // Espaciador antes del pie 18.2 (primer bloque real):
-        // 435 - 6.75 - 33.5 - 3 - 16.5 ≈ 375.3.
-        let esp = bloques
-            .iter()
-            .find_map(|(b, _)| match b {
-                Bloque::Espaciador { alto_pt } => Some(*alto_pt),
-                _ => None,
-            })
-            .expect("falta el espaciador antes del pie 18.2");
-        assert!((esp - 375.3).abs() < 1.0, "espaciador: {:.1}, se esperaban ~375.3", esp);
-        // El pie 18.1 va tras contenido fluido: espacio-antes.
-        let pie181 = bloques
-            .iter()
-            .find(|(b, _)| matches!(b, Bloque::Parrafo { corridas, .. } if corridas.iter().any(|c| c.texto.starts_with("Figura 18.1"))))
-            .unwrap();
-        if let Bloque::Parrafo {
-            espacio_antes_pt, ..
-        } = &pie181.0
-        {
-            assert!(
-                *espacio_antes_pt > 5.0,
-                "el pie 18.1 lleva espacio-antes medido: {:.1}",
-                espacio_antes_pt
-            );
+        // (v0.69, R52) Ambos pies se anclan como cuadro en su
+        // columna medida (18.2: x 398.1-542.4; 18.1: x 44.4-370.8)
+        // en vez de reservar en flujo la altura de sus fotos con
+        // espaciador/espacio-antes enormes.
+        for (nombre, x_esperada) in [("Figura 18.2", 398.1), ("Figura 18.1", 44.4)] {
+            let pie = bloques
+                .iter()
+                .find(|(b, _)| matches!(b, Bloque::CuadroTexto { parrafos, .. } if parrafos.iter().any(|p| p.corridas.iter().any(|c| c.texto.starts_with(nombre)))))
+                .unwrap_or_else(|| panic!("falta el cuadro del pie {}", nombre));
+            if let Bloque::CuadroTexto { x_pt, .. } = &pie.0 {
+                assert!((*x_pt - x_esperada).abs() < 0.5, "x {}: {:.1}", nombre, x_pt);
+            }
         }
     }
 
@@ -14060,6 +14248,7 @@ mod pruebas_anclas {
                 polilineas: vec![],
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
+                de_racimo: false,
             },
             y,
         )
@@ -14586,6 +14775,7 @@ mod pruebas_anclas {
                     polilineas: vec![],
                     espacio_antes_pt: 0.0,
                     texto_dentro: Vec::new(),
+                    de_racimo: false,
                 },
                 100.0,
             ),
@@ -14604,6 +14794,7 @@ mod pruebas_anclas {
                     borde: None,
                     relleno: None,
                     sobre_foto: false,
+                    rotacion_grados: 0.0,
                     ancla_parrafo: true,
                     anclado: true,
                     espacio_antes_pt: 0.0,
@@ -14669,6 +14860,7 @@ mod pruebas_anclas {
                 polilineas: vec![],
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
+                de_racimo: false,
             },
             lista_y,
         )
@@ -15870,5 +16062,151 @@ mod pruebas_region_wd {
         assert_eq!(tabs.len(), 1, "bloques={:?}", bloques);
         assert!(texto_tabla(tabs[0]).contains("CAMPO"));
         assert!(texto_tabla(tabs[0]).contains("1er"));
+    }
+}
+
+#[cfg(test)]
+mod pruebas_continuacion_columnas {
+    use super::*;
+    use crate::pdf_entrada::PaginaExtraida;
+
+    fn frag(texto: &str, x: f32, y: f32, ancho: f32) -> Fragmento {
+        Fragmento {
+            texto: texto.to_string(),
+            x,
+            y,
+            tamano: 9.0,
+            negrita: false,
+            cursiva: false,
+            ancho,
+            color: None,
+            fuente: String::new(),
+            enlace: None,
+            enlace_interno: None,
+            angulo: 0.0,
+            vertical: false,
+            nota_pie: None,
+            subrayado: false,
+            tachado: false,
+            orden: 0,
+            desplazamiento: 0.0,
+            resaltado: None,
+            mcid: None,
+            orden_estructura: None,
+            rol_estructura: None,
+            lang: None,
+            campo_formulario: None,
+            de_ocr: false,
+        }
+    }
+
+    fn pagina(numero: u32, fragmentos: Vec<Fragmento>) -> PaginaExtraida {
+        PaginaExtraida {
+            numero,
+            ancho_pt: 612.0,
+            alto_pt: 792.0,
+            cropbox: None,
+            cropbox_descartado: None,
+            cropbox_descartado_por_figura: false,
+            rotacion: 0,
+            fragmentos,
+            tiene_imagen: false,
+            imagenes: vec![],
+            imagenes_fallidas: vec![],
+            texto_rotado: false,
+            contenido_truncado: false,
+            uso_fuente_defecto: false,
+            glifos_sin_decodificar: 0,
+            reglas_horizontales: vec![],
+            reglas_verticales: vec![],
+            rellenos: vec![],
+            fondo_pagina_completa: false,
+            lineas_finas: vec![],
+            degradados: vec![],
+            dibujos: vec![],
+            texto_invisible: 0,
+            anotaciones: vec![],
+            fuentes_mapeadas: vec![],
+            contenido_oculto: 0,
+            destinos_enlace: vec![],
+            dibujos_agrupados: 0,
+            racimos_dibujos: 0,
+            sombreados_aproximados: 0,
+            modos_fusion: 0,
+            mascaras_suavizado: 0,
+            tamano_fuente_reserva: vec![],
+            es_panel_impuesto: false,
+            tiene_campos: false,
+        }
+    }
+
+    #[test]
+    fn r55_refs_ultima_pagina_solo_izquierda_sigue_en_columnas() {
+        // (v0.70, R55) Página 1: referencias a dos columnas.
+        // Página 2: solo la columna izquierda (la derecha vacía).
+        // La segunda página debe salir dentro de una sección a dos
+        // columnas, no a una columna a todo lo ancho.
+        let mut p1: Vec<Fragmento> = Vec::new();
+        for i in 0..8 {
+            let y = 100.0 + i as f32 * 22.0;
+            p1.push(frag(&format!("[{}]Autor Izq {}. Titulo de la obra citada", i * 2 + 1, i), 58.0, y, 232.0));
+            p1.push(frag("continuacion de la referencia citada", 78.0, y + 11.0, 212.0));
+            p1.push(frag(&format!("[{}]Autor Der {}. Titulo de la obra citada", i * 2 + 2, i), 317.0, y, 232.0));
+            p1.push(frag("continuacion de la referencia citada", 337.0, y + 11.0, 212.0));
+        }
+        let mut p2: Vec<Fragmento> = Vec::new();
+        for i in 0..8 {
+            let y = 100.0 + i as f32 * 22.0;
+            // Tres fragmentos por renglón, como el PDF real.
+            p2.push(frag(&format!("[{}]Autor Final {}", 52 + i, i), 58.0, y, 80.0));
+            p2.push(frag("Titulo de la obra", 140.0, y, 80.0));
+            p2.push(frag("citada aqui", 222.0, y, 68.0));
+            p2.push(frag("continuacion de la", 78.0, y + 11.0, 80.0));
+            p2.push(frag("referencia citada", 160.0, y + 11.0, 80.0));
+            p2.push(frag("en el texto", 242.0, y + 11.0, 48.0));
+        }
+        // Página 3 a todo lo ancho: tras ella el cierre num=1 de la
+        // continuación debe existir en el modelo.
+        let p3 = vec![
+            frag("Material suplementario con texto a todo lo ancho de la pagina", 58.0, 100.0, 496.0),
+            frag("que sigue en una sola columna como el resto del apendice", 58.0, 114.0, 496.0),
+            frag("con mas lineas de texto corrido para cerrar el documento", 58.0, 128.0, 496.0),
+        ];
+        let paginas = vec![pagina(1, p1), pagina(2, p2), pagina(3, p3)];
+        let config = Config::default();
+        let (doc, _rep) = reconstruir(&paginas, &[], &[], &config);
+        // El párrafo [52] vive entre un CambioColumnas num=2 y el
+        // cierre num=1 que lo sigue.
+        let pos52 = doc
+            .bloques
+            .iter()
+            .position(|b| match b {
+                Bloque::Parrafo { corridas, .. } => corridas
+                    .iter()
+                    .any(|c| c.texto.contains("[52]")),
+                _ => false,
+            })
+            .expect("debe existir el párrafo [52]");
+        let abre = doc.bloques[..pos52].iter().rposition(|b| {
+            matches!(b, Bloque::CambioColumnas { num, .. } if *num >= 2)
+        });
+        let cierra = doc.bloques[pos52..].iter().position(|b| {
+            matches!(b, Bloque::CambioColumnas { num, .. } if *num == 1)
+        });
+        assert!(abre.is_some(), "sin apertura de columnas antes de [52]: {:?}", doc.bloques.len());
+        assert!(cierra.is_some(), "sin cierre de columnas tras [52]: {:?}", doc.bloques.iter().map(|b| match b {
+            Bloque::CambioColumnas { num, .. } => format!("cols{}", num),
+            Bloque::Parrafo { corridas, .. } => corridas.iter().map(|c| c.texto.as_str()).collect::<String>().chars().take(18).collect(),
+            _ => "otro".to_string(),
+        }).collect::<Vec<_>>());
+        // Y entre la apertura y [52] no hay un cierre num=1 (si lo
+        // hubiera, [52] estaría fuera de la sección).
+        let abre = abre.unwrap();
+        assert!(
+            !doc.bloques[abre..pos52]
+                .iter()
+                .any(|b| matches!(b, Bloque::CambioColumnas { num, .. } if *num == 1)),
+            "cierre de columnas entre la apertura y [52]"
+        );
     }
 }

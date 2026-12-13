@@ -827,6 +827,7 @@ mod pruebas_verificacion_visual {
             orden: 0,
             rect_original: None,
             grupo_multicolor: None,
+            de_racimo: false,
         }
     }
 

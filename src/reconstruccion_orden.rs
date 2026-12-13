@@ -4,7 +4,7 @@
 //! cambia la visibilidad a `pub(crate)` y los imports.
 
 use crate::lineas::{Corrida, Linea, agrupar_lineas, hueco_entre, racimos, segmentos_de_linea, texto_linea};
-use crate::documento_logico::Bloque;
+use crate::documento_logico::{Bloque, ParrafoTexto};
 use crate::pdf_entrada::{Fragmento, ReglaHorizontal, ReglaVertical};
 use crate::config::Config;
 use crate::reconstruccion_parrafos::{lineas_a_parrafos, tamano_cuerpo_pagina};
@@ -387,6 +387,11 @@ pub(crate) fn reconstruir_rotados(
     rotados: &[Fragmento],
     estado_listas: &mut EstadoListas,
     config: &Config,
+    // (v0.71, R56) Geometría lateral de la página (ancho, margen
+    // izquierdo, margen derecho) cuando el texto lateral rotado
+    // puede salir como cuadro girado: modo fiel y página sin
+    // /Rotate. None = horizontalizar como siempre.
+    lateral: Option<(f32, f32, f32)>,
 ) -> Vec<(Bloque, f32)> {
     let mut bloques: Vec<(Bloque, f32)> = Vec::new();
     // Texto boca abajo (v0.18, Tm 180°): corre horizontal de derecha
@@ -450,6 +455,38 @@ pub(crate) fn reconstruir_rotados(
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
         }
+        // (v0.71, R56) Caja medida del grupo antes de consumir los
+        // fragmentos: base x, tamaño, y extremos en y según el
+        // sentido de lectura (90° lee de abajo arriba: cada fragmento
+        // arranca en su y y corre hacia arriba su ancho; 270° al
+        // revés).
+        let geo_grupo = {
+            let x_base = frags.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
+            let tam = frags.iter().map(|f| f.tamano).fold(0.0f32, f32::max);
+            // El ancho del fragmento es su extensión en x (≈0 en
+            // rotado): el largo corre en y entre arranques, más el
+            // largo estimado del fragmento del extremo (caracteres
+            // × tamaño × 0,46, la media de una serif).
+            let largo_est = |f: &Fragmento| f.texto.chars().count() as f32 * f.tamano * 0.46;
+            let (y_top, y_bot) = if angulo == 90.0 {
+                let ultimo = frags
+                    .iter()
+                    .min_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
+                (
+                    ultimo.map(|f| f.y - largo_est(f)).unwrap_or(0.0),
+                    frags.iter().map(|f| f.y).fold(0.0f32, f32::max),
+                )
+            } else {
+                let ultimo = frags
+                    .iter()
+                    .max_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
+                (
+                    frags.iter().map(|f| f.y).fold(f32::INFINITY, f32::min),
+                    ultimo.map(|f| f.y + largo_est(f)).unwrap_or(0.0),
+                )
+            };
+            (x_base, tam, y_top, y_bot)
+        };
         // Un grupo es una columna (una línea sin girar): sus
         // fragmentos son palabras de esa línea, no renglones
         // apilados, así que van en una sola línea unidos por el hueco
@@ -519,8 +556,72 @@ pub(crate) fn reconstruir_rotados(
             config,
             tamano_cuerpo_pagina(&lineas, true),
         );
-        for (b, _) in paras.drain(..) {
-            bloques.push((b, y0));
+        // (v0.71, R56) Regla general: «el texto rotado que vive
+        // entero en el margen lateral no es un párrafo del flujo: es
+        // un sello lateral, y sale como cuadro anclado girado en su
+        // sitio». Guardas: geometría lateral dada (fiel, sin
+        // /Rotate), no escritura vertical, una sola línea, y la caja
+        // entera fuera del cuerpo (a la izquierda del margen
+        // izquierdo o a la derecha del derecho). El rotado dentro
+        // del cuerpo (rótulos de figura) sigue horizontal: límite
+        // declarado, no se mueve a ciegas.
+        let (x_base, tam_grupo, y_top, y_bot) = geo_grupo;
+        let alto_caja = (tam_grupo * 1.1).max(6.0);
+        let x_caja = if angulo == 90.0 {
+            x_base - alto_caja
+        } else {
+            x_base
+        };
+        let es_lateral = !es_vertical
+            && lineas.len() == 1
+            && lateral.is_some_and(|(ancho_pag, m_izq, m_der)| {
+                x_caja + alto_caja <= m_izq - 2.0 || x_caja >= ancho_pag - m_der + 2.0
+            });
+        if es_lateral
+            && paras
+                .iter()
+                .all(|(b, _)| matches!(b, Bloque::Parrafo { .. }))
+        {
+            let parrafos: Vec<ParrafoTexto> = paras
+                .drain(..)
+                .filter_map(|(b, _)| match b {
+                    Bloque::Parrafo {
+                        corridas,
+                        estilo,
+                        lista,
+                        centrado,
+                        ..
+                    } => Some(ParrafoTexto {
+                        corridas,
+                        estilo,
+                        lista,
+                        centrado,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            bloques.push((
+                Bloque::CuadroTexto {
+                    x_pt: x_caja.max(0.0),
+                    y_pt: y_top.max(0.0),
+                    ancho_pt: (y_bot - y_top + 4.0).max(10.0),
+                    alto_pt: alto_caja,
+                    parrafos,
+                    borde: None,
+                    relleno: None,
+                    sobre_foto: false,
+                    // PDF 90° lee de abajo arriba = Word 270° horario.
+                    rotacion_grados: if angulo == 90.0 { 270.0 } else { 90.0 },
+                    ancla_parrafo: false,
+                    anclado: true,
+                    espacio_antes_pt: 0.0,
+                },
+                y0,
+            ));
+        } else {
+            for (b, _) in paras.drain(..) {
+                bloques.push((b, y0));
+            }
         }
     }
     // Filas boca abajo: cada fila es un renglón que se lee de derecha
@@ -750,4 +851,92 @@ pub(crate) fn procesar_pie(
         }
     }
     notas
+}
+
+#[cfg(test)]
+mod pruebas_r56 {
+    use super::*;
+    use crate::reconstruccion_listas::EstadoListas;
+
+    fn frag(x: f32, angulo: f32) -> Fragmento {
+        Fragmento {
+            texto: "Sello lateral de prueba".to_string(),
+            x,
+            y: 560.0,
+            tamano: 20.0,
+            negrita: false,
+            cursiva: false,
+            ancho: 260.0,
+            color: None,
+            fuente: "Times".to_string(),
+            enlace: None,
+            enlace_interno: None,
+            angulo,
+            vertical: false,
+            nota_pie: None,
+            subrayado: false,
+            tachado: false,
+            orden: 0,
+            desplazamiento: 0.0,
+            resaltado: None,
+            mcid: None,
+            orden_estructura: None,
+            rol_estructura: None,
+            lang: None,
+            campo_formulario: None,
+            de_ocr: false,
+        }
+    }
+
+    #[test]
+    fn sello_lateral_rotado_sale_como_cuadro_girado() {
+        // Base x=36 (borde derecho de la caja), margen izquierdo 54:
+        // la caja entera vive en el margen lateral.
+        let mut estado = EstadoListas::default();
+        let bloques = reconstruir_rotados(
+            &[frag(36.0, 90.0)],
+            &mut estado,
+            &Config::default(),
+            Some((612.0, 54.0, 54.0)),
+        );
+        assert_eq!(bloques.len(), 1);
+        match &bloques[0].0 {
+            Bloque::CuadroTexto {
+                x_pt,
+                y_pt,
+                ancho_pt,
+                rotacion_grados,
+                anclado,
+                parrafos,
+                ..
+            } => {
+                assert!(*anclado);
+                assert_eq!(*rotacion_grados, 270.0);
+                assert!(*x_pt < 54.0, "x={x_pt}");
+                assert!((*y_pt - 348.4).abs() < 1.0, "y={y_pt}");
+                assert!(*ancho_pt > 200.0);
+                assert_eq!(parrafos.len(), 1);
+            }
+            otro => panic!("se esperaba cuadro girado, salió {otro:?}"),
+        }
+    }
+
+    #[test]
+    fn rotado_dentro_del_cuerpo_sigue_horizontal() {
+        // Mismo sello pero dentro del cuerpo (x=200): no se mueve a
+        // ciegas, sigue como párrafo horizontal.
+        let mut estado = EstadoListas::default();
+        let bloques = reconstruir_rotados(
+            &[frag(200.0, 90.0)],
+            &mut estado,
+            &Config::default(),
+            Some((612.0, 54.0, 54.0)),
+        );
+        assert!(
+            bloques
+                .iter()
+                .all(|(b, _)| matches!(b, Bloque::Parrafo { .. })),
+            "el rotado del cuerpo no debe girarse: {bloques:?}"
+        );
+    }
 }

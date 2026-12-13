@@ -23,9 +23,27 @@
 //!   más ancha que el área útil, una imagen en línea topada al ancho),
 //!   no se pelea con el escritor: se cuenta como desviación del
 //!   escritor y se deja como está.
-//! - Máximo 2 pasadas: borrador → medir → ajustar → re-escribir →
-//!   medir. Si en la segunda pasada ya no hay nada que ajustar, se
-//!   entrega.
+//! - (v0.64, R38; orden del usuario 2026-12-12) 3 comprobaciones
+//!   por conversión: VERA analiza → el motor reacomoda según el
+//!   análisis → VERA segundo análisis → el motor corrige → VERA
+//!   análisis final → el motor hace el último ajuste → se escribe
+//!   el .docx. Guarda de convergencia: si la medición tras una
+//!   ronda empeora respecto a la anterior, esa ronda se revierte
+//!   y se entrega el estado mejor medido; el último ajuste se
+//!   verifica con una medición de seguridad (sin corregir más) y
+//!   también se revierte si empeora. Nunca se entrega peor que el
+//!   borrador mejor medido.
+//! - (v0.65, R41/R42; orden del usuario 2026-12-12) VERA aprende a
+//!   medir RELACIONES, no solo elementos sueltos: capas (qué fondo
+//!   debe ir detrás de qué texto) y pertenencia (qué etiqueta vive
+//!   dentro/sobre qué figura), con la matemática propia de
+//!   `relaciones.rs` (IoU, contención, grafo contiene/detrás/
+//!   pertenece/después con detección de contradicciones y confianza
+//!   probabilística; sin librerías). El motor corrige dentro de las
+//!   3 rondas: un fondo grande delante del texto que contiene pasa
+//!   detrás (behindDoc=1) y una etiqueta suelta de figura se ata a
+//!   su figura como cuadro anclado en su posición relativa. Si la
+//!   relación es ambigua o contradictoria, no se mueve nada.
 //! - Si algo falla (no se escribe o no se relee el borrador), el
 //!   fallback es el borrador sin ajustar: el comparador NUNCA hace
 //!   fallar una conversión.
@@ -44,7 +62,8 @@
 //! sangría y sus anchos de columna); y la página Word donde cae un
 //! ancla la decide la paginación, no la geometría declarada.
 
-use crate::documento_logico::{Bloque, DocumentoSalida};
+use crate::documento_logico::{Bloque, DocumentoSalida, Estilo, ParrafoTexto};
+use crate::relaciones::{confianza_correspondencia, GrafoRelaciones, Rect, Relacion};
 use crate::pdf_entrada::{Fragmento, PaginaExtraida, PdfLeido};
 use quick_xml::events::Event;
 use crate::config::Config;
@@ -64,7 +83,7 @@ use std::io::Cursor;
 /// Resumen del trabajo del comparador (va al reporte y al log).
 #[derive(Debug, Default)]
 pub struct ResumenComparador {
-    /// Pasadas de medición ejecutadas (1 o 2).
+    /// Rondas de comprobación ejecutadas (v0.64: 3).
     pub pasadas: usize,
     /// Elementos comparados en la ÚLTIMA pasada (por tipo).
     pub comparados_ancla: usize,
@@ -107,6 +126,60 @@ pub struct ResumenComparador {
     pub contencion: Vec<DesviacionContencion>,
     /// Algo falló y se entregó el borrador sin ajustar (el motivo).
     pub fallo: Option<String>,
+    /// (v0.64, R39) Huecos verticales corregidos en total (el motor
+    /// movió el espacio-antes del elemento siguiente).
+    pub ajustados_hueco: usize,
+    /// (v0.64, R38) Suma de |hueco DOCX − hueco PDF| de los pares
+    /// comparados en la última medición (pt): parte de la métrica
+    /// de convergencia del bucle.
+    pub suma_desviacion_hueco_pt: f32,
+    /// (v0.64, R38) Registro por ronda de comprobación, en orden.
+    pub rondas: Vec<RondaVera>,
+    /// (v0.64, R38) Ronda cuyo reacomodo se revirtió por empeorar
+    /// la medición siguiente, si pasó.
+    pub ronda_revertida: Option<usize>,
+    /// (v0.64, R38) La medición de seguridad del último ajuste se
+    /// ejecutó y el ajuste se quedó (no empeoró).
+    pub verificacion_final_ok: bool,
+    /// (v0.65, R41) Fondos grandes delante del texto que contienen,
+    /// medidos en la última pasada (relación de capa rota).
+    pub desviaciones_capa: usize,
+    /// (v0.65, R41) Fondos pasados detrás en total (el motor
+    /// corrigió la capa dentro de las rondas).
+    pub ajustados_capa: usize,
+    /// (v0.65, R42) Etiquetas de figura sueltas en el flujo,
+    /// medidas en la última pasada (pertenencia rota).
+    pub etiquetas_sueltas: usize,
+    /// (v0.65, R42) Etiquetas atadas a su figura en total.
+    pub ajustados_etiqueta: usize,
+    /// (v0.65) Contradicciones del grafo de relaciones en la última
+    /// pasada (ciclos de capa/orden, pertenencia doble): sobre esos
+    /// nodos el motor se abstiene.
+    pub contradicciones_grafo: usize,
+    /// (v0.66, R45) Desviaciones de tipo: trazos vectoriales del PDF
+    /// representados como imagen rasterizada en el borrador
+    /// (Bloque::Dibujo). La posición puede ser correcta y aun así
+    /// es desviación: se perdió la editabilidad de la forma.
+    pub desviaciones_tipo: usize,
+}
+
+/// Una ronda de comprobación VERA (v0.64, R38): lo que el análisis
+/// encontró y lo que el motor reacomodó tras él.
+#[derive(Debug, Clone, Default)]
+pub struct RondaVera {
+    pub ronda: usize,
+    pub comparados: usize,
+    /// Ajustes que el análisis pidió en esta ronda.
+    pub ajustes_pendientes: usize,
+    pub desviaciones_hueco: usize,
+    pub suma_desviacion_hueco_pt: f32,
+    pub desviaciones_contencion: usize,
+    /// (v0.65) Capas rotas + etiquetas sueltas de la ronda.
+    pub desviaciones_relacion: usize,
+    /// Métrica total de desviación de la ronda (menor = mejor).
+    pub metrica_pt: f32,
+    /// Ajustes que el motor aplicó tras este análisis.
+    pub aplicados: usize,
 }
 
 /// Una desviación de contención (v0.61, R22): una relación entre
@@ -154,7 +227,7 @@ impl ResumenComparador {
 
     /// Elementos ajustados en total (todos los tipos).
     pub fn ajustados(&self) -> usize {
-        self.ajustados_ancla + self.ajustados_parrafo + self.ajustados_tabla + self.ajustados_color
+        self.ajustados_ancla + self.ajustados_parrafo + self.ajustados_tabla + self.ajustados_color + self.ajustados_hueco + self.ajustados_capa + self.ajustados_etiqueta
     }
 
     /// Desplazamiento medio por ajuste con desplazamiento (anclas,
@@ -188,7 +261,7 @@ impl ResumenComparador {
             self.ajustados_ancla,
             self.ajustados_parrafo,
             self.ajustados_tabla,
-            self.ajustados_color,
+            self.ajustados_color + self.ajustados_hueco,
             self.desplazamiento_medio_pt(),
             self.desplazamiento_max_pt
         );
@@ -219,6 +292,57 @@ impl ResumenComparador {
             s.push_str(&format!(
                 "; hueco «{}»→«{}»: DOCX {:.1} pt vs PDF {:.1} pt (p. {})",
                 h.texto_a, h.texto_b, h.hueco_docx_pt, h.hueco_pdf_pt, h.pagina_pdf
+            ));
+        }
+        if !self.rondas.is_empty() {
+            let detalle: Vec<String> = self
+                .rondas
+                .iter()
+                .map(|r| {
+                    format!(
+                        "R{}: {} ajuste(s) pedido(s), {} hueco(s), {} contención, {} relación(es), métrica {:.1} pt, {} aplicado(s)",
+                        r.ronda,
+                        r.ajustes_pendientes,
+                        r.desviaciones_hueco,
+                        r.desviaciones_contencion,
+                        r.desviaciones_relacion,
+                        r.metrica_pt,
+                        r.aplicados
+                    )
+                })
+                .collect();
+            s.push_str(&format!("; rondas VERA [{}]", detalle.join(" → ")));
+            if let Some(r) = self.ronda_revertida {
+                s.push_str(&format!(
+                    "; el reacomodo de la ronda {} se revirtió por empeorar la medición",
+                    r
+                ));
+            } else if self.verificacion_final_ok {
+                s.push_str("; último ajuste verificado sin empeorar");
+            }
+        }
+        if self.desviaciones_capa > 0 || self.ajustados_capa > 0 {
+            s.push_str(&format!(
+                "; capas: {} fondo(s) delante, {} pasado(s) detrás",
+                self.desviaciones_capa, self.ajustados_capa
+            ));
+        }
+        if self.etiquetas_sueltas > 0 || self.ajustados_etiqueta > 0 {
+            s.push_str(&format!(
+                "; etiquetas de figura: {} suelta(s), {} atada(s) a su figura",
+                self.etiquetas_sueltas, self.ajustados_etiqueta
+            ));
+        }
+        if self.desviaciones_tipo > 0 {
+            s.push_str(&format!(
+                "; tipo: {} trazo(s) vectorial(es) como imagen (sin forma editable)",
+                self.desviaciones_tipo
+            ));
+        }
+        if self.contradicciones_grafo > 0 {
+            s.push_str(&format!(
+                "; grafo de relaciones: {} contradicción(es) (sin corregir esos nodos)",
+                self.contradicciones_grafo
             ));
         }
         if self.desviaciones_contencion > 0 {
@@ -255,6 +379,15 @@ pub struct AnclaWord {
     pub detras: bool,
     /// Primer color de relleno (a:srgbClr) del ancla, si lo trae.
     pub color_relleno: Option<(u8, u8, u8)>,
+    /// (v0.65, R41) El ancla trae relleno sólido de forma
+    /// (a:solidFill antes de a:ln en su spPr), no solo borde: un
+    /// marco sin relleno no tapa texto; un panel con relleno sí.
+    /// Antes VERA tomaba el primer srgbClr como relleno y un marco
+    /// de color parecía panel sólido.
+    pub relleno_solido: bool,
+    /// (v0.65, R41) relativeHeight declarado: el orden z entre
+    /// anclas que se solapan (mayor pinta encima).
+    pub altura_relativa: i64,
     /// Texto dentro de la forma (w:t de su txbxContent), si lo trae
     /// (v0.61, R22: contención texto-dentro-de-forma).
     pub texto: String,
@@ -271,6 +404,8 @@ impl AnclaWord {
             "imagen"
         } else if self.nombre.starts_with("Dibujo ") {
             "dibujo"
+        } else if self.nombre.starts_with("Racimo ") {
+            "racimo"
         } else if self.nombre.starts_with("Forma ") {
             "forma"
         } else if self.nombre.starts_with("Cuadro de texto ") {
@@ -472,6 +607,10 @@ struct AnclaEnCurso {
     nombre: String,
     detras: bool,
     color_relleno: Option<(u8, u8, u8)>,
+    relleno_solido: bool,
+    altura_relativa: i64,
+    /// Dentro de a:ln (borde): su solidFill es trazo, no relleno.
+    en_linea: bool,
     /// Texto dentro de la forma (w:t de su txbxContent).
     texto: String,
     /// positionH referido a la página (se exige junto con rel_v).
@@ -589,6 +728,9 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                     } else if n == b"wp:anchor" {
                         let mut a = AnclaEnCurso::default();
                         a.detras = atributo(&e, b"behindDoc").as_deref() == Some("1");
+                        a.altura_relativa = atributo(&e, b"relativeHeight")
+                            .and_then(|v| v.parse::<i64>().ok())
+                            .unwrap_or(0);
                         ancla = Some(a);
                         if let Some(p) = parrafo.as_mut() {
                             p.tiene_ancla = true;
@@ -621,9 +763,19 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                         } else if let Some(i) = en_inline.as_mut() {
                             i.nombre = nombre;
                         }
+                    } else if n == b"a:ln" {
+                        if let Some(a) = ancla.as_mut() {
+                            a.en_linea = true;
+                        }
+                    } else if n == b"a:solidFill" {
+                        if let Some(a) = ancla.as_mut() {
+                            if !a.en_linea {
+                                a.relleno_solido = true;
+                            }
+                        }
                     } else if n == b"a:srgbClr" {
                         if let Some(a) = ancla.as_mut() {
-                            if a.color_relleno.is_none() {
+                            if a.color_relleno.is_none() && !a.en_linea {
                                 if let Some(v) = atributo(&e, b"val") {
                                     a.color_relleno = color_hex(&v);
                                 }
@@ -883,6 +1035,10 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                 } else if n == b"w:t" {
                     en_t = false;
                     en_t_forma = false;
+                } else if n == b"a:ln" {
+                    if let Some(a) = ancla.as_mut() {
+                        a.en_linea = false;
+                    }
                 } else if n == b"wp:positionH" || n == b"wp:positionV" {
                     eje_pos = None;
                 } else if n == b"wp:posOffset" {
@@ -897,6 +1053,8 @@ fn leer_geometria_xml(xml: &str) -> Result<GeometriaWord, String> {
                             nombre: a.nombre,
                             detras: a.detras,
                             color_relleno: a.color_relleno,
+                            relleno_solido: a.relleno_solido,
+                            altura_relativa: a.altura_relativa,
                             texto: a.texto,
                             // Solo vale si AMBOS ejes se refieren a la
                             // página (el escritor siempre lo hace así;
@@ -943,6 +1101,8 @@ fn clase_por_nombre(nombre: &str) -> &'static str {
         "imagen"
     } else if nombre.starts_with("Dibujo ") {
         "dibujo"
+    } else if nombre.starts_with("Racimo ") {
+        "racimo"
     } else if nombre.starts_with("Forma ") {
         "forma"
     } else if nombre.starts_with("Cuadro de texto ") {
@@ -1081,6 +1241,10 @@ pub fn compacto(texto: &str) -> String {
 /// regla que la verificación: mismo y ±2.5 pt; los pies de página
 /// —y > alto−55— se saltan). Las páginas giradas se saltan: su
 /// geometría va por columnas y medir una sangría ahí sería mentir.
+/// (v0.67, R47) Mismo criterio de tracking que el verificador: los
+/// glifos de espacio se conservan y el hueco de unión resta el
+/// seguimiento de la línea; sin eso, un encabezado con tracking
+/// salía «A B R A H Á N» y no casaba con su párrafo del modelo.
 pub fn lineas_pdf(paginas: &[PaginaExtraida], config: &Config) -> Vec<LineaPdf> {
     let mut out: Vec<LineaPdf> = Vec::new();
     for p in paginas {
@@ -1090,7 +1254,7 @@ pub fn lineas_pdf(paginas: &[PaginaExtraida], config: &Config) -> Vec<LineaPdf> 
         let mut frags: Vec<&Fragmento> = p
             .fragmentos
             .iter()
-            .filter(|f| !f.texto.trim().is_empty())
+            .filter(|f| !f.texto.is_empty())
             .collect();
         frags.sort_by(|a, b| {
             a.y.partial_cmp(&b.y)
@@ -1111,26 +1275,42 @@ pub fn lineas_pdf(paginas: &[PaginaExtraida], config: &Config) -> Vec<LineaPdf> 
             linea.sort_by(|a, b| {
                 a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
             });
+            // (v0.67, R47) Tracking de la línea fuera del hueco.
+            let seguimiento = crate::lineas::seguimiento_linea_refs(linea);
             let mut texto = String::new();
             for (k, f) in linea.iter().enumerate() {
                 if k > 0 {
                     let prev = linea[k - 1];
-                    if crate::lineas::hueco_entre(prev, f) > config.espacio_factor * f.tamano {
+                    if crate::lineas::hueco_entre(prev, f)
+                        > seguimiento + config.espacio_factor * f.tamano
+                        && !texto.ends_with(char::is_whitespace)
+                    {
                         texto.push(' ');
                     }
                 }
+                if f.texto.trim().is_empty() && texto.ends_with(char::is_whitespace) {
+                    continue;
+                }
                 texto.push_str(&crate::docx_salida::sanear_texto(&f.texto, &f.fuente));
             }
+            if texto.trim().is_empty() {
+                continue; // línea de solo espacios: no es una línea
+            }
+            // La geometría se mide sin los glifos de espacio (como
+            // antes de R47): un espacio inicial no mueve el borde.
             let x = linea
                 .iter()
+                .filter(|f| !f.texto.trim().is_empty())
                 .map(|f| f.x)
                 .fold(f32::INFINITY, f32::min);
             let x1 = linea
                 .iter()
+                .filter(|f| !f.texto.trim().is_empty())
                 .map(|f| f.x + f.ancho)
                 .fold(0.0f32, f32::max);
             let tamano = linea
                 .iter()
+                .filter(|f| !f.texto.trim().is_empty())
                 .map(|f| f.tamano)
                 .fold(0.0f32, f32::max);
             out.push(LineaPdf {
@@ -1560,6 +1740,48 @@ pub enum Ajuste {
     /// pasarlas a flujo en línea, en orden de documento, dejan de
     /// solaparse. Solo fotos (ImagenAnclada/Dibujo), nunca bandas.
     AnclaALinea { idx: usize, delta_pt: f32 },
+    /// Hueco vertical (v0.64, R39): espacio-antes objetivo
+    /// (efectivo, pt) del párrafo siguiente al hueco, para que el
+    /// hueco DOCX se acerque al hueco del PDF. Acotado por ronda
+    /// (`comparador_tope_hueco_pt`); nunca baja de 0,05 pt (el
+    /// escritor omite w:before=0 y mandaría el estilo).
+    Hueco {
+        idx: usize,
+        antes_pt: f32,
+        delta_pt: f32,
+    },
+    /// Hueco vertical, palanca del espaciador (v0.68, R50): el
+    /// exceso del hueco vive en el único espaciador intermedio y el
+    /// espacio-antes del siguiente ya está en el suelo (o el
+    /// siguiente es imagen): se reduce la altura del espaciador en
+    /// el delta medido, acotado por ronda y sin bajar de 1 pt.
+    HuecoEspaciador {
+        idx: usize,
+        alto_pt: f32,
+        delta_pt: f32,
+    },
+    /// Capa (v0.65, R41): un fondo grande (forma con relleno, foto o
+    /// dibujo rasterizado de figura) que en el PDF contiene texto
+    /// suelto y en el Word va delante (behindDoc=0) tapándolo pasa
+    /// detrás del texto (behindDoc=1). Un Dibujo no tiene campo
+    /// detras: se convierte en ImagenAnclada detrás, mismo medio y
+    /// misma caja.
+    CapaDetras { idx: usize, delta_pt: f32 },
+    /// Etiqueta de figura (v0.65, R42): un párrafo suelto de letra
+    /// pequeña que en el PDF vive dentro/sobre una figura (relación
+    /// pertenece-a medida con contención/IoU y confianza) se ata a
+    /// esa figura: sale del flujo y entra como cuadro de texto
+    /// anclado tras el bloque de la figura, en su posición relativa
+    /// medida (dx desde el margen, dy desde la figura).
+    EtiquetaFigura {
+        idx_parrafo: usize,
+        idx_figura: usize,
+        x_pt: f32,
+        y_pt: f32,
+        ancho_pt: f32,
+        alto_pt: f32,
+        delta_pt: f32,
+    },
 }
 
 impl Ajuste {
@@ -1570,6 +1792,10 @@ impl Ajuste {
             Ajuste::SangriaParrafo { delta_pt, .. } => *delta_pt,
             Ajuste::SangriaTabla { delta_pt, .. } => *delta_pt,
             Ajuste::AnclaALinea { delta_pt, .. } => *delta_pt,
+            Ajuste::Hueco { delta_pt, .. } => *delta_pt,
+            Ajuste::HuecoEspaciador { delta_pt, .. } => *delta_pt,
+            Ajuste::CapaDetras { delta_pt, .. } => *delta_pt,
+            Ajuste::EtiquetaFigura { delta_pt, .. } => *delta_pt,
         }
     }
 }
@@ -1732,6 +1958,21 @@ fn medir_anclas(
         return ajustes;
     }
     for (i, (idx, kind)) in sec.anclas.iter().enumerate() {
+        // (v0.72, R57) Hermanas de un racimo descompuesto: entre
+        // todas son la figura que antes era una imagen agrupada;
+        // solo la cabeza se mide, las demás no cuentan como
+        // elementos ni como sin correspondencia.
+        let es_hermana = matches!(
+            doc.bloques.get(*idx),
+            Some(Bloque::Forma { de_racimo: true, .. })
+        ) && *idx > 0
+            && matches!(
+                doc.bloques.get(idx - 1),
+                Some(Bloque::Forma { de_racimo: true, .. })
+            );
+        if es_hermana {
+            continue;
+        }
         let word = &geo.anclas[i];
         resumen.comparados_ancla += 1;
         if !word.relativo_pagina {
@@ -1742,7 +1983,7 @@ fn medir_anclas(
         let clase_ok = match kind {
             KindAncla::ImagenAnclada => clase_word == "imagen",
             KindAncla::Dibujo => clase_word == "dibujo",
-            KindAncla::Forma { .. } => clase_word == "forma",
+            KindAncla::Forma { .. } => clase_word == "forma" || clase_word == "racimo",
             KindAncla::CuadroTexto => clase_word == "cuadro",
         };
         if !clase_ok {
@@ -2433,11 +2674,18 @@ struct ElementoHueco {
     pagina_abajo: usize,
     /// Fragmento de texto para el informe ("[imagen]" si es imagen).
     texto: String,
+    /// Clase en el flujo (Texto/Imagen).
+    kind: KindFlujo,
+    /// Texto completo del párrafo (para emparejar con el bloque
+    /// del modelo al corregir el hueco, R39; vacío en imagen).
+    texto_completo: String,
 }
 
 /// Mide los huecos verticales entre elementos consecutivos del
-/// flujo y reporta las desviaciones (solo informe, sin Ajuste: la
-/// corrección pertenece a la reconstrucción). `hueco_docx =
+/// flujo, reporta las desviaciones y (v0.64, R39) devuelve el
+/// reacomodo del motor: mover el espacio-antes del elemento
+/// siguiente cuando es un párrafo de texto con correspondencia
+/// única en el modelo, acotado por ronda. `hueco_docx =
 /// A.despues + Σ(alturas de sintéticos) + B.antes`, donde un
 /// sintético aporta su antes + su línea + su después;
 /// `hueco_pdf = B.y_arriba − A.y_abajo` (texto: base ∓ 0.8/0.2×
@@ -2448,13 +2696,90 @@ struct ElementoHueco {
 /// del PDF es < −2 (otra columna o reordenado). Desviación si
 /// |docx − pdf| > TOL_HUECO_PT.
 fn medir_huecos(
+    doc: &DocumentoSalida,
     geo: &GeometriaWord,
     lineas: &[LineaPdf],
     indice: &HashMap<String, Vec<usize>>,
     candidatos: &[CandidatoPdf],
     resumen: &mut ResumenComparador,
     config: &Config,
-) {
+) -> Vec<Ajuste> {
+    // (v0.64, R39) Bloques párrafo del modelo por texto compacto:
+    // el reacomodo de un hueco solo toca el párrafo siguiente si
+    // su texto aparece UNA vez en el modelo (ambiguo = no tocar).
+    let mut parrafos_modelo: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, bloque) in doc.bloques.iter().enumerate() {
+        if let Bloque::Parrafo { corridas, capitular, .. } = bloque {
+            if capitular.is_some() {
+                continue;
+            }
+            let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+            let clave = compacto(&texto);
+            if clave.chars().count() >= 10 {
+                parrafos_modelo.entry(clave).or_default().push(idx);
+            }
+        }
+    }
+    let mut ajustes: Vec<Ajuste> = Vec::new();
+    // (v0.68, R50) Mapa espaciador del flujo → bloque Espaciador del
+    // modelo, por alineación de secuencias (orden + altura ±0,15 pt;
+    // el escritor redondea a twips). Las secuencias no siempre
+    // cuadran en cantidad (un espaciador junto a un cambio de
+    // sección puede no emitirse), así que se alinea por
+    // programación dinámica maximizando coincidencias en orden; un
+    // espaciador sin pareja queda fuera de la palanca.
+    let esp_modelo: Vec<(usize, f32)> = doc
+        .bloques
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| match b {
+            Bloque::Espaciador { alto_pt } => Some((i, *alto_pt)),
+            _ => None,
+        })
+        .collect();
+    let esp_flujo: Vec<(usize, f32)> = geo
+        .flujo
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.kind == KindFlujo::Espaciador)
+        .map(|(i, f)| (i, f.altura_linea_pt))
+        .collect();
+    let mapa_espaciador: HashMap<usize, usize> = {
+        let (n, m) = (esp_modelo.len(), esp_flujo.len());
+        // dp[i][j] = coincidencias máximas con modelo[i..] y flujo[j..].
+        let mut dp = vec![vec![0usize; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                let casa = (esp_modelo[i].1 - esp_flujo[j].1).abs() <= 0.15;
+                dp[i][j] = dp[i + 1][j]
+                    .max(dp[i][j + 1])
+                    .max(if casa { dp[i + 1][j + 1] + 1 } else { 0 });
+            }
+        }
+        let mut mapa = HashMap::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n && j < m {
+            let casa = (esp_modelo[i].1 - esp_flujo[j].1).abs() <= 0.15;
+            if casa && dp[i][j] == dp[i + 1][j + 1] + 1 {
+                mapa.insert(esp_flujo[j].0, esp_modelo[i].0);
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        mapa
+    };
+    if std::env::var_os("NWISH_DEBUG_HUECOS").is_some() {
+        eprintln!(
+            "ESPACIADORES modelo {} flujo {} emparejados {}",
+            esp_modelo.len(),
+            esp_flujo.len(),
+            mapa_espaciador.len()
+        );
+    }
     // Traza de diagnóstico (NWISH_DEBUG_HUECOS=1): cobertura por
     // regla de salto (cuántos pares se miden y por qué se saltan
     // los demás).
@@ -2486,6 +2811,8 @@ fn medir_huecos(
                     pagina_arriba: primera.pagina,
                     pagina_abajo: ultima.pagina,
                     texto: recortar(&f.texto),
+                    kind: KindFlujo::Texto,
+                    texto_completo: f.texto.clone(),
                 });
             }
             KindFlujo::Imagen => {
@@ -2529,6 +2856,8 @@ fn medir_huecos(
                     pagina_arriba: c.pagina,
                     pagina_abajo: c.pagina,
                     texto: "[imagen]".to_string(),
+                    kind: KindFlujo::Imagen,
+                    texto_completo: String::new(),
                 });
             }
             _ => {}
@@ -2579,6 +2908,7 @@ fn medir_huecos(
             hueco_docx += f.antes_pt + f.altura_linea_pt + f.despues_pt;
         }
         resumen.comparados_hueco += 1;
+        resumen.suma_desviacion_hueco_pt += (hueco_docx - hueco_pdf).abs();
         if (hueco_docx - hueco_pdf).abs() > TOL_HUECO_PT {
             resumen.desviaciones_hueco += 1;
             if resumen.huecos.len() < 50 {
@@ -2589,6 +2919,125 @@ fn medir_huecos(
                     hueco_pdf_pt: hueco_pdf,
                     pagina_pdf: a.pagina_abajo,
                 });
+            }
+            if traza {
+                let intermedios: Vec<String> = geo.flujo[a.idx_flujo + 1..b.idx_flujo]
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            "{:?}(antes {:.1} linea {:.1} despues {:.1})",
+                            f.kind, f.antes_pt, f.altura_linea_pt, f.despues_pt
+                        )
+                    })
+                    .collect();
+                eprintln!(
+                    "HUECO detalle: «{}» despues {:.1} + [{}] + «{}» antes {:.1} (kind {:?})",
+                    a.texto,
+                    geo.flujo[a.idx_flujo].despues_pt,
+                    intermedios.join(", "),
+                    b.texto,
+                    geo.flujo[b.idx_flujo].antes_pt,
+                    b.kind
+                );
+            }
+            // (v0.64, R39) Reacomodo: el motor mueve el
+            // espacio-antes efectivo del elemento siguiente en el
+            // delta medido, acotado por ronda. Solo párrafos de
+            // texto con correspondencia única en el modelo; las
+            // imágenes en línea no se tocan (su antes lo fija la
+            // reconstrucción y moverlo a ciegas ya regresó páginas
+            // en un experimento anterior: límite declarado).
+            let mut aplicado_antes = 0.0f32;
+            if b.kind == KindFlujo::Texto {
+                if let Some(idxs) = parrafos_modelo.get(&compacto(&b.texto_completo)) {
+                    if idxs.len() == 1 {
+                        let antes_efectivo = geo.flujo[b.idx_flujo].antes_pt;
+                        let delta = (hueco_pdf - hueco_docx).clamp(
+                            -config.comparador_tope_hueco_pt,
+                            config.comparador_tope_hueco_pt,
+                        );
+                        let objetivo = (antes_efectivo + delta).clamp(0.05, 288.0);
+                        if (objetivo - antes_efectivo).abs() > 0.5 {
+                            aplicado_antes = objetivo - antes_efectivo;
+                            ajustes.push(Ajuste::Hueco {
+                                idx: idxs[0],
+                                antes_pt: objetivo,
+                                delta_pt: aplicado_antes.abs(),
+                            });
+                        }
+                    }
+                }
+            }
+            // (v0.68, R50; v0.69, R53) Palanca del espaciador: si
+            // aún sobra o falta hueco tras la palanca del antes
+            // (exceso con el antes en el suelo, déficit con el
+            // siguiente imagen/tabla, o tope de ronda alcanzado) y
+            // entre A y B hay espaciadores con pareja en el modelo,
+            // la diferencia vive en ellos. R50 solo tocaba el caso
+            // de un espaciador y solo exceso; R53 reparte entre
+            // varios en proporción a su altura sobre el suelo de
+            // 1 pt (cada uno conserva su posición relativa: el
+            // reparto proporcional mueve cada ancla intermedia en
+            // la misma fracción, no a ciegas) y también crece ante
+            // un déficit. Total acotado por ronda, suelo 1 pt, y la
+            // guarda de convergencia revierte la ronda si la
+            // métrica empeora.
+            let exceso = (hueco_docx + aplicado_antes) - hueco_pdf;
+            if exceso.abs() > TOL_HUECO_PT {
+                let mut candidatos_esp: Vec<(usize, f32)> = Vec::new();
+                for i in a.idx_flujo + 1..b.idx_flujo {
+                    if geo.flujo[i].kind != KindFlujo::Espaciador {
+                        continue;
+                    }
+                    if let Some(&idx_modelo) = mapa_espaciador.get(&i) {
+                        if let Bloque::Espaciador { alto_pt } = &doc.bloques[idx_modelo] {
+                            if !ajustes.iter().any(|x| {
+                                matches!(x, Ajuste::HuecoEspaciador { idx, .. } if *idx == idx_modelo)
+                            }) {
+                                candidatos_esp.push((idx_modelo, *alto_pt));
+                            }
+                        }
+                    }
+                }
+                if !candidatos_esp.is_empty() {
+                    let total = exceso
+                        .abs()
+                        .min(config.comparador_tope_hueco_pt);
+                    // Peso: altura disponible sobre el suelo (para
+                    // reducir) o altura misma (para crecer).
+                    let pesos: Vec<f32> = candidatos_esp
+                        .iter()
+                        .map(|(_, alto)| {
+                            if exceso > 0.0 {
+                                (alto - 1.0).max(0.0)
+                            } else {
+                                alto.max(1.0)
+                            }
+                        })
+                        .collect();
+                    let suma_pesos: f32 = pesos.iter().sum();
+                    if suma_pesos > 0.0 {
+                        for ((idx_modelo, alto_pt), peso) in
+                            candidatos_esp.iter().zip(pesos.iter())
+                        {
+                            let mut delta = total * peso / suma_pesos;
+                            if exceso > 0.0 {
+                                delta = delta.min(alto_pt - 1.0);
+                            }
+                            if delta > 0.5 {
+                                ajustes.push(Ajuste::HuecoEspaciador {
+                                    idx: *idx_modelo,
+                                    alto_pt: if exceso > 0.0 {
+                                        alto_pt - delta
+                                    } else {
+                                        alto_pt + delta
+                                    },
+                                    delta_pt: delta,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2612,6 +3061,7 @@ fn medir_huecos(
             );
         }
     }
+    ajustes
 }
 
 /// Contención (v0.61, R22): relaciones entre elementos que la
@@ -2724,13 +3174,68 @@ fn medir_contencion(
         // cuadros anclados a su párrafo portador sobre el dibujo
         // rasterizado, y VERA las contaba como texto fuera de su
         // forma porque solo casaba anclas relativas a página.
+        // (v0.65, R41) El panel también está representado si un
+        // cuadro/forma anclado a párrafo tiene su mismo tamaño
+        // (IoU de tamaños ≥0,5), su relleno sólido es del color del
+        // panel y su texto comparte ≥50 % de palabras con el texto
+        // del panel: es el mismo panel, aunque el texto dentro no
+        // sea idéntico carácter a carácter (orden de lectura del
+        // cuadro frente a líneas del PDF). Sin esto VERA contaba
+        // como «texto fuera» paneles que sí van en su cuadro.
+        let palabras_panel: std::collections::HashSet<String> = dentro
+            .iter()
+            .flat_map(|l| l.texto.split_whitespace().map(|w| w.to_lowercase()))
+            .collect();
         let en_forma = geo.anclas.iter().any(|a| {
             if a.clase() != "forma" && a.clase() != "cuadro" {
                 return false;
             }
             let t = compacto(&a.texto);
-            !t.is_empty() && (t.contains(&texto_panel) || texto_panel.contains(&t))
+            if !t.is_empty() && (t.contains(&texto_panel) || texto_panel.contains(&t)) {
+                return true;
+            }
+            if !a.relleno_solido || a.texto.trim().is_empty() {
+                return false;
+            }
+            let iou_tam = Rect::new(0.0, 0.0, a.ancho_pt, a.alto_pt)
+                .iou(&Rect::new(0.0, 0.0, r.ancho, r.alto));
+            if iou_tam < 0.5 {
+                return false;
+            }
+            if let Some(c) = r.color {
+                if a.color_relleno != Some(c) {
+                    return false;
+                }
+            }
+            let palabras_ancla: std::collections::HashSet<String> = a
+                .texto
+                .split_whitespace()
+                .map(|w| w.to_lowercase())
+                .collect();
+            let menor = palabras_panel.len().min(palabras_ancla.len());
+            menor >= 2
+                && palabras_panel.intersection(&palabras_ancla).count() as f32
+                    >= 0.5 * menor as f32
         });
+        if std::env::var_os("NWISH_DEBUG_CONTENCION").is_some()
+            && suelto
+            && !en_forma
+            && !es_titulo
+            && r.alto <= 120.0
+        {
+            eprintln!(
+                "[contencion] panel p.{} x{:.0} y{:.0} {:.0}x{:.0} color {:?} lineas {} ancla {:?} texto {:?}",
+                r.pagina,
+                r.x,
+                r.y,
+                r.ancho,
+                r.alto,
+                r.color,
+                dentro.len(),
+                ancla.map(|a| a.clase()),
+                etiqueta
+            );
+        }
         match ancla {
             Some(a) if a.clase() == "forma" || a.clase() == "cuadro" => {
                 if !a.detras && suelto && !en_forma {
@@ -2841,9 +3346,13 @@ fn medir_ajustes(
     resumen.desviacion_escritor = 0;
     resumen.comparados_hueco = 0;
     resumen.desviaciones_hueco = 0;
+    resumen.suma_desviacion_hueco_pt = 0.0;
     resumen.huecos.clear();
     resumen.desviaciones_contencion = 0;
     resumen.contencion.clear();
+    resumen.desviaciones_capa = 0;
+    resumen.etiquetas_sueltas = 0;
+    resumen.contradicciones_grafo = 0;
     let sec = secuencias_modelo(doc);
     let mut ajustes: Vec<Ajuste> = Vec::new();
     ajustes.extend(medir_anclas(doc, geo, &sec, candidatos, lineas, resumen, config));
@@ -2852,15 +3361,532 @@ fn medir_ajustes(
     ajustes.extend(medir_parrafos(doc, geo, &sec, lineas, indice, resumen, config));
     ajustes.extend(medir_tablas(doc, geo, &sec, resumen, config));
     medir_inlines(doc, geo, &sec, resumen, config);
-    // (v0.58) Huecos verticales: solo informe, sin ajuste.
-    medir_huecos(geo, lineas, indice, candidatos, resumen, config);
-    // (v0.61, R22) Contención: solo informe, sin ajuste.
+    // (v0.58) Huecos verticales; (v0.64, R39) con reacomodo.
+    ajustes.extend(medir_huecos(doc, geo, lineas, indice, candidatos, resumen, config));
+    // (v0.61, R22) Contención de paneles: informe (con la mejora
+    // IoU de v0.65 para paneles representados como cuadro).
     medir_contencion(geo, lineas, candidatos, resumen, config);
+    // (v0.65, R41/R42) Capas y pertenencia: VERA mide la relación
+    // con el grafo y el motor la corrige en esta ronda.
+    ajustes.extend(medir_capas_etiquetas(doc, geo, lineas, candidatos, resumen));
+    ajustes
+}
+
+/// ¿El texto parece pie de figura/tabla? No es etiqueta: el pie va
+/// en el flujo tras su figura, no atado sobre ella.
+fn es_texto_pie(texto: &str) -> bool {
+    let t = texto.trim().to_lowercase();
+    for prefijo in ["figure", "fig.", "fig ", "table", "tabla", "cuadro"] {
+        if let Some(resto) = t.strip_prefix(prefijo) {
+            let resto = resto.trim_start();
+            if resto.chars().next().map(|c| c.is_ascii_digit() || c == 's').unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Capas y pertenencia (v0.65, R41/R42): la medición de relaciones.
+///
+/// Qué pasa: un fondo grande (panel con relleno, foto o dibujo
+/// rasterizado de una figura) va delante del texto que en el PDF
+/// vive dentro/sobre él y lo tapa al repaginar; y las etiquetas de
+/// una figura quedan como párrafos sueltos que la repaginación
+/// separa de su gráfico. Por qué pasaba: VERA comparaba elementos
+/// sueltos y la contención era solo informe; nadie medía la
+/// relación contiene/detrás/pertenece ni la corregía.
+///
+/// Cómo se mide ahora (matemática propia en `relaciones.rs`): grafo
+/// con nodos candidato/línea/bloque y aristas contiene (centro de la
+/// línea dentro de la caja, contención), detrás-de (fondo propuesto
+/// detrás del texto contenido), pertenece-a (etiqueta → figura, con
+/// confianza logística sobre contención y distancia a la caja) y
+/// después-de (orden de documento). Si el grafo se contradice en un
+/// nodo (pertenencia doble, ciclo de capas), ese nodo no se corrige.
+///
+/// Correcciones (dentro de las 3 rondas, con guarda de convergencia):
+/// - R41: fondo grande delante con texto dentro en el PDF pasa
+///   detrás (behindDoc=1). Guardas: forma solo rectángulo con
+///   relleno y sin texto dentro (≥120×40); foto/dibujo ≥150×80 con
+///   candidato del mismo tamaño y ≥2 líneas dentro; no si un panel
+///   detrás con relleno de tamaño parecido lo cubre (el dibujo va
+///   sobre su tarjeta y detrás quedaría tapado por ella).
+/// - R42: etiqueta suelta (letra ≤9 pt, 1–6 palabras, párrafo
+///   Normal único con ese texto exacto, no pie) cuyo centro cae en
+///   la caja de una figura o su perímetro (ampliada 28×36 pt: las
+///   etiquetas viven alrededor y la leyenda debajo) se ata a la
+///   figura como cuadro anclado tras su bloque, en su posición
+///   relativa medida. Confianza ≥0,6 y figura del modelo sin
+///   ambigüedad de tamaño (o la claramente más cercana).
+///   (v0.67, R48) El bloque figura también puede ser Forma o
+///   CuadroTexto, y entre bloques del mismo tamaño se acepta el
+///   único adyacente al párrafo etiqueta (±2 bloques).
+fn medir_capas_etiquetas(
+    doc: &DocumentoSalida,
+    geo: &GeometriaWord,
+    lineas: &[LineaPdf],
+    candidatos: &[CandidatoPdf],
+    resumen: &mut ResumenComparador,
+) -> Vec<Ajuste> {
+    let mut grafo = GrafoRelaciones::new();
+    let nodo_candidato: Vec<usize> = candidatos.iter().map(|_| grafo.nodo()).collect();
+    let nodo_linea: Vec<usize> = lineas.iter().map(|_| grafo.nodo()).collect();
+    let nodo_bloque: Vec<usize> = doc.bloques.iter().map(|_| grafo.nodo()).collect();
+    // Contiene: línea dentro de candidato grande (figura/panel).
+    for (ci, c) in candidatos.iter().enumerate() {
+        if c.ancho < 80.0 || c.alto < 40.0 {
+            continue;
+        }
+        let caja = Rect::new(c.x, c.y, c.ancho, c.alto);
+        for (li, l) in lineas.iter().enumerate() {
+            if l.pagina != c.pagina {
+                continue;
+            }
+            let centro = ((l.x + l.x1) / 2.0, l.y - l.tamano * 0.4);
+            if caja.contiene_punto(centro.0, centro.1, 0.0) {
+                let rect_linea = Rect::new(l.x, l.y - l.tamano, (l.x1 - l.x).max(1.0), l.tamano);
+                grafo.relacion(
+                    nodo_candidato[ci],
+                    nodo_linea[li],
+                    Relacion::Contiene,
+                    confianza_correspondencia(caja.contencion(&rect_linea), 0.0),
+                );
+            }
+        }
+    }
+    // Paneles detrás con relleno (guarda R41: no tapar el dibujo
+    // que va sobre su tarjeta).
+    let paneles_detras: Vec<(usize, f32, f32)> = doc
+        .bloques
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| match b {
+            Bloque::Forma {
+                anclado: true,
+                detras: true,
+                color_relleno: Some(_),
+                ancho_pt,
+                alto_pt,
+                ..
+            } => Some((i, *ancho_pt, *alto_pt)),
+            _ => None,
+        })
+        .collect();
+    let cubierto_por_panel = |idx: usize, ancho: f32, alto: f32| -> bool {
+        paneles_detras.iter().any(|(pi, pw, ph)| {
+            (*pi as i64 - idx as i64).abs() <= 5 && *pw >= ancho * 0.8 && *ph >= alto * 0.8
+        })
+    };
+    // Líneas dentro de un candidato del mismo tamaño que el bloque.
+    let lineas_dentro = |kind: KindPdf, ancho: f32, alto: f32| -> usize {
+        candidatos
+            .iter()
+            .filter(|c| {
+                c.kind == kind && (c.ancho - ancho).abs() <= 4.0 && (c.alto - alto).abs() <= 4.0
+            })
+            .map(|c| {
+                let caja = Rect::new(c.x, c.y, c.ancho, c.alto);
+                lineas
+                    .iter()
+                    .filter(|l| {
+                        l.pagina == c.pagina
+                            && caja.contiene_punto((l.x + l.x1) / 2.0, l.y - l.tamano * 0.4, 0.0)
+                    })
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let mut ajustes: Vec<Ajuste> = Vec::new();
+    // --- R41: fondos grandes delante ---
+    for (idx, b) in doc.bloques.iter().enumerate() {
+        let es_capa = match b {
+            Bloque::Forma {
+                forma: crate::pdf_entrada::FormaNativa::Rectangulo,
+                anclado: true,
+                detras: false,
+                color_relleno: Some(_),
+                ancho_pt,
+                alto_pt,
+                texto_dentro,
+                ..
+            } => *ancho_pt >= 120.0 && *alto_pt >= 40.0 && texto_dentro.is_empty(),
+            Bloque::ImagenAnclada {
+                detras: false,
+                ancho_pt,
+                alto_pt,
+                ..
+            } => {
+                *ancho_pt >= 150.0
+                    && *alto_pt >= 80.0
+                    && !cubierto_por_panel(idx, *ancho_pt, *alto_pt)
+                    && lineas_dentro(KindPdf::Imagen, *ancho_pt, *alto_pt) >= 2
+            }
+            Bloque::Dibujo {
+                anclado: true,
+                ancho_pt,
+                alto_pt,
+                ..
+            } => {
+                *ancho_pt >= 150.0
+                    && *alto_pt >= 80.0
+                    && !cubierto_por_panel(idx, *ancho_pt, *alto_pt)
+                    && lineas_dentro(KindPdf::Dibujo, *ancho_pt, *alto_pt) >= 2
+            }
+            // (v0.72, R57) Forma libre grande anclada con texto
+            // dentro: es una racha de un racimo descompuesto (o un
+            // dibujo libre grande) y, como la imagen agrupada que
+            // sustituye, va detrás del texto que vive sobre ella;
+            // delante, sus subcaminos rellenos taparían los
+            // rótulos. Sin exigir relleno: todas las hermanas del
+            // racimo comparten caja y deben pasar detrás juntas
+            // para conservar el orden de capas frente al texto.
+            Bloque::Forma {
+                forma: crate::pdf_entrada::FormaNativa::Libre,
+                anclado: true,
+                detras: false,
+                ancho_pt,
+                alto_pt,
+                texto_dentro,
+                de_racimo,
+                ..
+            } => {
+                // Solo la cabeza del racimo pide el ajuste; al
+                // aplicarlo pasan detrás todas las hermanas.
+                let es_hermana = *de_racimo
+                    && idx > 0
+                    && matches!(
+                        doc.bloques.get(idx - 1),
+                        Some(Bloque::Forma { de_racimo: true, .. })
+                    );
+                !es_hermana
+                    && *ancho_pt >= 150.0
+                    && *alto_pt >= 80.0
+                    && texto_dentro.is_empty()
+                    && !cubierto_por_panel(idx, *ancho_pt, *alto_pt)
+                    && lineas_dentro(KindPdf::Dibujo, *ancho_pt, *alto_pt) >= 2
+            }
+            _ => false,
+        };
+        if es_capa {
+            ajustes.push(Ajuste::CapaDetras {
+                idx,
+                delta_pt: 10.0,
+            });
+        }
+    }
+    resumen.desviaciones_capa = ajustes.len();
+    // --- R42: etiquetas sueltas de figura ---
+    // Párrafos del modelo que podrían ser etiqueta: texto exacto único.
+    let mut parrafos_etiqueta: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, b) in doc.bloques.iter().enumerate() {
+        if let Bloque::Parrafo {
+            corridas,
+            estilo: Estilo::Normal,
+            lista: None,
+            ..
+        } = b
+        {
+            let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+            let palabras = texto.split_whitespace().count();
+            if (1..=6).contains(&palabras) && texto.trim().len() >= 3 && !es_texto_pie(&texto) {
+                parrafos_etiqueta.entry(compacto(&texto)).or_default().push(idx);
+            }
+        }
+    }
+    // Texto ya atado en cuadros/formas: igualdad exacta, o cuadro
+    // corto (≤8 palabras) que contiene la etiqueta. Un cuadro largo
+    // que menciona la palabra en otro contexto (la lista de tipos
+    // de otra figura) no significa que esta etiqueta esté atada.
+    let texto_en_anclas: Vec<String> = geo
+        .anclas
+        .iter()
+        .filter(|a| {
+            !a.texto.trim().is_empty() && a.texto.split_whitespace().count() <= 8
+        })
+        .map(|a| compacto(&a.texto))
+        .collect();
+    let mut etiquetas: Vec<Ajuste> = Vec::new();
+    let mut etiquetas_ambiguas = 0usize;
+    let mut parrafos_reclamados: std::collections::HashSet<usize> = Default::default();
+    for (li, l) in lineas.iter().enumerate() {
+        if l.tamano > 9.0 || es_texto_pie(&l.texto) {
+            continue;
+        }
+        let palabras = l.texto.split_whitespace().count();
+        if !(1..=6).contains(&palabras) || l.texto.trim().len() < 3 {
+            continue;
+        }
+        let clave = compacto(&l.texto);
+        let Some(idxs) = parrafos_etiqueta.get(&clave) else {
+            continue;
+        };
+        let debug_rel = std::env::var_os("NWISH_DEBUG_RELACIONES").is_some();
+        if debug_rel {
+            eprintln!(
+                "[relaciones] etiqueta candidata {:?} p.{} tam {:.1} parrafos {}",
+                l.texto,
+                l.pagina,
+                l.tamano,
+                idxs.len()
+            );
+        }
+        if idxs.len() != 1 || parrafos_reclamados.contains(&idxs[0]) {
+            continue;
+        }
+        if texto_en_anclas.iter().any(|t| t.contains(&clave)) {
+            continue; // ya vive en un cuadro/forma: atada
+        }
+        let idx_parrafo = idxs[0];
+        let centro = ((l.x + l.x1) / 2.0, l.y - l.tamano * 0.4);
+        let rect_linea = Rect::new(l.x, l.y - l.tamano, (l.x1 - l.x).max(1.0), l.tamano);
+        // Figuras candidatas que contienen la etiqueta (o su perímetro).
+        let mut figuras: Vec<(f32, usize, f32)> = Vec::new(); // (confianza, candidato, dist. a la caja)
+        for (ci, c) in candidatos.iter().enumerate() {
+            if c.kind == KindPdf::Relleno || c.pagina != l.pagina || c.ancho < 80.0 || c.alto < 40.0 {
+                continue;
+            }
+            let caja = Rect::new(c.x, c.y, c.ancho, c.alto);
+            if !caja.ampliado(28.0, 36.0).contiene_punto(centro.0, centro.1, 0.0) {
+                continue;
+            }
+            let solape = caja.ampliado(28.0, 36.0).contencion(&rect_linea);
+            let dist_fuera = if caja.contiene_punto(centro.0, centro.1, 0.0) {
+                0.0
+            } else {
+                let dx = (caja.x - centro.0).max(centro.0 - caja.x1()).max(0.0);
+                let dy = (caja.y - centro.1).max(centro.1 - caja.y1()).max(0.0);
+                (dx * dx + dy * dy).sqrt()
+            };
+            let conf = confianza_correspondencia(solape, dist_fuera * 2.0);
+            if conf >= 0.6 {
+                figuras.push((conf, ci, dist_fuera));
+            }
+        }
+        if std::env::var_os("NWISH_DEBUG_RELACIONES").is_some() && !figuras.is_empty() {
+            eprintln!(
+                "[relaciones]   {:?} figuras: {:?}",
+                l.texto,
+                figuras
+                    .iter()
+                    .map(|(conf, ci, _)| {
+                        let c = &candidatos[*ci];
+                        format!("{:?} {:.0}x{:.0}@({:.0},{:.0}) conf {:.2}", c.kind, c.ancho, c.alto, c.x, c.y, conf)
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        if figuras.is_empty() {
+            continue;
+        }
+        // Elección de figura (v0.65): la etiqueta pertenece a la
+        // figura más específica que la contiene. Si una figura está
+        // dentro de otra (imagen dentro del dibujo de la figura
+        // completa), no hay contradicción: manda la pequeña. Si la
+        // etiqueta está entre dos figuras (rótulo de la fila de
+        // abajo, pegado al borde inferior de la de arriba), manda
+        // la de abajo. Solo es ambigua si dos figuras parecidas la
+        // reclaman a la misma distancia sin contenerse.
+        figuras.sort_by(|a, b| {
+            a.2.partial_cmp(&b.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    let area = |ci: usize| candidatos[ci].ancho * candidatos[ci].alto;
+                    area(a.1).partial_cmp(&area(b.1)).unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        let mut elegida = 0usize;
+        let mut ambigua = false;
+        if figuras.len() > 1 {
+            let (c0, c1) = (&candidatos[figuras[0].1], &candidatos[figuras[1].1]);
+            let caja0 = Rect::new(c0.x, c0.y, c0.ancho, c0.alto);
+            let caja1 = Rect::new(c1.x, c1.y, c1.ancho, c1.alto);
+            let anidada = caja0.contencion(&caja1) >= 0.8;
+            let area_ratio = (c0.ancho * c0.alto).max(c1.ancho * c1.alto)
+                / (c0.ancho * c0.alto).min(c1.ancho * c1.alto).max(1.0);
+            if !anidada && (figuras[0].2 - figuras[1].2).abs() < 4.0 && area_ratio < 2.0 {
+                // ¿Una está debajo de la etiqueta y la otra encima?
+                let debajo = |c: &CandidatoPdf| c.y >= l.y - 2.0;
+                let encima = |c: &CandidatoPdf| c.y + c.alto <= l.y - l.tamano + 2.0;
+                if debajo(c1) && encima(c0) {
+                    elegida = 1;
+                } else if !(debajo(c0) && encima(c1)) {
+                    ambigua = true;
+                }
+            }
+        }
+        grafo.relacion(
+            nodo_linea[li],
+            nodo_candidato[figuras[elegida].1],
+            Relacion::PerteneceA,
+            figuras[elegida].0,
+        );
+        if ambigua {
+            // Pertenencia ambigua: se registra la segunda y el grafo
+            // lo marca contradicción; no se ata.
+            let otra = 1 - elegida;
+            grafo.relacion(
+                nodo_linea[li],
+                nodo_candidato[figuras[otra].1],
+                Relacion::PerteneceA,
+                figuras[otra].0,
+            );
+            etiquetas_ambiguas += 1;
+            continue;
+        }
+        let figuras = vec![figuras[elegida]];
+        let cand = &candidatos[figuras[0].1];
+        // Bloque de la figura en el modelo, por tamaño.
+        // (v0.67, R48) Qué pasa: la lista de tipos era anterior a
+        // las formas nativas — una figura que ya es Forma (marco
+        // prstGeom) o CuadroTexto no se encontraba, el `continue`
+        // era silencioso y la etiqueta quedaba suelta aunque la
+        // figura estuviera en el modelo con su mismo tamaño.
+        let mut bloques_figura: Vec<usize> = doc
+            .bloques
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let (ancho, alto) = match b {
+                    Bloque::Dibujo {
+                        ancho_pt, alto_pt, ..
+                    }
+                    | Bloque::ImagenAnclada {
+                        ancho_pt, alto_pt, ..
+                    }
+                    | Bloque::Imagen {
+                        ancho_pt, alto_pt, ..
+                    }
+                    | Bloque::Forma {
+                        ancho_pt, alto_pt, ..
+                    }
+                    | Bloque::CuadroTexto {
+                        ancho_pt, alto_pt, ..
+                    } => (*ancho_pt, *alto_pt),
+                    _ => return None,
+                };
+                if (ancho - cand.ancho).abs() <= 4.0 && (alto - cand.alto).abs() <= 4.0 {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if bloques_figura.is_empty() {
+            continue;
+        }
+        // (v0.72, R57) Hermanas de un racimo descompuesto: solo la
+        // cabeza es la figura; las demás comparten su caja y no
+        // son figuras rivales del mismo tamaño (sin esto, la
+        // guarda de ambigüedad se abstenía siempre y la etiqueta
+        // quedaba suelta aunque su figura estuviera al lado).
+        bloques_figura.retain(|i| {
+            !(matches!(
+                doc.bloques.get(*i),
+                Some(Bloque::Forma { de_racimo: true, .. })
+            ) && *i > 0
+                && matches!(
+                    doc.bloques.get(i - 1),
+                    Some(Bloque::Forma { de_racimo: true, .. })
+                ))
+        });
+        bloques_figura.sort_by_key(|i| (*i as i64 - idx_parrafo as i64).abs());
+        if debug_rel {
+            eprintln!(
+                "[relaciones]   {:?} parrafo {} bloques_figura {:?}",
+                l.texto, idx_parrafo, bloques_figura
+            );
+        }
+        if bloques_figura.len() > 1 {
+            let d0 = (bloques_figura[0] as i64 - idx_parrafo as i64).abs();
+            let d1 = (bloques_figura[1] as i64 - idx_parrafo as i64).abs();
+            if d1 < d0 * 2 + 10 {
+                // (v0.67, R48) Qué pasa: entre filas idénticas
+                // (figuras del mismo tamaño repetidas) la guarda
+                // se abstenía siempre, aunque una de ellas fuera
+                // la inmediatamente adyacente al párrafo etiqueta
+                // en el modelo — la reconstrucción deja la figura
+                // y su etiqueta vecinas, y esa adyacencia es la
+                // pertenencia. Se acepta solo si el candidato
+                // MÁS CERCANO es único y cae a ±2 bloques del
+                // párrafo (las filas repetidas dejan la figura
+                // propia a 1 bloque y la vecina a 2: contar
+                // «adyacentes» sin desempatar por cercanía se
+                // abstenía igual); si el más cercano empata o
+                // queda lejos, se mantiene la abstención.
+                let adyacentes: Vec<usize> = if d0 <= 2 {
+                    bloques_figura
+                        .iter()
+                        .copied()
+                        .filter(|i| (*i as i64 - idx_parrafo as i64).abs() == d0)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if adyacentes.len() == 1 {
+                    bloques_figura = adyacentes;
+                } else {
+                    etiquetas_ambiguas += 1;
+                    continue; // ambigua: dos figuras del mismo tamaño cerca
+                }
+            }
+        }
+        let idx_figura = bloques_figura[0];
+        if idx_figura == idx_parrafo {
+            continue;
+        }
+        let es_imagen_linea = matches!(doc.bloques[idx_figura], Bloque::Imagen { .. });
+        let y_pt = if es_imagen_linea {
+            // El portador del cuadro va tras el párrafo de la imagen
+            // en línea (que ocupa su alto en el flujo): dy negativo
+            // sube la etiqueta sobre la figura.
+            (l.y - l.tamano) - (cand.y + cand.alto)
+        } else {
+            (l.y - l.tamano) - cand.y
+        };
+        grafo.relacion(
+            nodo_bloque[idx_parrafo],
+            nodo_bloque[idx_figura],
+            Relacion::DespuesDe,
+            figuras[0].0,
+        );
+        parrafos_reclamados.insert(idx_parrafo);
+        etiquetas.push(Ajuste::EtiquetaFigura {
+            idx_parrafo,
+            idx_figura,
+            x_pt: l.x - doc.margenes.3 - 2.0,
+            y_pt: y_pt.clamp(-600.0, 600.0),
+            ancho_pt: (l.x1 - l.x).max(10.0) + 6.0,
+            alto_pt: l.tamano * 1.4,
+            delta_pt: 10.0,
+        });
+    }
+    resumen.etiquetas_sueltas = etiquetas.len() + etiquetas_ambiguas;
+    // Contradicciones: no corregir nodos en contradicción. La
+    // pertenencia doble ya se descartó arriba; esto cubre ciclos.
+    let contra = grafo.contradicciones();
+    resumen.contradicciones_grafo = contra.len();
+    if !contra.is_empty() {
+        let mal = grafo.nodos_en_contradiccion();
+        ajustes.retain(|a| match a {
+            Ajuste::CapaDetras { idx, .. } => !mal[nodo_bloque[*idx]],
+            _ => true,
+        });
+        resumen.desviaciones_capa = ajustes.len();
+    }
+    ajustes.extend(etiquetas);
     ajustes
 }
 
 /// Aplica los ajustes al modelo (y cuenta lo ajustado).
 fn aplicar_ajustes(doc: &mut DocumentoSalida, ajustes: Vec<Ajuste>, resumen: &mut ResumenComparador) {
+    // (v0.65, R42) Las etiquetas mueven bloques (salen del flujo y
+    // entran tras su figura): se aplican al final, de mayor a menor
+    // índice de párrafo, para no invalidar los índices del resto.
+    let (etiquetas, ajustes): (Vec<Ajuste>, Vec<Ajuste>) = ajustes
+        .into_iter()
+        .partition(|a| matches!(a, Ajuste::EtiquetaFigura { .. }));
     for a in ajustes {
         let delta = a.delta_pt();
         match a {
@@ -2955,6 +3981,94 @@ fn aplicar_ajustes(doc: &mut DocumentoSalida, ajustes: Vec<Ajuste>, resumen: &mu
                     resumen.desplazamiento_max_pt = resumen.desplazamiento_max_pt.max(delta);
                 }
             }
+            Ajuste::Hueco { idx, antes_pt, .. } => {
+                if let Bloque::Parrafo {
+                    espacio_antes_pt, ..
+                } = &mut doc.bloques[idx]
+                {
+                    if antes_pt.is_finite() && (0.05..=288.0).contains(&antes_pt) {
+                        *espacio_antes_pt = antes_pt;
+                        resumen.ajustados_hueco += 1;
+                        resumen.desplazamiento_total_pt += delta;
+                        resumen.desplazamiento_max_pt =
+                            resumen.desplazamiento_max_pt.max(delta);
+                    }
+                }
+            }
+            Ajuste::HuecoEspaciador { idx, alto_pt, .. } => {
+                // (v0.68, R50) Reducir la altura del espaciador
+                // intermedio en el exceso medido.
+                if let Bloque::Espaciador { alto_pt: alto } = &mut doc.bloques[idx] {
+                    if alto_pt.is_finite() && (1.0..=2000.0).contains(&alto_pt) {
+                        *alto = alto_pt;
+                        resumen.ajustados_hueco += 1;
+                        resumen.desplazamiento_total_pt += delta;
+                        resumen.desplazamiento_max_pt =
+                            resumen.desplazamiento_max_pt.max(delta);
+                    }
+                }
+            }
+            Ajuste::CapaDetras { idx, .. } => {
+                // (v0.65, R41) El fondo pasa detrás del texto. Un
+                // Dibujo no tiene campo detras: se convierte en
+                // ImagenAnclada detrás, mismo medio y misma caja
+                // (el escritor la emite behindDoc=1).
+                match &mut doc.bloques[idx] {
+                    Bloque::Forma {
+                        detras, de_racimo, ..
+                    } => {
+                        *detras = true;
+                        resumen.ajustados_capa += 1;
+                        // (v0.72, R57) Las hermanas del racimo
+                        // pasan detrás juntas: el ajuste se pidió
+                        // una vez por figura, no por racha.
+                        if *de_racimo {
+                            let mut k = idx + 1;
+                            while let Some(Bloque::Forma {
+                                detras,
+                                de_racimo: true,
+                                ..
+                            }) = doc.bloques.get_mut(k)
+                            {
+                                *detras = true;
+                                k += 1;
+                            }
+                        }
+                    }
+                    Bloque::ImagenAnclada { detras, .. } => {
+                        *detras = true;
+                        resumen.ajustados_capa += 1;
+                    }
+                    Bloque::Dibujo {
+                        medio,
+                        x_pt,
+                        y_pt,
+                        ancho_pt,
+                        alto_pt,
+                        ancla_parrafo,
+                        ..
+                    } => {
+                        let (medio, x_pt, y_pt, ancho_pt, alto_pt, ancla_parrafo) =
+                            (*medio, *x_pt, *y_pt, *ancho_pt, *alto_pt, *ancla_parrafo);
+                        doc.bloques[idx] = Bloque::ImagenAnclada {
+                            medio,
+                            x_pt,
+                            y_pt,
+                            ancho_pt,
+                            alto_pt,
+                            descripcion: None,
+                            detras: true,
+                            ancla_parrafo,
+                            keep_next: false,
+                        };
+                        resumen.ajustados_capa += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Ajuste::EtiquetaFigura { .. } => {
+                unreachable!("las etiquetas se aplican al final")
+            }
             Ajuste::AnclaALinea { idx, .. } => {
                 // (v0.43, punto 3) Degradar un ancla a flujo en línea:
                 // la foto deja de estar anclada en su posición medida
@@ -2999,16 +4113,112 @@ fn aplicar_ajustes(doc: &mut DocumentoSalida, ajustes: Vec<Ajuste>, resumen: &mu
             }
         }
     }
+    // (v0.65, R42) Atar etiquetas a su figura.
+    let mut etiquetas = etiquetas;
+    etiquetas.sort_by_key(|a| match a {
+        Ajuste::EtiquetaFigura { idx_parrafo, .. } => std::cmp::Reverse(*idx_parrafo),
+        _ => std::cmp::Reverse(0),
+    });
+    for a in etiquetas {
+        if let Ajuste::EtiquetaFigura {
+            idx_parrafo,
+            idx_figura,
+            x_pt,
+            y_pt,
+            ancho_pt,
+            alto_pt,
+            ..
+        } = a
+        {
+            if idx_parrafo >= doc.bloques.len() || idx_figura >= doc.bloques.len() {
+                continue;
+            }
+            let bloque = doc.bloques.remove(idx_parrafo);
+            let (corridas, estilo, centrado) = match bloque {
+                Bloque::Parrafo {
+                    corridas,
+                    estilo,
+                    centrado,
+                    ..
+                } => (corridas, estilo, centrado),
+                otro => {
+                    doc.bloques.insert(idx_parrafo, otro);
+                    continue;
+                }
+            };
+            let cuadro = Bloque::CuadroTexto {
+                x_pt,
+                y_pt,
+                ancho_pt,
+                alto_pt,
+                parrafos: vec![ParrafoTexto {
+                    corridas,
+                    estilo,
+                    lista: None,
+                    centrado,
+                }],
+                borde: None,
+                relleno: None,
+                sobre_foto: true,
+                rotacion_grados: 0.0,
+                ancla_parrafo: true,
+                anclado: true,
+                espacio_antes_pt: 0.0,
+            };
+            let destino = if idx_parrafo < idx_figura {
+                idx_figura
+            } else {
+                idx_figura + 1
+            }
+            .min(doc.bloques.len());
+            doc.bloques.insert(destino, cuadro);
+            resumen.ajustados_etiqueta += 1;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
 // Orquestación
 // ---------------------------------------------------------------------
 
-/// Tercer paso de la conversión: escribe el borrador, lo relee, mide
-/// los ajustes contra el PDF y los aplica al modelo; vuelve a medir
-/// (máximo 2 pasadas). Si algo falla, restaura el borrador original
-/// y lo dice en el resumen: la conversión sigue con el borrador.
+/// Métrica total de desviación de una medición (v0.64, R38):
+/// suma de |hueco DOCX − hueco PDF| + 20 pt por desviación de
+/// contención + suma de deltas de los ajustes pendientes. Menor
+/// es mejor; es la vara de la guarda de convergencia.
+fn metrica_desviacion(resumen: &ResumenComparador, ajustes: &[Ajuste]) -> f32 {
+    resumen.suma_desviacion_hueco_pt
+        + 20.0 * resumen.desviaciones_contencion as f32
+        + 20.0 * (resumen.desviaciones_capa + resumen.etiquetas_sueltas) as f32
+        + ajustes.iter().map(|a| a.delta_pt()).sum::<f32>()
+}
+
+/// Escribe el borrador y relee su geometría declarada.
+fn borrador_y_geometria(
+    doc: &DocumentoSalida,
+) -> Result<GeometriaWord, String> {
+    let borrador = crate::docx_salida::escribir_docx(doc)
+        .map_err(|e| format!("no se pudo escribir el borrador: {}", e))?;
+    // El borrador sanea los mismos caracteres que el final: se
+    // vacía el contador para que el reporte solo cuente los del
+    // .docx entregado.
+    let _ = crate::docx_salida::tomar_caracteres_saneados();
+    leer_geometria_docx(&borrador)
+        .map_err(|e| format!("no se pudo releer el borrador: {}", e))
+}
+
+/// Tercer paso de la conversión (v0.64, R38; orden del usuario
+/// 2026-12-12): 3 comprobaciones VERA por conversión. Ronda 1:
+/// VERA analiza el borrador y el motor reacomoda según el
+/// análisis. Ronda 2: VERA analiza el documento reacomodado y el
+/// motor corrige. Ronda 3: análisis final y último ajuste del
+/// motor; después se escribe el .docx. Guarda de convergencia:
+/// si la medición tras una ronda empeora (métrica mayor que la
+/// ronda anterior en más de 1 pt), esa ronda se revierte y se
+/// entrega el estado mejor medido; el último ajuste se verifica
+/// con una medición de seguridad (sin corregir más) y también se
+/// revierte si empeora. Si algo falla al escribir/releer, se
+/// entrega el mejor estado medido (o el borrador original): VERA
+/// nunca hace fallar una conversión.
 pub fn comparar_y_ajustar(
     doc: &mut DocumentoSalida,
     pdf: &PdfLeido,
@@ -3016,39 +4226,90 @@ pub fn comparar_y_ajustar(
 ) -> ResumenComparador {
     let original = doc.clone();
     let mut resumen = ResumenComparador::default();
+    // (v0.66, R45) Desviación de tipo: cada Bloque::Dibujo del
+    // borrador es un trazo vectorial del PDF que va como imagen.
+    // VERA no lo corrige (la corrección es del clasificador), pero
+    // lo declara: posición correcta no basta.
+    resumen.desviaciones_tipo = doc
+        .bloques
+        .iter()
+        .filter(|b| matches!(b, crate::documento_logico::Bloque::Dibujo { .. }))
+        .count();
     // Lado PDF: las mismas páginas expandidas (pliegos e imposiciones
     // partidos, pintura recortada al CropBox) que ve la reconstrucción.
     let paginas = crate::reconstruccion::paginas_expandidas(&pdf.paginas, config);
     let lineas = lineas_pdf(&paginas, config);
     let indice = indice_lineas(&lineas);
     let candidatos = candidatos_pdf(&paginas);
-    for pasada in 1..=config.comparador_max_pasadas {
-        let borrador = match crate::docx_salida::escribir_docx(doc) {
-            Ok(b) => b,
-            Err(e) => {
-                resumen.fallo = Some(format!("no se pudo escribir el borrador: {}", e));
-                *doc = original;
-                return resumen;
-            }
-        };
-        // El borrador sanea los mismos caracteres que el final: se
-        // vacía el contador para que el reporte solo cuente los del
-        // .docx entregado.
-        let _ = crate::docx_salida::tomar_caracteres_saneados();
-        let geometria = match leer_geometria_docx(&borrador) {
+    // Mejor estado medido hasta ahora (métrica, documento).
+    let mut mejor: Option<(f32, DocumentoSalida)> = None;
+    let rondas = config.comparador_max_pasadas.max(1);
+    for ronda in 1..=rondas {
+        let geometria = match borrador_y_geometria(doc) {
             Ok(g) => g,
             Err(e) => {
-                resumen.fallo = Some(format!("no se pudo releer el borrador: {}", e));
-                *doc = original;
+                resumen.fallo = Some(e);
+                *doc = mejor.map(|(_, d)| d).unwrap_or(original);
                 return resumen;
             }
         };
-        resumen.pasadas = pasada;
+        resumen.pasadas = ronda;
         let ajustes = medir_ajustes(doc, &geometria, &lineas, &indice, &candidatos, &mut resumen, config);
-        if ajustes.is_empty() {
-            break;
+        let metrica = metrica_desviacion(&resumen, &ajustes);
+        resumen.rondas.push(RondaVera {
+            ronda,
+            comparados: resumen.comparados(),
+            ajustes_pendientes: ajustes.len(),
+            desviaciones_hueco: resumen.desviaciones_hueco,
+            suma_desviacion_hueco_pt: resumen.suma_desviacion_hueco_pt,
+            desviaciones_contencion: resumen.desviaciones_contencion,
+            desviaciones_relacion: resumen.desviaciones_capa + resumen.etiquetas_sueltas,
+            metrica_pt: metrica,
+            aplicados: 0,
+        });
+        // Guarda: el reacomodo de la ronda anterior empeoró la
+        // medición → revertirlo y entregar el estado mejor.
+        if let Some((metrica_previa, doc_previo)) = &mejor {
+            if metrica > metrica_previa + 1.0 {
+                resumen.ronda_revertida = Some(ronda - 1);
+                *doc = doc_previo.clone();
+                // Contadores del documento que se entrega.
+                if let Ok(g) = borrador_y_geometria(doc) {
+                    let _ = medir_ajustes(doc, &g, &lineas, &indice, &candidatos, &mut resumen, config);
+                }
+                return resumen;
+            }
         }
+        mejor = Some((metrica, doc.clone()));
+        // El motor reacomoda según el análisis (también tras la
+        // ronda final: es el último ajuste).
+        let n = ajustes.len();
         aplicar_ajustes(doc, ajustes, &mut resumen);
+        if let Some(r) = resumen.rondas.last_mut() {
+            r.aplicados = n;
+        }
+    }
+    // Medición de seguridad del último ajuste: no corrige nada,
+    // solo comprueba que el último reacomodo no empeoró el
+    // documento; si empeoró, se revierte al estado de la ronda
+    // final antes del ajuste. Los contadores del resumen quedan
+    // los de esta medición (el documento que se entrega).
+    if resumen.rondas.last().map(|r| r.aplicados).unwrap_or(0) > 0 {
+        if let Ok(geometria) = borrador_y_geometria(doc) {
+            let ajustes = medir_ajustes(doc, &geometria, &lineas, &indice, &candidatos, &mut resumen, config);
+            let metrica = metrica_desviacion(&resumen, &ajustes);
+            if let Some((metrica_previa, doc_previo)) = &mejor {
+                if metrica > metrica_previa + 1.0 {
+                    resumen.ronda_revertida = Some(rondas);
+                    *doc = doc_previo.clone();
+                    if let Ok(g) = borrador_y_geometria(doc) {
+                        let _ = medir_ajustes(doc, &g, &lineas, &indice, &candidatos, &mut resumen, config);
+                    }
+                } else {
+                    resumen.verificacion_final_ok = true;
+                }
+            }
+        }
     }
     resumen
 }
@@ -3882,7 +5143,7 @@ mod pruebas {
         };
         let indice = indice_lineas(lineas);
         let mut resumen = ResumenComparador::default();
-        medir_huecos(&geo, lineas, &indice, candidatos, &mut resumen, &Config::default());
+        let _ = medir_huecos(&doc_con(vec![]), &geo, lineas, &indice, candidatos, &mut resumen, &Config::default());
         resumen
     }
 
@@ -3960,6 +5221,51 @@ mod pruebas {
     }
 
     #[test]
+    fn huecos_reacomodo_antes_unico_y_ambiguo() {
+        // (v0.64, R39) Hueco DOCX 6 pt vs PDF 49 pt: el motor
+        // mueve el antes del párrafo siguiente +12 pt (tope de
+        // ronda) si su texto es único en el modelo; si el texto
+        // se repite (ambiguo), no toca nada.
+        let lineas = vec![
+            linea("Primera frase del documento de prueba", 72.0, 500.0, 11.0),
+            linea("Segunda frase del documento de prueba", 72.0, 560.0, 11.0),
+        ];
+        let indice = indice_lineas(&lineas);
+        let geo = GeometriaWord {
+            flujo: vec![
+                flujo("Primera frase del documento de prueba", 0.0, 0.0, KindFlujo::Texto, 0),
+                flujo("Segunda frase del documento de prueba", 6.0, 0.0, KindFlujo::Texto, 1),
+            ],
+            ..Default::default()
+        };
+        let doc = doc_con(vec![
+            parrafo("Primera frase del documento de prueba"),
+            parrafo("Segunda frase del documento de prueba"),
+        ]);
+        let mut resumen = ResumenComparador::default();
+        let ajustes = medir_huecos(&doc, &geo, &lineas, &indice, &[], &mut resumen, &Config::default());
+        assert_eq!(resumen.desviaciones_hueco, 1);
+        assert_eq!(ajustes.len(), 1, "un reacomodo: {:?}", ajustes);
+        match &ajustes[0] {
+            Ajuste::Hueco { idx, antes_pt, delta_pt } => {
+                assert_eq!(*idx, 1);
+                assert!((*antes_pt - 18.0).abs() < 0.01, "antes objetivo 18: {}", antes_pt);
+                assert!((*delta_pt - 12.0).abs() < 0.01, "delta acotado a 12");
+            }
+            otro => panic!("ajuste inesperado: {:?}", otro),
+        }
+        // Ambiguo: el mismo texto dos veces en el modelo.
+        let doc_amb = doc_con(vec![
+            parrafo("Primera frase del documento de prueba"),
+            parrafo("Segunda frase del documento de prueba"),
+            parrafo("Segunda frase del documento de prueba"),
+        ]);
+        let mut resumen2 = ResumenComparador::default();
+        let ajustes2 = medir_huecos(&doc_amb, &geo, &lineas, &indice, &[], &mut resumen2, &Config::default());
+        assert!(ajustes2.is_empty(), "ambiguo no se toca: {:?}", ajustes2);
+    }
+
+    #[test]
     fn huecos_espaciador_se_pliega() {
         // Espaciador entre dos párrafos: su altura (antes + línea
         // + después = 0 + 1.2 + 6) se suma al hueco DOCX.
@@ -3977,6 +5283,121 @@ mod pruebas {
         let r = medir_huecos_geo(f, vec![], &lineas, &[]);
         assert_eq!(r.comparados_hueco, 1, "par medido");
         assert_eq!(r.desviaciones_hueco, 0, "sin desviaciones: {:?}", r.huecos);
+    }
+
+    #[test]
+    fn r50_hueco_exceso_en_espaciador_unico() {
+        // (v0.68, R50) Hueco DOCX 60,5 pt (espaciador intermedio)
+        // vs PDF 30 pt, con el antes del siguiente ya en el suelo:
+        // la palanca del antes no puede absorber el exceso y se
+        // reduce el espaciador en el tope de ronda (12 pt).
+        let lineas = vec![
+            linea("Primera frase del documento de prueba", 72.0, 500.0, 11.0),
+            linea("Segunda frase del documento de prueba", 72.0, 532.2, 11.0),
+        ];
+        let indice = indice_lineas(&lineas);
+        let mut esp = flujo("", 0.0, 0.0, KindFlujo::Espaciador, 1);
+        esp.altura_linea_pt = 60.5;
+        let geo = GeometriaWord {
+            flujo: vec![
+                flujo("Primera frase del documento de prueba", 0.0, 0.0, KindFlujo::Texto, 0),
+                esp,
+                flujo("Segunda frase del documento de prueba", 0.05, 0.0, KindFlujo::Texto, 2),
+            ],
+            ..Default::default()
+        };
+        let doc = doc_con(vec![
+            parrafo("Primera frase del documento de prueba"),
+            Bloque::Espaciador { alto_pt: 60.5 },
+            parrafo("Segunda frase del documento de prueba"),
+        ]);
+        let mut resumen = ResumenComparador::default();
+        let ajustes = medir_huecos(&doc, &geo, &lineas, &indice, &[], &mut resumen, &Config::default());
+        assert_eq!(resumen.desviaciones_hueco, 1);
+        assert_eq!(ajustes.len(), 1, "un ajuste: {:?}", ajustes);
+        match &ajustes[0] {
+            Ajuste::HuecoEspaciador { idx, alto_pt, delta_pt } => {
+                assert_eq!(*idx, 1);
+                assert!((*alto_pt - 48.5).abs() < 0.01, "alto objetivo 48.5: {}", alto_pt);
+                assert!((*delta_pt - 12.0).abs() < 0.01, "delta acotado a 12");
+            }
+            otro => panic!("ajuste inesperado: {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn r53_hueco_exceso_varios_espaciadores_y_deficit() {
+        // (v0.69, R53) Exceso con DOS espaciadores intermedios: el
+        // tope de ronda (12 pt) se reparte en proporción a la
+        // altura sobre el suelo (39:19 → ~8,1 y ~3,9 pt).
+        let lineas = vec![
+            linea("Primera frase del documento de prueba", 72.0, 500.0, 11.0),
+            linea("Segunda frase del documento de prueba", 72.0, 532.2, 11.0),
+        ];
+        let indice = indice_lineas(&lineas);
+        let mut esp1 = flujo("", 0.0, 0.0, KindFlujo::Espaciador, 1);
+        esp1.altura_linea_pt = 40.0;
+        let mut esp2 = flujo("", 0.0, 0.0, KindFlujo::Espaciador, 2);
+        esp2.altura_linea_pt = 20.0;
+        let geo = GeometriaWord {
+            flujo: vec![
+                flujo("Primera frase del documento de prueba", 0.0, 0.0, KindFlujo::Texto, 0),
+                esp1,
+                esp2,
+                flujo("Segunda frase del documento de prueba", 0.05, 0.0, KindFlujo::Texto, 3),
+            ],
+            ..Default::default()
+        };
+        let doc = doc_con(vec![
+            parrafo("Primera frase del documento de prueba"),
+            Bloque::Espaciador { alto_pt: 40.0 },
+            Bloque::Espaciador { alto_pt: 20.0 },
+            parrafo("Segunda frase del documento de prueba"),
+        ]);
+        let mut resumen = ResumenComparador::default();
+        let ajustes = medir_huecos(&doc, &geo, &lineas, &indice, &[], &mut resumen, &Config::default());
+        let deltas: Vec<f32> = ajustes
+            .iter()
+            .filter_map(|a| match a {
+                Ajuste::HuecoEspaciador { delta_pt, .. } => Some(*delta_pt),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas.len(), 2, "dos espaciadores ajustados: {:?}", ajustes);
+        assert!((deltas.iter().sum::<f32>() - 12.0).abs() < 0.01, "total = tope: {:?}", deltas);
+        assert!(deltas[0] > deltas[1], "reparto proporcional: {:?}", deltas);
+
+        // Déficit: el hueco DOCX es mucho menor que el del PDF y
+        // la palanca del antes ya llegó a su tope: el espaciador
+        // intermedio crece en el tope de ronda.
+        let lineas2 = vec![
+            linea("Primera frase del documento de prueba", 72.0, 500.0, 11.0),
+            linea("Segunda frase del documento de prueba", 72.0, 600.0, 11.0),
+        ];
+        let indice2 = indice_lineas(&lineas2);
+        let mut esp = flujo("", 0.0, 0.0, KindFlujo::Espaciador, 1);
+        esp.altura_linea_pt = 5.0;
+        let geo2 = GeometriaWord {
+            flujo: vec![
+                flujo("Primera frase del documento de prueba", 0.0, 0.0, KindFlujo::Texto, 0),
+                esp,
+                flujo("Segunda frase del documento de prueba", 6.0, 0.0, KindFlujo::Texto, 2),
+            ],
+            ..Default::default()
+        };
+        let doc2 = doc_con(vec![
+            parrafo("Primera frase del documento de prueba"),
+            Bloque::Espaciador { alto_pt: 5.0 },
+            parrafo("Segunda frase del documento de prueba"),
+        ]);
+        let mut resumen2 = ResumenComparador::default();
+        let ajustes2 = medir_huecos(&doc2, &geo2, &lineas2, &indice2, &[], &mut resumen2, &Config::default());
+        let crece = ajustes2.iter().any(|a| matches!(
+            a,
+            Ajuste::HuecoEspaciador { idx: 1, alto_pt, delta_pt }
+                if (*alto_pt - 17.0).abs() < 0.01 && (*delta_pt - 12.0).abs() < 0.01
+        ));
+        assert!(crece, "el espaciador crece 5→17: {:?}", ajustes2);
     }
 
     #[test]
@@ -4015,6 +5436,8 @@ mod pruebas {
             nombre: "Forma 1".to_string(),
             detras,
             color_relleno: Some((31, 78, 121)),
+            relleno_solido: true,
+            altura_relativa: 0,
             texto: texto.to_string(),
             relativo_pagina: true,
         }
@@ -4177,4 +5600,269 @@ mod pruebas {
         assert_eq!(geo.anclas.len(), 1, "un ancla");
         assert_eq!(geo.anclas[0].texto, "Texto dentro", "texto de la forma");
     }
+
+    #[test]
+    fn r41_dibujo_grande_delante_pasa_detras() {
+        // (v0.65, R41) Un dibujo rasterizado grande con etiquetas
+        // dentro en el PDF va delante (behindDoc=0) tapando el texto
+        // que fluye bajo él: VERA mide la capa y el motor lo pasa
+        // detrás como ImagenAnclada detras, mismo medio y caja.
+        let mut doc = doc_con(vec![
+            Bloque::Dibujo {
+                medio: 0,
+                x_pt: 10.0,
+                y_pt: 0.0,
+                ancho_pt: 400.0,
+                alto_pt: 200.0,
+                anclado: true,
+                ancla_parrafo: true,
+                espacio_antes_pt: 0.0,
+            },
+            parrafo("Texto del cuerpo que sigue a la figura y es largo."),
+        ]);
+        let lineas = vec![
+            linea("Etiqueta uno", 120.0, 120.0, 7.0),
+            linea("Etiqueta dos", 120.0, 150.0, 7.0),
+        ];
+        let cands = vec![CandidatoPdf {
+            x: 60.0,
+            y: 80.0,
+            ancho: 400.0,
+            alto: 200.0,
+            color: None,
+            kind: KindPdf::Dibujo,
+            pagina: 1,
+        }];
+        let geo = GeometriaWord::default();
+        let mut r = ResumenComparador::default();
+        let ajustes = medir_capas_etiquetas(&doc, &geo, &lineas, &cands, &mut r);
+        assert_eq!(r.desviaciones_capa, 1);
+        aplicar_ajustes(&mut doc, ajustes, &mut r);
+        assert_eq!(r.ajustados_capa, 1);
+        match &doc.bloques[0] {
+            Bloque::ImagenAnclada { detras, ancho_pt, .. } => {
+                assert!(*detras, "el fondo va detrás del texto");
+                assert_eq!(*ancho_pt, 400.0);
+            }
+            otro => panic!("se esperaba ImagenAnclada, llegó {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn r42_etiqueta_suelta_se_ata_a_su_figura() {
+        // (v0.65, R42) Una etiqueta de letra pequeña dentro de la
+        // caja de una figura, como párrafo suelto tras el cuerpo, se
+        // ata a la figura: cuadro anclado tras su bloque, en su
+        // posición relativa medida.
+        let mut doc = doc_con(vec![
+            Bloque::Dibujo {
+                medio: 0,
+                x_pt: 0.0,
+                y_pt: 0.0,
+                ancho_pt: 300.0,
+                alto_pt: 180.0,
+                anclado: true,
+                ancla_parrafo: true,
+                espacio_antes_pt: 0.0,
+            },
+            parrafo("Cuerpo del documento con varias palabras para seguir."),
+            parrafo("Magazines"),
+        ]);
+        let lineas = vec![linea("Magazines", 100.0, 150.0, 7.0)];
+        let cands = vec![CandidatoPdf {
+            x: 60.0,
+            y: 80.0,
+            ancho: 300.0,
+            alto: 180.0,
+            color: None,
+            kind: KindPdf::Dibujo,
+            pagina: 1,
+        }];
+        let geo = GeometriaWord::default();
+        let mut r = ResumenComparador::default();
+        let ajustes = medir_capas_etiquetas(&doc, &geo, &lineas, &cands, &mut r);
+        assert_eq!(r.etiquetas_sueltas, 1, "ajustes: {:?}", ajustes.len());
+        aplicar_ajustes(&mut doc, ajustes, &mut r);
+        assert_eq!(r.ajustados_etiqueta, 1);
+        // El cuadro queda tras la figura (índice 1), no al final.
+        match &doc.bloques[1] {
+            Bloque::CuadroTexto { parrafos, ancla_parrafo, .. } => {
+                assert!(*ancla_parrafo);
+                let texto: String = parrafos[0]
+                    .corridas
+                    .iter()
+                    .map(|c| c.texto.as_str())
+                    .collect();
+                assert_eq!(texto, "Magazines");
+            }
+            otro => panic!("se esperaba CuadroTexto tras la figura, llegó {:?}", otro),
+        }
+        assert_eq!(doc.bloques.len(), 3, "no se pierde ni se duplica bloque");
+    }
+
+    #[test]
+    fn r42_pie_de_figura_no_se_ata() {
+        // (v0.65, R42) El pie de figura va en el flujo: aunque caiga
+        // en el perímetro de la figura, no se ata sobre ella.
+        let doc = doc_con(vec![
+            Bloque::Dibujo {
+                medio: 0,
+                x_pt: 0.0,
+                y_pt: 0.0,
+                ancho_pt: 300.0,
+                alto_pt: 180.0,
+                anclado: true,
+                ancla_parrafo: true,
+                espacio_antes_pt: 0.0,
+            },
+            parrafo("Figure 1. Resultados"),
+        ]);
+        let lineas = vec![linea("Figure 1. Resultados", 100.0, 270.0, 7.0)];
+        let cands = vec![CandidatoPdf {
+            x: 60.0,
+            y: 80.0,
+            ancho: 300.0,
+            alto: 180.0,
+            color: None,
+            kind: KindPdf::Dibujo,
+            pagina: 1,
+        }];
+        let geo = GeometriaWord::default();
+        let mut r = ResumenComparador::default();
+        let _ = medir_capas_etiquetas(&doc, &geo, &lineas, &cands, &mut r);
+        assert_eq!(r.etiquetas_sueltas, 0);
+    }
+    fn forma_figura(ancho_pt: f32, alto_pt: f32) -> Bloque {
+        Bloque::Forma {
+            forma: crate::pdf_entrada::FormaNativa::Rectangulo,
+            x_pt: 60.0,
+            y_pt: 80.0,
+            ancho_pt,
+            alto_pt,
+            grosor_pt: 1.0,
+            color_trazo: (0, 0, 0),
+            color_relleno: None,
+            con_trazo: true,
+            anclado: true,
+            detras: false,
+            ancla_parrafo: true,
+            rect_original: None,
+            polilineas: vec![],
+            espacio_antes_pt: 0.0,
+            texto_dentro: vec![],
+            de_racimo: false,
+        }
+    }
+
+    fn candidato_figura(ancho: f32, alto: f32) -> CandidatoPdf {
+        CandidatoPdf {
+            x: 60.0,
+            y: 80.0,
+            ancho,
+            alto,
+            color: None,
+            kind: KindPdf::Dibujo,
+            pagina: 1,
+        }
+    }
+
+    #[test]
+    fn r48_etiqueta_se_ata_a_figura_forma() {
+        // (v0.67, R48) La figura ya es Forma nativa (marco
+        // prstGeom): antes la búsqueda del bloque figura no la
+        // aceptaba y la etiqueta quedaba suelta en silencio.
+        let mut doc = doc_con(vec![
+            forma_figura(300.0, 180.0),
+            parrafo("Cuerpo del documento con varias palabras para seguir."),
+            parrafo("Magazines"),
+        ]);
+        let lineas = vec![linea("Magazines", 100.0, 150.0, 7.0)];
+        let cands = vec![candidato_figura(300.0, 180.0)];
+        let geo = GeometriaWord::default();
+        let mut r = ResumenComparador::default();
+        let ajustes = medir_capas_etiquetas(&doc, &geo, &lineas, &cands, &mut r);
+        assert_eq!(r.etiquetas_sueltas, 1, "ajustes: {:?}", ajustes.len());
+        aplicar_ajustes(&mut doc, ajustes, &mut r);
+        assert_eq!(r.ajustados_etiqueta, 1);
+        match &doc.bloques[1] {
+            Bloque::CuadroTexto { parrafos, .. } => {
+                let texto: String = parrafos[0]
+                    .corridas
+                    .iter()
+                    .map(|c| c.texto.as_str())
+                    .collect();
+                assert_eq!(texto, "Magazines");
+            }
+            otro => panic!("se esperaba CuadroTexto tras la forma, llegó {:?}", otro),
+        }
+        assert_eq!(doc.bloques.len(), 3, "no se pierde ni se duplica bloque");
+    }
+
+    #[test]
+    fn r48_filas_identicas_desempata_la_adyacente() {
+        // (v0.67, R48) Dos figuras del mismo tamaño (filas
+        // idénticas): la guarda de mismo tamaño se abstenía aunque
+        // una fuera la inmediatamente adyacente al párrafo
+        // etiqueta. La adyacente (±2) manda.
+        let mut doc = doc_con(vec![
+            forma_figura(300.0, 180.0),
+            parrafo("Cuerpo de la primera fila con varias palabras."),
+            parrafo("Otro cuerpo entre las dos filas del documento."),
+            forma_figura(300.0, 180.0),
+            parrafo("Magazines"),
+            parrafo("Cuerpo que sigue a la segunda fila del documento."),
+        ]);
+        let lineas = vec![linea("Magazines", 100.0, 150.0, 7.0)];
+        let cands = vec![candidato_figura(300.0, 180.0)];
+        let geo = GeometriaWord::default();
+        let mut r = ResumenComparador::default();
+        let ajustes = medir_capas_etiquetas(&doc, &geo, &lineas, &cands, &mut r);
+        assert_eq!(r.etiquetas_sueltas, 1, "ajustes: {:?}", ajustes.len());
+        aplicar_ajustes(&mut doc, ajustes, &mut r);
+        assert_eq!(r.ajustados_etiqueta, 1);
+        // El cuadro queda tras la SEGUNDA forma (la adyacente),
+        // índice 4 tras mover el párrafo, no tras la primera.
+        match &doc.bloques[4] {
+            Bloque::CuadroTexto { parrafos, .. } => {
+                let texto: String = parrafos[0]
+                    .corridas
+                    .iter()
+                    .map(|c| c.texto.as_str())
+                    .collect();
+                assert_eq!(texto, "Magazines");
+            }
+            otro => panic!("se esperaba CuadroTexto tras la segunda forma, llegó {:?}", otro),
+        }
+        assert_eq!(doc.bloques.len(), 6, "no se pierde ni se duplica bloque");
+    }
+
+    #[test]
+    fn r48_filas_identicas_sin_adyacente_se_abstiene() {
+        // (v0.67, R48) Sin ninguna figura adyacente al párrafo
+        // etiqueta, la abstención entre filas idénticas se
+        // mantiene: no se ata a ciegas.
+        let doc = doc_con(vec![
+            forma_figura(300.0, 180.0),
+            parrafo("Cuerpo de la primera fila con varias palabras."),
+            parrafo("Otro cuerpo entre las dos filas del documento."),
+            forma_figura(300.0, 180.0),
+            parrafo("Cuerpo de la segunda fila con varias palabras."),
+            parrafo("Más cuerpo antes de la etiqueta suelta del final."),
+            parrafo("Y otro párrafo más antes de la etiqueta suelta."),
+            parrafo("Magazines"),
+        ]);
+        let lineas = vec![linea("Magazines", 100.0, 150.0, 7.0)];
+        let cands = vec![candidato_figura(300.0, 180.0)];
+        let geo = GeometriaWord::default();
+        let mut r = ResumenComparador::default();
+        let ajustes = medir_capas_etiquetas(&doc, &geo, &lineas, &cands, &mut r);
+        assert_eq!(r.etiquetas_sueltas, 1, "cuenta como suelta ambigua");
+        assert!(
+            !ajustes
+                .iter()
+                .any(|a| matches!(a, Ajuste::EtiquetaFigura { .. })),
+            "sin adyacente no se ata"
+        );
+    }
+
 }

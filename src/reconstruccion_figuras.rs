@@ -773,12 +773,27 @@ fn palabras_pegadas(texto: &str) -> Vec<String> {
 /// x, reproduce las palabras del párrafo. Sin coincidencia exacta
 /// de palabras no se devuelve nada: un fragmento de otra columna a
 /// la misma altura no se cuela. Solo texto horizontal.
+///
+/// (v0.67, R49) Qué pasa: en una página multicolumna, la baseline
+/// del párrafo mezcla las columnas — a la misma altura hay texto de
+/// la otra columna — y la igualdad exacta de palabras fallaba
+/// aunque el párrafo estuviera entero dentro de su panel/figura.
+/// Por qué: se comparaba contra TODOS los fragmentos de la baseline
+/// en la página, sin ventana. Ahora el llamador pasa la caja del
+/// dibujo/forma destino (`caja`: x, y, ancho, alto; la de la página
+/// si no hay destino) y solo entran los fragmentos cuyo centro cae
+/// dentro de ella — el mismo criterio de centro que la comprobación
+/// posterior (`centros_dentro_de_forma` y el «dentro» de R23, que
+/// sigue aplicándose tal cual). La igualdad exacta no se afloja:
+/// dentro de la ventana, las palabras deben reproducir el párrafo.
 fn fragmentos_de_parrafo<'a>(
     texto_parrafo: &str,
     y_inicio: f32,
     fin: (f32, f32),
     paso_linea_pt: f32,
     fragmentos: &'a [Fragmento],
+    caja: (f32, f32, f32, f32),
+    es_lista: bool,
 ) -> Option<Vec<&'a Fragmento>> {
     if fin.0 <= 0.0 {
         return None;
@@ -799,14 +814,23 @@ fn fragmentos_de_parrafo<'a>(
         }
     }
     let mut hallados: Vec<&Fragmento> = Vec::new();
-    for base in bases {
+    for base in &bases {
+        let base = *base;
         let mut linea: Vec<&Fragmento> = fragmentos
             .iter()
             .filter(|f| {
+                // (v0.67, R49) Ventana de la caja destino: centro
+                // dentro, como en centros_dentro_de_forma.
+                let cx = f.x + f.ancho / 2.0;
+                let cy = f.y - f.tamano / 2.0;
                 !f.texto.trim().is_empty()
                     && f.angulo == 0.0
                     && !f.vertical
                     && (f.y - base).abs() <= 1.0
+                    && cx >= caja.0
+                    && cx <= caja.0 + caja.2
+                    && cy >= caja.1
+                    && cy <= caja.1 + caja.3
             })
             .collect();
         linea.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
@@ -820,9 +844,51 @@ fn fragmentos_de_parrafo<'a>(
         .map(|f| f.texto.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    if palabras_pegadas(&texto_frags) == palabras {
+    // (v0.68, R51) Qué pasa: los fragmentos sí reproducen el
+    // párrafo, pero la igualdad por palabras fallaba por la
+    // colocación de espacios — el párrafo reconstruido une con la
+    // regla de hueco de palabra («image-url», CJK sin espacios) y
+    // los fragmentos se unen con espacio siempre («image - url»,
+    // «1992 年 6 月»). Por qué importa: el párrafo quedaba suelto
+    // aunque estuviera entero dentro de su panel/figura. La
+    // identidad es la secuencia de caracteres sin espacios (los
+    // fragmentos ya están acotados por baselines y ventana); en un
+    // ítem de lista se admite además el marcador inicial en los
+    // fragmentos («4.») que el párrafo no lleva porque lo genera
+    // la numeración de Word.
+    let sin_espacios = |t: &str| -> String {
+        t.chars().filter(|c| !c.is_whitespace()).collect()
+    };
+    let compacto_parrafo = sin_espacios(texto_parrafo);
+    let mut compacto_frags = sin_espacios(&texto_frags);
+    if es_lista && compacto_frags != compacto_parrafo {
+        let resto = compacto_frags
+            .strip_prefix(|c: char| c.is_ascii_digit())
+            .map(|r| r.trim_start_matches(|c: char| c.is_ascii_digit()))
+            .and_then(|r| r.strip_prefix(['.', ')']))
+            .or_else(|| compacto_frags.strip_prefix(['•', '·', '-', '–']))
+            .or_else(|| {
+                let mut chars = compacto_frags.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), Some(d)) if c.is_alphabetic() && (d == '.' || d == ')') => {
+                        Some(chars.as_str())
+                    }
+                    _ => None,
+                }
+            });
+        if let Some(resto) = resto {
+            compacto_frags = resto.to_string();
+        }
+    }
+    if compacto_frags == compacto_parrafo {
         Some(hallados)
     } else {
+        if std::env::var_os("NWISH_DEBUG_FRAGMENTOS").is_some() {
+            eprintln!(
+                "[fragmentos] no casa: parrafo {:?} frags {:?} bases {:?} fin {:?} paso {:.1}",
+                texto_parrafo, texto_frags, bases, fin, paso_linea_pt
+            );
+        }
         None
     }
 }
@@ -886,6 +952,35 @@ fn centros_dentro_de_forma(
                 !(neg && pos)
             }
             FormaNativa::Linea => false,
+            // (v0.66, R44) Forma libre: dentro si el centro cae en
+            // algún subcamino cerrado (ray casting par-impar); un
+            // conector abierto no contiene texto.
+            FormaNativa::Libre => polilineas.iter().any(|p| {
+                if p.len() < 4 {
+                    return false;
+                }
+                let cerrado = ((p[0].0 - p[p.len() - 1].0).powi(2)
+                    + (p[0].1 - p[p.len() - 1].1).powi(2))
+                .sqrt()
+                    <= 0.05;
+                if !cerrado {
+                    return false;
+                }
+                let (lx, ly) = (cx - x_pt, cy - y_pt);
+                let mut dentro = false;
+                let mut j = p.len() - 2;
+                for i in 0..p.len() - 1 {
+                    let (xi, yi) = p[i];
+                    let (xj, yj) = p[j];
+                    if (yi > ly) != (yj > ly)
+                        && lx < (xj - xi) * (ly - yi) / (yj - yi) + xi
+                    {
+                        dentro = !dentro;
+                    }
+                    j = i;
+                }
+                dentro
+            }),
         }
     };
     fragmentos.iter().all(|f| {
@@ -1015,12 +1110,15 @@ pub(crate) fn recoger_texto_en_formas(
                 continue;
             }
             let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+            // (v0.67, R49) Ventana: la caja de la forma destino.
             let Some(frags) = fragmentos_de_parrafo(
                 &texto,
                 bloques[j].1,
                 fin,
                 paso_linea_pt,
                 fragmentos,
+                (x_pt, y_pt, ancho_pt, alto_pt),
+                lista.is_some(),
             ) else {
                 continue;
             };
@@ -1090,6 +1188,552 @@ pub(crate) fn recoger_texto_en_formas(
     a_borrar.dedup();
     for j in a_borrar.into_iter().rev() {
         bloques.remove(j);
+    }
+    n
+}
+
+/// (v0.72, R58) Nombre dentro de su caja de diagrama: en un
+/// diagrama (organigrama, mapa de conceptos) cada nombre vive
+/// dentro de una forma cerrada redondeada, pero la reconstrucción
+/// emitía la forma anclada por un lado y el nombre por otro — en
+/// una celda de la tabla-rejilla que la detección de tablas ve en
+/// la retícula de nombres, o como párrafo del flujo — y al
+/// repaginar Word forma y nombre se separaban: cajas vacías,
+/// nombres flotando fuera, partidos por la columna estrecha de su
+/// celda («Jaco b») y encimados con la sección siguiente (video
+/// del usuario en Word real, 2026-12-13). Regla general: un texto
+/// corto (≤5 palabras, una línea) cuyo fragmento del PDF cae
+/// entero dentro de una forma cerrada anclada pequeña/mediana tipo
+/// caja de diagrama (30–320 × 12–90 pt, sin texto ya dentro, no
+/// fondo, no hermana de racimo) es el texto DE esa forma y se
+/// emite en su txbxContent centrado, para que viajen juntos.
+/// Abstención si el texto cae en dos cajas parecidas (área ratio
+/// <2: no se sabe de cuál es; una caja dentro de un panel grande
+/// no compite, el panel no es caja elegible por alto) o si la caja
+/// ya reclamó otro texto. La celda de origen queda vacía y sin
+/// sombreado (la rejilla conserva su altura en el flujo; el
+/// nombre ya no se parte por su columna). Solo modo fiel (lo
+/// llama reconstruir_pagina bajo esa guarda). Devuelve cuántos
+/// textos se movieron. Depuración con NWISH_DEBUG_CAJAS=1: cuenta
+/// candidatos dentro de caja (la métrica «nombres fuera de su
+/// forma» antes) y movidos (después = candidatos − movidos).
+pub(crate) fn recoger_nombres_en_cajas(
+    bloques: &mut Vec<(Bloque, f32)>,
+    fragmentos: &[Fragmento],
+) -> usize {
+    use crate::pdf_entrada::FormaNativa;
+    // Cajas elegibles: (índice, forma, x, y, ancho, alto, polilíneas).
+    let mut cajas: Vec<(usize, FormaNativa, f32, f32, f32, f32, Vec<Vec<(f32, f32)>>)> =
+        Vec::new();
+    for (i, (b, _)) in bloques.iter().enumerate() {
+        if let Bloque::Forma {
+            forma,
+            x_pt,
+            y_pt,
+            ancho_pt,
+            alto_pt,
+            detras,
+            polilineas,
+            texto_dentro,
+            de_racimo,
+            ..
+        } = b
+        {
+            let cerrada = match forma {
+                FormaNativa::Rectangulo | FormaNativa::Elipse => true,
+                FormaNativa::Libre => polilineas.iter().any(|p| {
+                    p.len() >= 4
+                        && ((p[0].0 - p[p.len() - 1].0).powi(2)
+                            + (p[0].1 - p[p.len() - 1].1).powi(2))
+                        .sqrt()
+                            <= 0.05
+                }),
+                _ => false,
+            };
+            // Anclada o en línea: en este punto del pase la forma
+            // aún puede ir en línea (el anclaje v0.53 va después);
+            // en ambos casos el nombre dentro de la forma viaja
+            // con ella y fuera se separa al repaginar.
+            if !*detras
+                && !*de_racimo
+                && texto_dentro.is_empty()
+                && cerrada
+                && (22.0..=320.0).contains(ancho_pt)
+                && (12.0..=90.0).contains(alto_pt)
+            {
+                cajas.push((
+                    i,
+                    *forma,
+                    *x_pt,
+                    *y_pt,
+                    *ancho_pt,
+                    *alto_pt,
+                    polilineas.clone(),
+                ));
+            }
+        }
+    }
+    if cajas.is_empty() {
+        return 0;
+    }
+    let debug = std::env::var_os("NWISH_DEBUG_CAJAS").is_some();
+    let mut candidatos = 0usize;
+    // Caja destino de un centro: la elegible más pequeña que lo
+    // contiene; abstención si otra parecida también lo contiene.
+    let destino = |cx: f32, cy: f32, frags: &[&Fragmento]| -> Option<usize> {
+        let mut dentro: Vec<usize> = cajas
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, forma, x, y, ancho, alto, polilineas))| {
+                centros_dentro_de_forma(*forma, *x, *y, *ancho, *alto, polilineas, frags)
+                    && cx >= *x
+                    && cx <= x + ancho
+                    && cy >= *y
+                    && cy <= y + alto
+            })
+            .map(|(k, _)| k)
+            .collect();
+        if dentro.is_empty() {
+            return None;
+        }
+        dentro.sort_by(|a, b| {
+            let area = |k: &usize| cajas[*k].4 * cajas[*k].5;
+            area(a).partial_cmp(&area(b)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if dentro.len() > 1 {
+            let (a0, a1) = (
+                cajas[dentro[0]].4 * cajas[dentro[0]].5,
+                cajas[dentro[1]].4 * cajas[dentro[1]].5,
+            );
+            if a1 < a0 * 2.0 {
+                return None;
+            }
+        }
+        Some(cajas[dentro[0]].0)
+    };
+    let texto_corto = |t: &str| {
+        let t = t.trim();
+        !t.is_empty() && t.split_whitespace().count() <= 9 && t.chars().count() <= 80
+    };
+    // Movimientos: (caja, origen) donde origen es párrafo o celda.
+    enum Origen {
+        Parrafo(usize, f32), // índice, alto a reservar en el flujo
+        Celda(usize, bool, usize, usize), // bloque, es_encabezado, fila, celda
+    }
+    let mut movimientos: Vec<(usize, Origen, ParrafoTexto)> = Vec::new();
+    let mut cajas_reclamadas: std::collections::HashSet<usize> = Default::default();
+    // Reparte los fragmentos de un texto corto entre las cajas que
+    // los contienen: un párrafo/celda puede traer varios nombres
+    // en fila («Ana Bruno Carla»), cada uno en su caja. Todos los
+    // fragmentos deben caer en una caja elegible, cada caja recibe
+    // un grupo consecutivo y las palabras deben casar con las
+    // corridas (que se reparten por palabras conservando su
+    // estilo: cada nombre puede llevar su color). Abstención si
+    // algo no casa.
+    let repartir = |frags: &[&Fragmento],
+                    corridas: &[Corrida]|
+     -> Option<Vec<(usize, Vec<Corrida>)>> {
+        if frags.is_empty() {
+            return None;
+        }
+        let mut grupos: Vec<(usize, Vec<&Fragmento>)> = Vec::new();
+        for f in frags {
+            let idx = destino(f.x + f.ancho / 2.0, f.y - f.tamano / 2.0, &[*f])?;
+            match grupos.last_mut() {
+                Some((u, g)) if *u == idx => g.push(f),
+                _ => {
+                    if grupos.iter().any(|(u, _)| *u == idx) {
+                        return None;
+                    }
+                    grupos.push((idx, vec![f]));
+                }
+            }
+        }
+        // El nombre cabe en su caja: si el texto es más ancho que
+        // la caja, no es su nombre (es contenido de una captura
+        // que solapa una pieza del dibujo).
+        for (idx, g) in &grupos {
+            let Some((_, _, _, _, ancho_caja, _, _)) =
+                cajas.iter().find(|(i, ..)| i == idx)
+            else {
+                return None;
+            };
+            let x0 = g.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
+            let x1 = g
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if x1 - x0 > ancho_caja + 4.0 {
+                return None;
+            }
+        }
+        // Texto de cada grupo: fragmentos unidos, con espacio solo
+        // si el hueco entre ellos es de palabra.
+        let textos: Vec<String> = grupos
+            .iter()
+            .map(|(_, g)| {
+                let mut t = String::new();
+                for (k, f) in g.iter().enumerate() {
+                    if k > 0 {
+                        let hueco = f.x - (g[k - 1].x + g[k - 1].ancho);
+                        if hueco > 0.3 * f.tamano {
+                            t.push(' ');
+                        }
+                    }
+                    t.push_str(f.texto.trim());
+                }
+                t
+            })
+            .collect();
+        // Palabras de las corridas, con su estilo.
+        let mut palabras: Vec<(String, Corrida)> = Vec::new();
+        for c in corridas {
+            for p in c.texto.split_whitespace() {
+                palabras.push((p.to_string(), c.clone()));
+            }
+        }
+        let mut salida: Vec<(usize, Vec<Corrida>)> = Vec::new();
+        let mut pos = 0usize;
+        for (k, (idx, _)) in grupos.iter().enumerate() {
+            let n_pal = textos[k].split_whitespace().count();
+            if n_pal == 0 || pos + n_pal > palabras.len() {
+                return None;
+            }
+            let trozo = &palabras[pos..pos + n_pal];
+            let texto_trozo: Vec<&str> = trozo.iter().map(|(p, _)| p.as_str()).collect();
+            if texto_trozo.join(" ") != textos[k] {
+                return None;
+            }
+            let mut cs: Vec<Corrida> = Vec::new();
+            for (p, estilo) in trozo {
+                match cs.last_mut() {
+                    Some(c) if c.negrita == estilo.negrita
+                        && c.color == estilo.color
+                        && c.tamano == estilo.tamano
+                        && c.fuente == estilo.fuente =>
+                    {
+                        c.texto.push(' ');
+                        c.texto.push_str(p);
+                    }
+                    _ => {
+                        let mut c = estilo.clone();
+                        c.texto = p.clone();
+                        cs.push(c);
+                    }
+                }
+            }
+            salida.push((*idx, cs));
+            pos += n_pal;
+        }
+        if pos != palabras.len() {
+            return None;
+        }
+        Some(salida)
+    };
+    // Párrafos cortos del flujo.
+    for j in 0..bloques.len() {
+        let (corridas, estilo, lista, titulo_por_rol, fin, paso) = match &bloques[j].0 {
+            Bloque::Parrafo {
+                corridas,
+                estilo,
+                lista,
+                titulo_por_rol,
+                fin,
+                paso_linea_pt,
+                ..
+            } => (
+                corridas.clone(),
+                *estilo,
+                *lista,
+                *titulo_por_rol,
+                *fin,
+                *paso_linea_pt,
+            ),
+            _ => continue,
+        };
+        if titulo_por_rol || lista.is_some() || es_pie_figura(&bloques[j].0) {
+            continue;
+        }
+        let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+        if !texto_corto(&texto) {
+            continue;
+        }
+        let Some(frags) = fragmentos_de_parrafo(
+            &texto,
+            bloques[j].1,
+            fin,
+            paso,
+            fragmentos,
+            (0.0, 0.0, 10000.0, 10000.0),
+            false,
+        ) else {
+            continue;
+        };
+        let Some(grupos) = repartir(&frags, &corridas) else {
+            continue;
+        };
+        candidatos += grupos.len();
+        if debug {
+            eprintln!("[cajas] párrafo movido: {texto:?}");
+        }
+        if grupos.iter().any(|(idx, _)| cajas_reclamadas.contains(idx)) {
+            if debug {
+                eprintln!("[cajas] abstención caja ocupada: {texto:?}");
+            }
+            continue;
+        }
+        for (idx_caja, cs) in grupos {
+            cajas_reclamadas.insert(idx_caja);
+            movimientos.push((
+                idx_caja,
+                Origen::Parrafo(
+                    j,
+                    if paso > 0.0 {
+                        paso
+                    } else {
+                        corridas.iter().map(|c| c.tamano).fold(0.0f32, f32::max) * 1.2
+                    },
+                ),
+                ParrafoTexto {
+                    corridas: cs,
+                    estilo,
+                    lista: None,
+                    centrado: true,
+                },
+            ));
+        }
+    }
+    // Celdas cortas de tabla (la rejilla de nombres del diagrama).
+    for t in 0..bloques.len() {
+        let (encabezado, filas) = match &bloques[t].0 {
+            Bloque::Tabla {
+                encabezado, filas, ..
+            } => (encabezado.clone(), filas.clone()),
+            _ => continue,
+        };
+        // Solo rejillas de diagrama: en una tabla de datos real
+        // (o una captura de tabla) las celdas con texto son
+        // largas; en la rejilla de nombres casi todas son cortas
+        // (nombre o flecha). Sin esta guarda, celdas de capturas
+        // que solapan piezas del dibujo se movían a formas.
+        let (mut con_texto, mut cortas) = (0usize, 0usize);
+        for celda in encabezado.iter().flatten().chain(filas.iter().flatten()) {
+            let texto: String = celda
+                .lineas
+                .iter()
+                .flatten()
+                .map(|c| c.texto.as_str())
+                .collect();
+            if texto.trim().is_empty() {
+                continue;
+            }
+            con_texto += 1;
+            if texto.split_whitespace().count() <= 5 && texto.chars().count() <= 32 {
+                cortas += 1;
+            }
+        }
+        if con_texto == 0 || cortas * 10 < con_texto * 7 {
+            continue;
+        }
+        let mut revisar = |es_enc: bool,
+                           fila_idx: usize,
+                           celdas: &[crate::documento_logico::Celda],
+                           movimientos: &mut Vec<(usize, Origen, ParrafoTexto)>,
+                           candidatos: &mut usize,
+                           cajas_reclamadas: &mut std::collections::HashSet<usize>| {
+            for (c_idx, celda) in celdas.iter().enumerate() {
+                let lineas_con_texto: Vec<&Vec<Corrida>> = celda
+                    .lineas
+                    .iter()
+                    .filter(|l| l.iter().any(|c| !c.texto.trim().is_empty()))
+                    .collect();
+                if lineas_con_texto.len() != 1 {
+                    continue;
+                }
+                let corridas = lineas_con_texto[0].clone();
+                let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+                if !texto_corto(&texto) || texto.chars().count() > 32 {
+                    continue;
+                }
+                let base = celda.lineas_y.first().copied().unwrap_or(0.0);
+                let (lx0, lx1) = celda.lineas_x.first().copied().unwrap_or((0.0, 0.0));
+                // Los fragmentos pueden venir letra a letra: se
+                // juntan los de la baseline medida dentro del vano
+                // de la línea de la celda y se compara el texto
+                // unido sin espacios.
+                let mut frags: Vec<&Fragmento> = fragmentos
+                    .iter()
+                    .filter(|f| {
+                        !f.texto.trim().is_empty()
+                            && f.angulo == 0.0
+                            && !f.vertical
+                            && base > 0.0
+                            && (f.y - base).abs() <= 1.5
+                            && lx1 > lx0
+                            && f.x + f.ancho / 2.0 >= lx0 - 2.0
+                            && f.x + f.ancho / 2.0 <= lx1 + 2.0
+                    })
+                    .collect();
+                frags.sort_by(|a, b| {
+                    a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let unido: String = frags
+                    .iter()
+                    .map(|f| f.texto.as_str())
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect();
+                let esperado: String = texto.split_whitespace().collect();
+                if frags.is_empty() || unido != esperado {
+                    if debug {
+                        eprintln!("[cajas] celda {texto:?} no casa: unido {unido:?} base {base:.1} lx {lx0:.0}-{lx1:.0}");
+                    }
+                    continue;
+                }
+                let Some(grupos) = repartir(&frags, &corridas) else {
+                    if debug {
+                        eprintln!("[cajas] celda {texto:?} sin caja destino");
+                    }
+                    continue;
+                };
+                *candidatos += grupos.len();
+                if debug {
+                    eprintln!("[cajas] celda movida: {texto:?}");
+                }
+                if grupos.iter().any(|(idx, _)| cajas_reclamadas.contains(idx)) {
+                    if debug {
+                        eprintln!("[cajas] abstención caja ocupada (celda): {texto:?}");
+                    }
+                    continue;
+                }
+                for (idx_caja, cs) in grupos {
+                    cajas_reclamadas.insert(idx_caja);
+                    movimientos.push((
+                        idx_caja,
+                        Origen::Celda(t, es_enc, fila_idx, c_idx),
+                        ParrafoTexto {
+                            corridas: cs,
+                            estilo: Estilo::Normal,
+                            lista: None,
+                            centrado: true,
+                        },
+                    ));
+                }
+            }
+        };
+        if let Some(enc) = &encabezado {
+            revisar(
+                true,
+                0,
+                enc,
+                &mut movimientos,
+                &mut candidatos,
+                &mut cajas_reclamadas,
+            );
+        }
+        for (f_idx, fila) in filas.iter().enumerate() {
+            revisar(
+                false,
+                f_idx,
+                fila,
+                &mut movimientos,
+                &mut candidatos,
+                &mut cajas_reclamadas,
+            );
+        }
+    }
+    if debug {
+        eprintln!(
+            "[cajas] cajas elegibles: {}, candidatos dentro de caja: {candidatos}, movidos: {}",
+            cajas.len(),
+            movimientos.len()
+        );
+    }
+    if movimientos.is_empty() {
+        return 0;
+    }
+    let n = movimientos.len();
+    let mut parrafos_reservar: Vec<(usize, f32)> = Vec::new();
+    for (idx_caja, origen, par) in movimientos {
+        if let Bloque::Forma {
+            texto_dentro,
+            anclado,
+            ancla_parrafo,
+            ..
+        } = &mut bloques[idx_caja].0
+        {
+            texto_dentro.push(par);
+            // La caja con su nombre va anclada absoluta de página
+            // en sus coordenadas del PDF, como una diapositiva:
+            // anclada a su párrafo portador, el dy se mide desde
+            // la racha y los portadores del flujo comprimido
+            // juntaban las filas del diagrama hasta encimarlas.
+            // Con el salto tras página de diagrama, el portador
+            // cae en su página y la posición absoluta es la del
+            // PDF.
+            *anclado = true;
+            *ancla_parrafo = false;
+        }
+        match origen {
+            Origen::Parrafo(j, alto) => {
+                if !parrafos_reservar.iter().any(|(u, _)| *u == j) {
+                    parrafos_reservar.push((j, alto));
+                }
+            }
+            Origen::Celda(t, es_enc, f_idx, c_idx) => {
+                if let Bloque::Tabla {
+                    encabezado, filas, ..
+                } = &mut bloques[t].0
+                {
+                    let celda = if es_enc {
+                        encabezado.as_mut().and_then(|e| e.get_mut(c_idx))
+                    } else {
+                        filas.get_mut(f_idx).and_then(|f| f.get_mut(c_idx))
+                    };
+                    if let Some(celda) = celda {
+                        // La celda queda vacía pero conserva la
+                        // altura de su línea (corrida vacía con el
+                        // tamaño original): la rejilla sigue
+                        // ocupando en el flujo lo que el diagrama
+                        // ocupa en el PDF, y los portadores de las
+                        // formas ancladas no se adelantan a la
+                        // sección siguiente.
+                        let mut vacia = celda
+                            .lineas
+                            .iter()
+                            .flatten()
+                            .next()
+                            .cloned()
+                            .unwrap_or_else(|| Corrida {
+                                texto: String::new(),
+                                negrita: false,
+                                cursiva: false,
+                                subrayado: false,
+                                tachado: false,
+                                vert_align: VertAlign::Ninguno,
+                                resaltado: None,
+                                tamano: 10.0,
+                                fuente: String::new(),
+                                color: None,
+                                enlace: None,
+                                enlace_interno: None,
+                                nota_pie: None,
+                                campo_formulario: None,
+                                lang: None,
+                            });
+                        vacia.texto = String::new();
+                        celda.lineas = vec![vec![vacia]];
+                        celda.sombreado = None;
+                    }
+                }
+            }
+        }
+    }
+    // El párrafo de origen se sustituye por un espaciador de su
+    // altura: el nombre ya vive en su caja, pero el flujo debe
+    // seguir ocupando lo que el diagrama ocupa en el PDF.
+    for (j, alto) in parrafos_reservar {
+        bloques[j].0 = Bloque::Espaciador { alto_pt: alto };
     }
     n
 }
@@ -1189,16 +1833,30 @@ pub(crate) fn recoger_etiquetas_en_dibujos(
                     ),
                     _ => continue,
                 };
-            if titulo_por_rol || lista.is_some() || es_pie_figura(&bloques[j].0) {
+            // (v0.68, R51) Un ítem de lista ya no se excluye: su
+            // numeración se conserva en el cuadro (ParrafoTexto
+            // lleva `lista` y el escritor emite numPr dentro del
+            // txbx), así que atarlo a su figura no pierde el número.
+            if titulo_por_rol || es_pie_figura(&bloques[j].0) {
                 continue;
             }
             let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
             if palabras_pegadas(&texto).len() > 20 {
                 continue;
             }
-            let Some(frags) =
-                fragmentos_de_parrafo(&texto, bloques[j].1, fin, paso_linea_pt, fragmentos)
-            else {
+            // (v0.67, R49) Ventana: la caja del dibujo destino con
+            // la misma tolerancia de 4 pt que la comprobación
+            // «dentro» de abajo, para no perder una etiqueta cuyo
+            // centro cae justo en el borde.
+            let Some(frags) = fragmentos_de_parrafo(
+                &texto,
+                bloques[j].1,
+                fin,
+                paso_linea_pt,
+                fragmentos,
+                (x_pt - 4.0, y_pt - 4.0, ancho_pt + 8.0, alto_pt + 8.0),
+                lista.is_some(),
+            ) else {
                 if debug {
                     eprintln!("[etiquetas]   parrafo {} sin fragmentos: {:?}", j, texto);
                 }
@@ -1281,6 +1939,46 @@ pub(crate) fn recoger_etiquetas_en_dibujos(
                     });
                     prev = Some(f);
                 }
+                // (v0.68, R51) Ítem de lista: el marcador («4.») viene
+                // en los fragmentos pero lo genera la numeración del
+                // cuadro; se retira del texto para no duplicarlo. La
+                // lista va solo en el primer cuadro (un número por
+                // ítem, aunque ocupe varios renglones).
+                let lista_cuadro = if cuadros.is_empty() { lista } else { None };
+                if lista_cuadro.is_some() {
+                    let mut quitar = 0usize;
+                    let texto_fila: String =
+                        corridas_fila.iter().map(|c| c.texto.as_str()).collect();
+                    let t = texto_fila.trim_start();
+                    quitar += texto_fila.len() - t.len();
+                    let mut resto = t;
+                    if resto.starts_with(|c: char| c.is_ascii_digit()) {
+                        resto = resto.trim_start_matches(|c: char| c.is_ascii_digit());
+                        if let Some(r) = resto.strip_prefix(['.', ')']) {
+                            resto = r;
+                        }
+                    } else if let Some(r) = resto.strip_prefix(['•', '·', '-', '–']) {
+                        resto = r;
+                    } else {
+                        let mut chars = resto.chars();
+                        if let (Some(c), Some(d)) = (chars.next(), chars.next()) {
+                            if c.is_alphabetic() && (d == '.' || d == ')') {
+                                resto = chars.as_str();
+                            }
+                        }
+                    }
+                    quitar += t.len() - resto.len();
+                    quitar += resto.len() - resto.trim_start().len();
+                    for c in corridas_fila.iter_mut() {
+                        if quitar == 0 {
+                            break;
+                        }
+                        let n = quitar.min(c.texto.len());
+                        c.texto.drain(..n);
+                        quitar -= n;
+                    }
+                    corridas_fila.retain(|c| !c.texto.is_empty());
+                }
                 let cuadro = Bloque::CuadroTexto {
                     x_pt: x0,
                     y_pt: base - tam,
@@ -1289,12 +1987,13 @@ pub(crate) fn recoger_etiquetas_en_dibujos(
                     parrafos: vec![ParrafoTexto {
                         corridas: corridas_fila,
                         estilo,
-                        lista: None,
+                        lista: lista_cuadro,
                         centrado: false,
                     }],
                     borde: None,
                     relleno: None,
                     sobre_foto: true,
+                    rotacion_grados: 0.0,
                     // (v0.53) Ancla absoluta por defecto; el bucle
                     // v0.53 la pasa a párrafo y el pase de anclaje
                     // la convierte a dx/dy.
@@ -3620,6 +4319,7 @@ mod pruebas {
             polilineas: vec![],
             espacio_antes_pt: 0.0,
             texto_dentro: Vec::new(),
+            de_racimo: false,
         }
     }
 
@@ -3918,6 +4618,7 @@ mod pruebas_fondos_pie_w4 {
                 polilineas: vec![],
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
+                de_racimo: false,
             },
             y,
         )
@@ -4175,6 +4876,7 @@ mod pruebas_texto_en_formas {
                 polilineas,
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
+                de_racimo: false,
             },
             y,
         )
@@ -4431,6 +5133,26 @@ mod pruebas_texto_en_formas {
         assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 0);
         assert_eq!(bloques.len(), 2);
     }
+
+    #[test]
+    fn r49_panel_en_pagina_multicolumna_recoge_su_texto() {
+        // (v0.67, R49) Página a dos columnas: a la misma baseline
+        // del texto del panel (columna izquierda) hay texto de la
+        // otra columna. Sin ventana, la igualdad exacta mezclaba
+        // ambas columnas y el párrafo no se recogía aunque estaba
+        // entero dentro de su panel.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            forma(FormaNativa::Rectangulo, 60.0, 100.0, 220.0, 60.0, false, false, vec![]),
+            parrafo("Texto del panel", 130.0, 10.0),
+        ];
+        let fragmentos = vec![
+            frag("Texto del panel", 80.0, 130.0, 10.0, 90.0),
+            frag("otra columna", 340.0, 130.0, 10.0, 90.0),
+        ];
+        assert_eq!(recoger_texto_en_formas(&mut bloques, &fragmentos, 612.0), 1);
+        assert_eq!(bloques.len(), 1, "queda solo el panel con su texto");
+        assert_eq!(textos_en(&bloques[0].0), vec!["Texto del panel".to_string()]);
+    }
 }
 
 #[cfg(test)]
@@ -4665,5 +5387,173 @@ mod pruebas_etiquetas_en_dibujos {
         } else {
             panic!("el segundo bloque debe ser CuadroTexto");
         }
+    }
+
+    #[test]
+    fn r49_etiqueta_en_pagina_multicolumna_se_recoge() {
+        // (v0.67, R49) Igual en R23: la etiqueta está entera en la
+        // caja del dibujo (columna izquierda), pero a su baseline
+        // hay texto de la otra columna; sin ventana la igualdad
+        // exacta fallaba y la etiqueta quedaba suelta.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            dibujo(60.0, 80.0, 220.0, 180.0),
+            parrafo("MinerU", 120.0, 6.6),
+        ];
+        let fragmentos = vec![
+            frag("MinerU", 100.0, 120.0, 6.6, 40.0),
+            frag("texto de la otra columna", 340.0, 120.0, 10.0, 150.0),
+        ];
+        assert_eq!(
+            recoger_etiquetas_en_dibujos(&mut bloques, &fragmentos, &Config::default()),
+            1
+        );
+        assert_eq!(bloques.len(), 2, "dibujo + 1 cuadro");
+        assert_eq!(texto_cuadro(&bloques[1].0), "MinerU");
+    }
+
+    #[test]
+    fn r51_identidad_sin_espacios_recoge_etiqueta() {
+        // (v0.68, R51) El párrafo reconstruido une «image-url» y los
+        // fragmentos traen «image - url»: misma secuencia de
+        // caracteres, distinta colocación de espacios. La etiqueta
+        // se recoge igual.
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            dibujo(60.0, 80.0, 434.0, 242.0),
+            parrafo("<img src=\"image-url\">", 120.0, 5.2),
+        ];
+        let fragmentos = vec![
+            frag("<img src=\"image", 100.0, 120.0, 5.2, 60.0),
+            frag("-", 162.0, 120.0, 5.2, 4.0),
+            frag("url\">", 168.0, 120.0, 5.2, 20.0),
+        ];
+        assert_eq!(
+            recoger_etiquetas_en_dibujos(&mut bloques, &fragmentos, &Config::default()),
+            1
+        );
+        assert_eq!(bloques.len(), 2, "dibujo + 1 cuadro");
+    }
+
+    #[test]
+    fn r51_item_de_lista_se_ata_conservando_numeracion() {
+        // (v0.68, R51) Ítem de lista dentro del dibujo: el marcador
+        // «4.» viene en el fragmento y el párrafo no lo lleva (lo
+        // genera Word). Se ata como cuadro con su lista y sin
+        // duplicar el número en el texto.
+        let (mut bloque, y) = parrafo("城市化问题", 120.0, 5.2);
+        if let Bloque::Parrafo { lista, .. } = &mut bloque {
+            *lista = Some(crate::documento_logico::Lista {
+                num_id: 7,
+                nivel: 0,
+                inicios: [Some(4), None, None],
+            });
+        }
+        let mut bloques: Vec<(Bloque, f32)> = vec![dibujo(60.0, 80.0, 434.0, 242.0), (bloque, y)];
+        let fragmentos = vec![frag("4. 城市化问题", 100.0, 120.0, 5.2, 60.0)];
+        assert_eq!(
+            recoger_etiquetas_en_dibujos(&mut bloques, &fragmentos, &Config::default()),
+            1
+        );
+        assert_eq!(bloques.len(), 2, "dibujo + 1 cuadro");
+        assert_eq!(texto_cuadro(&bloques[1].0), "城市化问题");
+        if let Bloque::CuadroTexto { parrafos, .. } = &bloques[1].0 {
+            let lista = parrafos[0].lista.expect("el cuadro conserva la lista");
+            assert_eq!(lista.num_id, 7);
+        } else {
+            panic!("el segundo bloque debe ser CuadroTexto");
+        }
+    }
+
+    fn caja_libre(x: f32, y: f32, ancho: f32, alto: f32) -> (Bloque, f32) {
+        (
+            Bloque::Forma {
+                forma: crate::pdf_entrada::FormaNativa::Libre,
+                x_pt: x,
+                y_pt: y,
+                ancho_pt: ancho,
+                alto_pt: alto,
+                grosor_pt: 1.0,
+                color_trazo: (0, 0, 0),
+                color_relleno: Some((255, 242, 204)),
+                con_trazo: true,
+                anclado: false,
+                detras: false,
+                ancla_parrafo: false,
+                rect_original: None,
+                polilineas: vec![vec![
+                    (0.0, 0.0),
+                    (ancho, 0.0),
+                    (ancho, alto),
+                    (0.0, alto),
+                    (0.0, 0.0),
+                ]],
+                espacio_antes_pt: 0.0,
+                texto_dentro: vec![],
+                de_racimo: false,
+            },
+            y,
+        )
+    }
+
+    /// (v0.72, R58) Nombre en párrafo del flujo dentro de una caja
+    /// cerrada: pasa a texto de la propia forma (viaja con ella al
+    /// repaginar) y el párrafo deja un espaciador de su altura.
+    #[test]
+    fn r58_nombre_en_parrafo_entra_en_su_caja() {
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            caja_libre(100.0, 100.0, 60.0, 20.0),
+            parrafo("Bruno", 114.0, 10.0),
+        ];
+        let fragmentos = vec![frag("Bruno", 110.0, 114.0, 10.0, 40.0)];
+        assert_eq!(recoger_nombres_en_cajas(&mut bloques, &fragmentos), 1);
+        if let Bloque::Forma {
+            texto_dentro,
+            anclado,
+            ancla_parrafo,
+            ..
+        } = &bloques[0].0
+        {
+            assert_eq!(texto_dentro.len(), 1);
+            assert_eq!(texto_dentro[0].corridas[0].texto, "Bruno");
+            assert!(*anclado && !*ancla_parrafo);
+        } else {
+            panic!("la caja debe seguir siendo Forma");
+        }
+        assert!(matches!(bloques[1].0, Bloque::Espaciador { .. }));
+    }
+
+    /// (v0.72, R58) Párrafo con dos nombres en fila, cada uno en su
+    /// caja: se reparte por palabras y cada caja recibe el suyo.
+    #[test]
+    fn r58_parrafo_con_dos_nombres_se_reparte() {
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            caja_libre(100.0, 100.0, 60.0, 20.0),
+            caja_libre(200.0, 100.0, 60.0, 20.0),
+            parrafo("Ana Carla", 114.0, 10.0),
+        ];
+        let fragmentos = vec![
+            frag("Ana", 105.0, 114.0, 10.0, 30.0),
+            frag("Carla", 210.0, 114.0, 10.0, 40.0),
+        ];
+        assert_eq!(recoger_nombres_en_cajas(&mut bloques, &fragmentos), 2);
+        for (i, esperado) in [(0usize, "Ana"), (1, "Carla")] {
+            if let Bloque::Forma { texto_dentro, .. } = &bloques[i].0 {
+                assert_eq!(texto_dentro[0].corridas[0].texto, esperado);
+            } else {
+                panic!("la caja debe seguir siendo Forma");
+            }
+        }
+    }
+
+    /// (v0.72, R58) Texto que no cabe en la caja (más ancho que
+    /// ella) no es su nombre: abstención, queda en el flujo.
+    #[test]
+    fn r58_texto_mas_ancho_que_la_caja_no_se_mueve() {
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            caja_libre(100.0, 100.0, 60.0, 20.0),
+            parrafo("NombreMuyLargo", 114.0, 10.0),
+        ];
+        let fragmentos = vec![frag("NombreMuyLargo", 80.0, 114.0, 10.0, 100.0)];
+        assert_eq!(recoger_nombres_en_cajas(&mut bloques, &fragmentos), 0);
+        assert!(matches!(bloques[1].0, Bloque::Parrafo { .. }));
     }
 }
