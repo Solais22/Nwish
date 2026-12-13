@@ -3,7 +3,7 @@
 //! Código movido sin cambios desde src/pdf_entrada.rs; solo
 //! cambia la visibilidad a `pub(crate)` y los imports.
 
-use crate::config::Config;
+use crate::config::{Config, ModoSalida};
 use crate::pdf_entrada::{Degradado, DibujoVectorial, FormaNativa, Fragmento, ImagenExtraida, ReglaHorizontal, ReglaVertical, Relleno};
 
 /// Un elemento del trazado actual, en coordenadas de página (y arriba).
@@ -160,6 +160,55 @@ pub(crate) fn es_rectangulo_redondeado(p: &[(f32, f32)]) -> bool {
     true
 }
 
+/// (v0.66, R46) Geometría de una elipse girada: ejes principales
+/// (PCA) de los puntos. Devuelve (ángulo en grados del eje mayor
+/// respecto a +x, semieje mayor, semieje menor) si los puntos
+/// encajan en esa elipse con tolerancia 0,08, como encaja_elipse.
+pub(crate) fn geometria_elipse(p: &[(f32, f32)]) -> Option<(f32, f32, f32)> {
+    if p.len() < 16 {
+        return None;
+    }
+    let n = p.len() as f32;
+    let (mx, my) = (
+        p.iter().map(|q| q.0).sum::<f32>() / n,
+        p.iter().map(|q| q.1).sum::<f32>() / n,
+    );
+    let (mut sxx, mut syy, mut sxy) = (0.0f32, 0.0f32, 0.0f32);
+    for q in p {
+        let (dx, dy) = (q.0 - mx, q.1 - my);
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+    }
+    // Ángulo del eje principal de la covarianza.
+    let ang = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    let (ca, sa) = (ang.cos(), ang.sin());
+    let (mut ru, mut rv) = (0.0f32, 0.0f32);
+    let proy: Vec<(f32, f32)> = p
+        .iter()
+        .map(|q| {
+            let (dx, dy) = (q.0 - mx, q.1 - my);
+            let u = dx * ca + dy * sa;
+            let v = -dx * sa + dy * ca;
+            ru = ru.max(u.abs());
+            rv = rv.max(v.abs());
+            (u, v)
+        })
+        .collect();
+    if ru < 2.0 || rv < 2.0 {
+        return None;
+    }
+    let encaja = proy.iter().all(|(u, v)| {
+        let t = (u / ru).powi(2) + (v / rv).powi(2);
+        (t - 1.0).abs() <= 0.08
+    });
+    if encaja {
+        Some((ang.to_degrees(), ru, rv))
+    } else {
+        None
+    }
+}
+
 /// Clasifica un dibujo por sus polilíneas (coordenadas locales, y
 /// hacia abajo) como forma nativa de Word (v0.10, regla híbrida):
 /// línea, rectángulo, triángulo o elipse. Cualquier otra cosa
@@ -224,11 +273,242 @@ pub fn agrupar_dibujos_densos(
         agrupar_logos_multicolor(&intermedia, fragmentos);
     let (salida, agrupados_3, racimos_3) =
         agrupar_compuestos_multicolor(&intermedia, config);
+    // (v0.72, R57) Fase 4: descomponer el racimo en formas libres
+    // por rachas de pintura cuando cabe (ver descomponer_racimo).
+    // Solo en modo fiel: en modo limpio las formas ancladas pasan a
+    // en línea y las hermanas, que comparten la caja del racimo, se
+    // apilarían ocupando cada una su altura entera; allí el racimo
+    // sigue como una sola imagen en línea, como antes.
+    let salida = if config.modo == ModoSalida::Fiel {
+        let mut expandida: Vec<DibujoVectorial> = Vec::with_capacity(salida.len());
+        for d in &salida {
+            match descomponer_racimo(d) {
+                Some(formas) => expandida.extend(formas),
+                None => expandida.push(d.clone()),
+            }
+        }
+        expandida
+    } else {
+        salida
+    };
     (
         salida,
         agrupados_1 + agrupados_2 + agrupados_3,
         racimos_1 + racimos_2 + racimos_3,
     )
+}
+
+/// (v0.72, R57) Tope de puntos de un racimo descomponible en formas
+/// libres. Medido en los controles: los racimos del PDF pesado que
+/// rasterizaban traen 65–939 puntos (18 de 20; los otros dos, 35.107
+/// y 35.684, son figuras densas), el árbol 10.298–12.878, Chromium
+/// 12.444–29.666 y primaria (monocromo) 8.467–63.388. Con 16.000
+/// entran el PDF pesado casi entero, el árbol y los mockups menores
+/// de Chromium, y los racimos densos de mapas/papers (decenas de
+/// miles de puntos) siguen como imagen, que es lo que protege al
+/// documento de cientos de miles de nodos.
+pub(crate) const MAX_PUNTOS_RACIMO_DESCOMPUESTO: usize = 16_000;
+/// (v0.72, R57) Tope de formas resultantes de un racimo: medido,
+/// las rachas de pintura de los controles van de 4 a 89 por racimo;
+/// por encima, el racimo es un compuesto denso y sigue imagen.
+pub(crate) const MAX_FORMAS_RACIMO: usize = 128;
+
+/// (v0.72, R57) Descompone un racimo que hoy rasteriza entero
+/// (forma=None: multicolor de las fases 2/3 o monocromo denso de la
+/// fase 1 que no cabía en un custGeom) en formas libres nativas,
+/// una por RACHA consecutiva de pintura en orden de dibujo: una
+/// forma libre lleva una sola pintura, y agrupar por pintura sin
+/// mirar el orden reordenaría las capas (medido: las pinturas se
+/// entrelazan en todos los controles — marco, pantalla, botón,
+/// pantalla —; las rachas superan a las pinturas siempre). Cada
+/// forma comparte la caja del racimo y lleva sus subcaminos en
+/// coordenadas locales de esa caja: posición y capas exactas, como
+/// la imagen que sustituye. Una racha que supera el tope de un
+/// custGeom (MAX_PUNTOS_FORMA_LIBRE) se parte en formas hermanas
+/// consecutivas por subcaminos (misma pintura, mismo orden: no se
+/// ve la costura). Devuelve None — el racimo sigue imagen — si no
+/// es un racimo rasterizado, si supera los topes medidos, si un
+/// subcamino solo no cabe en un custGeom (partirlo rompería su
+/// cierre y su relleno) o si un miembro es a su vez un racimo
+/// multicolor (no ocurre en las fases 2/3; ante la duda, imagen).
+fn descomponer_racimo(d: &DibujoVectorial) -> Option<Vec<DibujoVectorial>> {
+    if d.forma.is_some() {
+        return None;
+    }
+    // Miembros en orden de dibujo; el monocromo es su propio único
+    // miembro (una sola pintura, sus polilíneas ya locales).
+    let miembros: Vec<&DibujoVectorial> = match &d.grupo_multicolor {
+        Some(ms) => {
+            if ms.iter().any(|m| m.grupo_multicolor.is_some()) {
+                return None;
+            }
+            let mut v: Vec<&DibujoVectorial> = ms.iter().collect();
+            v.sort_by_key(|m| m.orden);
+            v
+        }
+        None => vec![d],
+    };
+    let clave = |m: &DibujoVectorial| {
+        (
+            m.color_trazo,
+            m.grosor_pt.to_bits(),
+            m.color_relleno,
+            m.con_trazo,
+            m.con_relleno,
+        )
+    };
+    // Subcaminos por racha, ya en coordenadas locales de la caja
+    // del racimo, con la pintura y el orden de la racha.
+    struct Racha<'a> {
+        pintura: &'a DibujoVectorial,
+        orden: u32,
+        subcaminos: Vec<Vec<(f32, f32)>>,
+        puntos: usize,
+        /// (v0.72, R58) Miembro que es una caja de diagrama (un
+        /// subcamino cerrado de 30–320 × 12–90 pt): sale como forma
+        /// propia con su caja, no como hermana del racimo, para que
+        /// el nombre que lleva dentro pueda emitirse en su
+        /// txbxContent y viaje con ella. El resto de miembros se
+        /// agrupa por rachas con la caja del racimo.
+        caja_propia: Option<&'a DibujoVectorial>,
+    }
+    let mut rachas: Vec<Racha> = Vec::new();
+    let mut puntos_total = 0usize;
+    for m in miembros {
+        for poli in &m.polilineas {
+            if poli.len() > MAX_PUNTOS_FORMA_LIBRE
+                || poli.iter().any(|(x, y)| !x.is_finite() || !y.is_finite())
+            {
+                return None;
+            }
+            puntos_total += poli.len();
+            if puntos_total > MAX_PUNTOS_RACIMO_DESCOMPUESTO {
+                return None;
+            }
+        }
+        let es_caja = d.grupo_multicolor.is_some()
+            && m.polilineas.len() == 1
+            && m.polilineas[0].len() >= 4
+            && ((m.polilineas[0][0].0 - m.polilineas[0][m.polilineas[0].len() - 1].0).powi(2)
+                + (m.polilineas[0][0].1 - m.polilineas[0][m.polilineas[0].len() - 1].1).powi(2))
+            .sqrt()
+                <= 0.05
+            && (22.0..=320.0).contains(&m.ancho_pt)
+            && (12.0..=90.0).contains(&m.alto_pt);
+        if es_caja {
+            let puntos_m: usize = m.polilineas.iter().map(|p| p.len()).sum();
+            rachas.push(Racha {
+                pintura: m,
+                orden: m.orden,
+                subcaminos: m.polilineas.clone(),
+                puntos: puntos_m,
+                caja_propia: Some(m),
+            });
+            continue;
+        }
+        let desplazados: Vec<Vec<(f32, f32)>> = m
+            .polilineas
+            .iter()
+            .map(|poli| {
+                poli.iter()
+                    .map(|(x, y)| (m.x + x - d.x, m.y + y - d.y))
+                    .collect()
+            })
+            .collect();
+        let puntos_m: usize = desplazados.iter().map(|p| p.len()).sum();
+        match rachas.last_mut() {
+            Some(r) if r.caja_propia.is_none() && clave(r.pintura) == clave(m) => {
+                r.subcaminos.extend(desplazados);
+                r.puntos += puntos_m;
+            }
+            _ => rachas.push(Racha {
+                pintura: m,
+                orden: m.orden,
+                subcaminos: desplazados,
+                puntos: puntos_m,
+                caja_propia: None,
+            }),
+        }
+    }
+    if rachas.is_empty() || puntos_total == 0 {
+        return None;
+    }
+    // (v0.72, guarda medida) Solo se descompone el racimo denso
+    // en puntos (> tope de un custGeom) con cajas de diagrama
+    // (≥8 miembros-caja): es el que necesita formas individuales
+    // para que cada nombre viva en su caja (R58). Descomponer
+    // también los racimos pequeños de capturas (PDF pesado:
+    // 65–939 puntos) regresaba la medición VERA (contención
+    // 0→5, etiquetas sueltas 1→7, huecos 5→6, métrica 478→697)
+    // sin ganancia visual medida: esos siguen imagen en v0.72 y
+    // su descomposición queda para cuando VERA mida el grupo
+    // descompuesto como la figura que sustituye.
+    let cajas = rachas.iter().filter(|r| r.caja_propia.is_some()).count();
+    if puntos_total <= MAX_PUNTOS_FORMA_LIBRE || cajas < 8 {
+        return None;
+    }
+    // Una forma por racha, partida por subcaminos si la racha no
+    // cabe en un custGeom.
+    let mut formas: Vec<DibujoVectorial> = Vec::new();
+    for r in rachas {
+        let mut trozo: Vec<Vec<(f32, f32)>> = Vec::new();
+        let mut puntos_trozo = 0usize;
+        let cerrar = |trozo: &mut Vec<Vec<(f32, f32)>>,
+                          formas: &mut Vec<DibujoVectorial>|
+         -> Option<()> {
+            if trozo.is_empty() {
+                return Some(());
+            }
+            if formas.len() >= MAX_FORMAS_RACIMO {
+                return None;
+            }
+            let (fx, fy, fancho, falto, de_racimo) = match r.caja_propia {
+                Some(m) => (m.x, m.y, m.ancho_pt, m.alto_pt, false),
+                None => (d.x, d.y, d.ancho_pt, d.alto_pt, true),
+            };
+            formas.push(DibujoVectorial {
+                x: fx,
+                y: fy,
+                ancho_pt: fancho,
+                alto_pt: falto,
+                color_trazo: r.pintura.color_trazo,
+                grosor_pt: r.pintura.grosor_pt,
+                con_trazo: r.pintura.con_trazo,
+                // Sin relleno pintado no hay relleno que emitir:
+                // un color_relleno residual rellenaría los
+                // subcaminos cerrados de la forma libre.
+                color_relleno: if r.pintura.con_relleno {
+                    r.pintura.color_relleno
+                } else {
+                    None
+                },
+                con_relleno: r.pintura.con_relleno,
+                forma: Some(FormaNativa::Libre),
+                polilineas: std::mem::take(trozo),
+                orden: r.orden,
+                rect_original: d.rect_original,
+                grupo_multicolor: None,
+                de_racimo,
+            });
+            Some(())
+        };
+        for poli in r.subcaminos {
+            if puntos_trozo + poli.len() > MAX_PUNTOS_FORMA_LIBRE
+                || trozo.len() >= MAX_SUBCAMINOS_FORMA_LIBRE
+            {
+                cerrar(&mut trozo, &mut formas)?;
+                puntos_trozo = 0;
+            }
+            puntos_trozo += poli.len();
+            trozo.push(poli);
+        }
+        cerrar(&mut trozo, &mut formas)?;
+    }
+    if formas.is_empty() {
+        None
+    } else {
+        Some(formas)
+    }
 }
 
 /// Fase 1 de agrupar_dibujos_densos (v0.15): racimos monocromos de
@@ -352,11 +632,15 @@ fn agrupar_densos_monocromo(
                 con_trazo: primero.con_trazo,
                 color_relleno: primero.color_relleno,
                 con_relleno: primero.con_relleno,
-                forma: None,
+                // (v0.66, R44) Racimo monocromo: una sola pintura,
+                // así que un custGeom lo representa entero si sus
+                // puntos caben; si no, None y rasteriza como antes.
+                forma: clasificar_forma(&polilineas),
                 polilineas,
                 orden: g.iter().map(|&i| dibujos[i].orden).min().unwrap_or(0),
                 rect_original: None,
                 grupo_multicolor: None,
+                de_racimo: false,
             });
             agrupados += g.len();
             racimos += 1;
@@ -575,6 +859,7 @@ fn agrupar_logos_multicolor(
                 grupo_multicolor: Some(
                     miembros.iter().map(|&i| dibujos[i].clone()).collect(),
                 ),
+                de_racimo: false,
             },
         ));
         agrupados += miembros.len();
@@ -876,6 +1161,7 @@ fn agrupar_compuestos_multicolor(
                 orden: orden_min,
                 rect_original: None,
                 grupo_multicolor: Some(g.iter().map(|&i| dibujos[i].clone()).collect()),
+                de_racimo: false,
             },
         ));
         agrupados += g.len();
@@ -936,7 +1222,48 @@ fn quitar_puntos_colineales(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
     v
 }
 
+/// (v0.66, R44) Tope de puntos de una forma libre custGeom: por
+/// encima, el trazado es un racimo denso (mapa/paper) y rasterizar
+/// protege el documento de miles de nodos; por debajo, la forma
+/// nativa conserva las coordenadas exactas y es editable.
+pub(crate) const MAX_PUNTOS_FORMA_LIBRE: usize = 4000;
+pub(crate) const MAX_SUBCAMINOS_FORMA_LIBRE: usize = 1024;
+
+/// ¿Caben estas polilíneas en un custGeom de Word sin deformar?
+fn cabe_en_forma_libre(polilineas: &[Vec<(f32, f32)>]) -> bool {
+    if polilineas.is_empty() || polilineas.len() > MAX_SUBCAMINOS_FORMA_LIBRE {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut utiles = 0usize;
+    for p in polilineas {
+        total += p.len();
+        if total > MAX_PUNTOS_FORMA_LIBRE {
+            return false;
+        }
+        if p.len() >= 2 && p.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
+            utiles += 1;
+        }
+    }
+    utiles > 0
+}
+
 pub(crate) fn clasificar_forma(polilineas: &[Vec<(f32, f32)>]) -> Option<FormaNativa> {
+    if let Some(simple) = clasificar_forma_simple(polilineas) {
+        return Some(simple);
+    }
+    // (v0.66, R44) Lo que no es figura simple ya no va a imagen por
+    // defecto: polilíneas, curvas aplanadas y conectores se emiten
+    // como forma libre con sus coordenadas. Solo el trazado que no
+    // cabe (racimo denso) sigue rasterizado.
+    if cabe_en_forma_libre(polilineas) {
+        Some(FormaNativa::Libre)
+    } else {
+        None
+    }
+}
+
+fn clasificar_forma_simple(polilineas: &[Vec<(f32, f32)>]) -> Option<FormaNativa> {
     if polilineas.len() != 1 {
         return None;
     }
@@ -986,7 +1313,7 @@ pub(crate) fn clasificar_forma(polilineas: &[Vec<(f32, f32)>]) -> Option<FormaNa
             }
         }
         _ => {
-            if pts.len() >= 16 && encaja_elipse(&pts) {
+            if pts.len() >= 16 && (encaja_elipse(&pts) || geometria_elipse(&pts).is_some()) {
                 Some(FormaNativa::Elipse)
             } else if es_rectangulo_redondeado(&pts) {
                 Some(FormaNativa::Rectangulo)
@@ -1595,6 +1922,7 @@ mod pruebas_logos {
             orden,
             rect_original: None,
             grupo_multicolor: None,
+            de_racimo: false,
         }
     }
 
@@ -2590,6 +2918,7 @@ mod pruebas_formas_v051 {
             orden,
             rect_original: None,
             grupo_multicolor: None,
+            de_racimo: false,
         }
     }
 
@@ -2624,7 +2953,8 @@ mod pruebas_formas_v051 {
     }
 
     /// Un pentágono de verdad (5 esquinas) no se convierte en
-    /// rectángulo ni en triángulo por quitar puntos.
+    /// rectángulo ni en triángulo por quitar puntos; desde v0.66
+    /// (R44) sale como forma libre con sus coordenadas, no imagen.
     #[test]
     fn pentagono_no_es_rectangulo() {
         let mut pts: Vec<(f32, f32)> = Vec::new();
@@ -2633,7 +2963,7 @@ mod pruebas_formas_v051 {
             pts.push((50.0 + 50.0 * a.cos(), 50.0 + 50.0 * a.sin()));
         }
         pts.push(pts[0]);
-        assert_eq!(clasificar_forma(&[pts]), None);
+        assert_eq!(clasificar_forma(&[pts]), Some(FormaNativa::Libre));
     }
 
     /// Una elipse (círculo de 64 puntos, r=50 y otro diminuto de
@@ -2692,8 +3022,8 @@ mod pruebas_formas_v051 {
     }
 
     /// (v0.61, R15) Un estadio (extremos totalmente redondos,
-    /// r = h/2) no tiene tramo recto en los lados cortos: queda
-    /// fuera, como límite declarado.
+    /// r = h/2) no tiene tramo recto en los lados cortos: no es
+    /// rectángulo redondeado; desde v0.66 (R44) es forma libre.
     #[test]
     fn estadio_no_es_rectangulo_redondeado() {
         use std::f32::consts::PI;
@@ -2711,7 +3041,25 @@ mod pruebas_formas_v051 {
             pts.push((x0 + r + r * a.cos(), y0 + r + r * a.sin()));
         }
         pts.push(pts[0]);
-        assert_eq!(clasificar_forma(&[pts]), None);
+        assert_eq!(clasificar_forma(&[pts]), Some(FormaNativa::Libre));
+    }
+
+    /// (v0.66, R44) Un conector en L (polilínea abierta no colineal)
+    /// y un trazado de varios subcaminos son forma libre; un racimo
+    /// que supera el tope de puntos sigue a imagen.
+    #[test]
+    fn conector_y_multicamino_son_forma_libre() {
+        let ele = vec![vec![(0.0, 0.0), (50.0, 0.0), (50.0, 40.0)]];
+        assert_eq!(clasificar_forma(&ele), Some(FormaNativa::Libre));
+        let multi = vec![
+            vec![(0.0, 0.0), (10.0, 10.0), (20.0, 0.0)],
+            vec![(0.0, 20.0), (20.0, 20.0), (10.0, 30.0), (0.0, 20.0)],
+        ];
+        assert_eq!(clasificar_forma(&multi), Some(FormaNativa::Libre));
+        let denso: Vec<(f32, f32)> = (0..=MAX_PUNTOS_FORMA_LIBRE)
+            .map(|i| (i as f32, (i % 7) as f32))
+            .collect();
+        assert_eq!(clasificar_forma(&[denso]), None);
     }
 
     /// Relleno y trazo del mismo camino se fusionan en una sola forma
@@ -2787,6 +3135,7 @@ mod pruebas_formas_v051 {
             orden: 26,
             rect_original: None,
             grupo_multicolor: None,
+            de_racimo: false,
         }
     }
 
@@ -2837,4 +3186,99 @@ mod pruebas_formas_v051 {
         ));
     }
 
+
+    fn dibujo_prueba(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        trazo: (u8, u8, u8),
+        relleno: Option<(u8, u8, u8)>,
+        con_trazo: bool,
+        forma: Option<FormaNativa>,
+        orden: u32,
+    ) -> DibujoVectorial {
+        DibujoVectorial {
+            x,
+            y,
+            ancho_pt: w,
+            alto_pt: h,
+            color_trazo: trazo,
+            grosor_pt: 0.25,
+            con_trazo,
+            color_relleno: relleno,
+            con_relleno: relleno.is_some(),
+            forma,
+            polilineas: vec![vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h), (0.0, 0.0)]],
+            orden,
+            rect_original: None,
+            grupo_multicolor: None,
+            de_racimo: false,
+        }
+    }
+
+
+    /// (v0.72, R57) Racimo denso de diagrama: 8 cajas cerradas y
+    /// trazos densos entrelazados en dos pinturas. Se descompone:
+    /// cada caja sale forma propia (para llevar su nombre, R58) y
+    /// el resto en formas libres por rachas de pintura.
+    #[test]
+    fn racimo_denso_con_cajas_se_descompone() {
+        let mut miembros: Vec<DibujoVectorial> = Vec::new();
+        for k in 0..8 {
+            miembros.push(dibujo_prueba(
+                60.0 + (k % 4) as f32 * 110.0,
+                100.0 + (k / 4) as f32 * 60.0,
+                60.0,
+                20.0,
+                (0, 0, 0),
+                Some((255, 242, 204)),
+                true,
+                Some(FormaNativa::Libre),
+                k as u32,
+            ));
+        }
+        // Trazos densos entrelazados: 2 miembros de 2500 puntos.
+        for (j, color) in [(0u32, (200, 0, 0)), (1, (0, 0, 200))] {
+            let mut d = dibujo_prueba(50.0, 90.0, 450.0, 120.0, color, None, true, None, 10 + j);
+            d.polilineas = vec![(0..2500)
+                .map(|i| (i as f32 * 0.18, (i % 50) as f32 * 2.0))
+                .collect()];
+            miembros.push(d);
+        }
+        let mut racimo = dibujo_prueba(50.0, 90.0, 450.0, 120.0, (0, 0, 0), None, false, None, 0);
+        racimo.polilineas = vec![];
+        racimo.grupo_multicolor = Some(miembros);
+        let salida = descomponer_racimo(&racimo).expect("el racimo denso con cajas se descompone");
+        let cajas = salida.iter().filter(|d| !d.de_racimo).count();
+        let hermanas = salida.iter().filter(|d| d.de_racimo).count();
+        assert_eq!(cajas, 8, "cada caja sale forma propia");
+        assert!(hermanas >= 2, "los trazos salen por rachas: {hermanas}");
+        assert!(salida.iter().all(|d| d.forma.is_some()));
+    }
+
+    /// (v0.72, R57 guarda) Racimo pequeño de captura (pocos
+    /// puntos): sigue imagen; descomponerlo regresaba la
+    /// medición VERA sin ganancia visual.
+    #[test]
+    fn racimo_pequeno_sigue_imagen() {
+        let mut miembros: Vec<DibujoVectorial> = Vec::new();
+        for k in 0..10 {
+            miembros.push(dibujo_prueba(
+                60.0 + (k % 5) as f32 * 90.0,
+                100.0 + (k / 5) as f32 * 60.0,
+                60.0,
+                20.0,
+                (0, 0, 0),
+                Some((255, 255, 255)),
+                true,
+                Some(FormaNativa::Libre),
+                k as u32,
+            ));
+        }
+        let mut racimo = dibujo_prueba(50.0, 90.0, 450.0, 120.0, (0, 0, 0), None, false, None, 0);
+        racimo.polilineas = vec![];
+        racimo.grupo_multicolor = Some(miembros);
+        assert!(descomponer_racimo(&racimo).is_none());
+    }
 }

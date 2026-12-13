@@ -631,6 +631,7 @@ impl<'a> Interprete<'a> {
             orden: self.siguiente_orden(),
             rect_original: None,
             grupo_multicolor: None,
+            de_racimo: false,
         })
     }
 

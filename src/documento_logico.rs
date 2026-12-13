@@ -547,6 +547,13 @@ pub enum Bloque {
         /// la forma (wps:txbxContent), no como párrafos sueltos.
         /// Vacío = la forma no contiene texto.
         texto_dentro: Vec<ParrafoTexto>,
+        /// (v0.72, R57) Racha de un racimo descompuesto: comparte
+        /// caja con sus hermanas consecutivas y entre todas son UNA
+        /// figura (la que antes era una imagen agrupada). VERA la
+        /// mide como un solo elemento y el escritor la nombra
+        /// «Racimo N» para que la geometría del borrador la
+        /// reconozca. false = forma normal.
+        de_racimo: bool,
     },
     /// Cuadro de texto real de Word (v0.11): el texto de un rectángulo
     /// dibujado del PDF (o de una anotación /FreeText) va dentro de un
@@ -579,6 +586,13 @@ pub enum Bloque {
         /// invisible). Un cuadro sobre la página blanca (pie de
         /// figura) lleva false y su texto claro sí se oscurece.
         sobre_foto: bool,
+        /// Giro del cuadro en grados horarios de Word (v0.71, R56):
+        /// 0 = horizontal (lo de siempre); 90/270 = texto lateral
+        /// rotado del PDF, emitido con a:xfrm rot y la caja envolvente
+        /// intercambiada. ancho_pt/alto_pt son el tamaño SIN girar
+        /// (largo del renglón × alto del renglón) y x_pt/y_pt la
+        /// esquina superior-izquierda de la caja ya girada.
+        rotacion_grados: f32,
         /// Ancla relativa al párrafo portador (v0.53, ver el
         /// comentario de la variante): true = x_pt/y_pt son
         /// desplazamientos desde el portador; false = coordenadas
@@ -1004,6 +1018,8 @@ pub struct ReporteReconstruccion {
     pub formas_rectangulos: usize,
     pub formas_triangulos: usize,
     pub formas_elipses: usize,
+    /// (v0.66, R44) Formas libres custGeom (polilíneas/curvas).
+    pub formas_libres: usize,
     /// Fragmentos de texto invisible descartados (Tr 3-7, v0.11).
     pub texto_invisible: usize,
     /// Superíndices y subíndices escritos (v0.11).

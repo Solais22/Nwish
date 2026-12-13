@@ -111,9 +111,17 @@ pub struct Config {
     /// (`medir_parrafos`, `medir_tablas`): era TOL_SANGRIA_PT.
     /// Cableado en v0.42.
     pub comparador_tol_sangria_pt: f32,
-    /// Máximo de pasadas comparar→ajustar→volver a medir
-    /// (`comparar_y_ajustar`): era MAX_PASADAS. Cableado en v0.42.
+    /// Rondas de comprobación VERA por conversión
+    /// (`comparar_y_ajustar`): analizar → el motor reacomoda →
+    /// analizar → corregir → análisis final → último ajuste
+    /// (orden del usuario 2026-12-12, v0.64 R38; antes 2 pasadas).
     pub comparador_max_pasadas: usize,
+    /// Tope (pt) de la corrección de un hueco vertical en una
+    /// ronda (`medir_huecos`, v0.64 R39): el motor mueve el
+    /// espacio-antes del elemento siguiente como máximo esto por
+    /// ronda; el resto se corrige en las rondas siguientes si la
+    /// medición lo sigue pidiendo.
+    pub comparador_tope_hueco_pt: f32,
     /// Fracción mínima (0..1) del área visible de una imagen que
     /// cruza el CropBox para recortarla: si lo visible es menos que
     /// esto, la imagen se conserva entera (v0.43, punto 8 — la Fig
@@ -215,7 +223,8 @@ impl Default for Config {
             comparador_tol_ajuste_pt: 0.5,
             comparador_umbral_sangria_pt: 5.0,
             comparador_tol_sangria_pt: 1.0,
-            comparador_max_pasadas: 2,
+            comparador_max_pasadas: 3,
+            comparador_tope_hueco_pt: 12.0,
             cropbox_min_visible_frac: 0.25,
             comparador_max_correccion_pt: 12.0,
             comparador_factor_desempate: 3.0,
@@ -258,7 +267,8 @@ mod pruebas_config {
         assert!((c.comparador_tol_ajuste_pt - 0.5).abs() < 0.001);
         assert!((c.comparador_umbral_sangria_pt - 5.0).abs() < 0.001);
         assert!((c.comparador_tol_sangria_pt - 1.0).abs() < 0.001);
-        assert_eq!(c.comparador_max_pasadas, 2);
+        assert_eq!(c.comparador_max_pasadas, 3);
+        assert!((c.comparador_tope_hueco_pt - 12.0).abs() < 0.001);
         assert!((c.comparador_max_correccion_pt - 12.0).abs() < 0.001);
         assert!((c.comparador_factor_desempate - 3.0).abs() < 0.001);
         assert!((c.comparador_tope_parrafo_factor - 0.9).abs() < 0.001);
@@ -297,7 +307,8 @@ mod pruebas_config {
         c.modo = ModoSalida::Limpio;
         assert_eq!(c.modo, ModoSalida::Limpio);
         assert!((c.hueco_segmento_min_pt - 10.0).abs() < 0.001);
-        assert_eq!(c.comparador_max_pasadas, 2);
+        assert_eq!(c.comparador_max_pasadas, 3);
+        assert!((c.comparador_tope_hueco_pt - 12.0).abs() < 0.001);
         assert_eq!(Config::default().modo, ModoSalida::Fiel);
     }
 }

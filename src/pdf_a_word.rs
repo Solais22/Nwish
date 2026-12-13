@@ -132,6 +132,8 @@ pub struct ReporteConversion {
     pub formas_rectangulos: usize,
     pub formas_triangulos: usize,
     pub formas_elipses: usize,
+    /// (v0.66, R44) Formas libres custGeom (polilíneas/curvas).
+    pub formas_libres: usize,
     /// Fragmentos de texto invisible descartados (Tr 3-7, v0.11).
     pub texto_invisible: usize,
     /// Páginas que solo traían texto invisible (v0.11).
@@ -569,12 +571,27 @@ impl ReporteConversion {
         }
         if self.formas_nativas > 0 {
             s.push_str(&format!(
-                "Formas nativas de Word: {} (líneas: {}, rectángulos: {}, triángulos: {}, elipses: {})\n",
+                "Formas nativas de Word: {} (líneas: {}, rectángulos: {}, triángulos: {}, elipses: {}, libres: {})\n",
                 self.formas_nativas,
                 self.formas_lineas,
                 self.formas_rectangulos,
                 self.formas_triangulos,
-                self.formas_elipses
+                self.formas_elipses,
+                self.formas_libres
+            ));
+        }
+        // (v0.66, R43) Métrica permanente de tipo: trazos vectoriales
+        // emitidos como forma nativa editable contra rasterizados a
+        // imagen. Sin esta línea, rasterizar contaba como acierto y
+        // el hueco fue invisible 65 versiones.
+        let trazos = self.formas_nativas + self.dibujos_rasterizados;
+        if trazos > 0 {
+            s.push_str(&format!(
+                "Trazos vectoriales: {} nativos ({:.1}%) / {} rasterizados a imagen ({:.1}%)\n",
+                self.formas_nativas,
+                100.0 * self.formas_nativas as f32 / trazos as f32,
+                self.dibujos_rasterizados,
+                100.0 * self.dibujos_rasterizados as f32 / trazos as f32
             ));
         }
         if self.texto_invisible > 0 {
@@ -711,7 +728,7 @@ impl ReporteConversion {
         // Dibujos densos agrupados (v0.15, Paquete C).
         if self.racimos_dibujos > 0 {
             s.push_str(&format!(
-                "Dibujos densos agrupados: {} trazos en {} racimo(s) rasterizado(s) (en vez de miles de formas/imágenes sueltas)\n",
+                "Dibujos densos agrupados: {} trazos en {} racimo(s) (formas libres por rachas de pintura cuando el racimo cabe, R57; imagen si es denso)\n",
                 self.dibujos_agrupados, self.racimos_dibujos
             ));
         }
@@ -1421,6 +1438,7 @@ fn convertir_pdf_a_word_interno(
     reporte.formas_rectangulos = rep_rec.formas_rectangulos;
     reporte.formas_triangulos = rep_rec.formas_triangulos;
     reporte.formas_elipses = rep_rec.formas_elipses;
+    reporte.formas_libres = rep_rec.formas_libres;
     reporte.texto_invisible += rep_rec.texto_invisible;
     reporte.superindices = rep_rec.superindices;
     reporte.subindices = rep_rec.subindices;
@@ -1511,7 +1529,7 @@ fn convertir_pdf_a_word_interno(
 
     // VERA (v0.41): tercer paso — escribe el borrador,
     // lo relee y ajusta anclas, sangrías de párrafo y de tabla contra
-    // la geometría del PDF (máximo 2 pasadas). Si algo falla, el
+    // la geometría del PDF (3 comprobaciones VERA con reacomodo, v0.64 R38).
     // fallback es el borrador sin ajustar: nunca hace fallar la
     // conversión. En modo limpio (v0.43) se salta entero: VERA ajusta
     // sangrías medidas y reinyectaría en el documento limpio

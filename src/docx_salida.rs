@@ -1301,6 +1301,64 @@ fn xml_texto_dentro(parrafos: &[ParrafoTexto], ctx: &Ctx) -> String {
 /// `contenido` (v0.60, R12) es el texto dentro de la forma, ya
 /// renderizado (ver xml_texto_dentro): si no está vacío, la forma
 /// lleva txBox="1" y un wps:txbx con ese contenido tras bodyPr.
+/// (v0.66, R46) Rotación de un rectángulo o elipse girados:
+/// (lado_a_pt, lado_b_pt, grados) con los lados reales de la forma
+/// sin girar, o None si va alineada a los ejes (emisión de siempre).
+/// El rectángulo se reconoce por sus 4 esquinas (es_rectangulo ya
+/// era invariante a rotación; la emisión lo enderezaba en su caja
+/// envolvente y cambiaba la figura). La elipse, por sus ejes
+/// principales. Word gira la forma sobre su centro con rot en el
+/// xfrm (60000avos de grado, sentido horario con y hacia abajo,
+/// como el PDF): el centro de la caja envolvente es el centro de
+/// la forma, así que conservar el centro conserva la posición.
+fn rotacion_forma(
+    forma: crate::pdf_entrada::FormaNativa,
+    polilineas: &[Vec<(f32, f32)>],
+) -> Option<(f32, f32, f32)> {
+    use crate::pdf_entrada::FormaNativa;
+    let p = polilineas.first()?;
+    let (lado_a, lado_b, mut grados) = match forma {
+        FormaNativa::Rectangulo => {
+            let mut pts: Vec<(f32, f32)> = p.clone();
+            if pts.len() > 1
+                && (pts[0].0 - pts[pts.len() - 1].0).abs() <= 0.05
+                && (pts[0].1 - pts[pts.len() - 1].1).abs() <= 0.05
+            {
+                pts.pop();
+            }
+            pts.dedup_by(|a, b| {
+                ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt() <= 0.01
+            });
+            if pts.len() != 4 {
+                return None;
+            }
+            let a = (pts[1].0 - pts[0].0, pts[1].1 - pts[0].1);
+            let b = (pts[2].0 - pts[1].0, pts[2].1 - pts[1].1);
+            (
+                (a.0 * a.0 + a.1 * a.1).sqrt(),
+                (b.0 * b.0 + b.1 * b.1).sqrt(),
+                a.1.atan2(a.0).to_degrees(),
+            )
+        }
+        FormaNativa::Elipse => {
+            let (grados, ru, rv) =
+                crate::pdf_entrada_dibujos::geometria_elipse(p)?;
+            (2.0 * ru, 2.0 * rv, grados)
+        }
+        _ => return None,
+    };
+    while grados > 90.0 {
+        grados -= 180.0;
+    }
+    while grados <= -90.0 {
+        grados += 180.0;
+    }
+    if grados.abs() <= 0.5 || lado_a < 1.0 || lado_b < 1.0 {
+        return None;
+    }
+    Some((lado_a, lado_b, grados))
+}
+
 fn xml_forma_grafico(
     forma: crate::pdf_entrada::FormaNativa,
     ext_ancho_pt: f32,
@@ -1314,6 +1372,7 @@ fn xml_forma_grafico(
     polilineas: &[Vec<(f32, f32)>],
     id_dibujo: u32,
     contenido: &str,
+    de_racimo: bool,
 ) -> String {
     use crate::pdf_entrada::FormaNativa;
     let (cx, cy, flip, geom) = match forma {
@@ -1351,18 +1410,38 @@ fn xml_forma_grafico(
                 "<a:prstGeom prst=\"line\"><a:avLst/></a:prstGeom>".to_string(),
             )
         }
-        FormaNativa::Rectangulo => (
-            emu(ext_ancho_pt).max(1),
-            emu(ext_alto_pt).max(1),
-            String::new(),
-            "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>".to_string(),
-        ),
-        FormaNativa::Elipse => (
-            emu(ext_ancho_pt).max(1),
-            emu(ext_alto_pt).max(1),
-            String::new(),
-            "<a:prstGeom prst=\"ellipse\"><a:avLst/></a:prstGeom>".to_string(),
-        ),
+        FormaNativa::Rectangulo | FormaNativa::Elipse => {
+            let prst = if forma == FormaNativa::Rectangulo {
+                "rect"
+            } else {
+                "ellipse"
+            };
+            // (v0.66, R46) Girada: ext = lados reales (escalados si
+            // la extensión en línea venía capada) y rot en el xfrm.
+            match rotacion_forma(forma, polilineas) {
+                Some((lado_a, lado_b, grados)) => {
+                    let escala = if caja_ancho_pt > 0.0 && caja_alto_pt > 0.0 {
+                        (ext_ancho_pt / caja_ancho_pt)
+                            .min(ext_alto_pt / caja_alto_pt)
+                            .min(1.0)
+                    } else {
+                        1.0
+                    };
+                    (
+                        emu(lado_a * escala).max(1),
+                        emu(lado_b * escala).max(1),
+                        format!(" rot=\"{}\"", (grados * 60000.0).round() as i64),
+                        format!("<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>"),
+                    )
+                }
+                None => (
+                    emu(ext_ancho_pt).max(1),
+                    emu(ext_alto_pt).max(1),
+                    String::new(),
+                    format!("<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>"),
+                ),
+            }
+        }
         FormaNativa::Triangulo => {
             // Esquinas exactas del trazado, normalizadas a 0..100000
             // de la caja original. Si no hay 3 esquinas (no debería
@@ -1416,6 +1495,66 @@ fn xml_forma_grafico(
                 geom,
             )
         }
+        // (v0.66, R44) Forma libre: custGeom con un a:path por
+        // subcamino, puntos normalizados a 0..100000 de la caja
+        // original. Subcamino cerrado: close y relleno normal;
+        // abierto (conector): fill="none" para que Word no lo
+        // cierre rellenándolo. La caja puede tener un lado nulo
+        // (polilínea vertical/horizontal): se normaliza contra
+        // 0,01 pt y la extensión lleva al menos el grosor.
+        FormaNativa::Libre => {
+            let ancho = caja_ancho_pt.max(0.01);
+            let alto = caja_alto_pt.max(0.01);
+            let mut caminos = String::new();
+            for p in polilineas {
+                let mut pts: Vec<(f32, f32)> = p.clone();
+                pts.dedup_by(|a, b| {
+                    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt() <= 0.01
+                });
+                if pts.len() < 2 {
+                    continue;
+                }
+                let cerrado = ((pts[0].0 - pts[pts.len() - 1].0).powi(2)
+                    + (pts[0].1 - pts[pts.len() - 1].1).powi(2))
+                .sqrt()
+                    <= 0.05;
+                if cerrado && pts.len() > 2 {
+                    pts.pop();
+                }
+                let mut camino = String::new();
+                for (i, (x, y)) in pts.iter().enumerate() {
+                    let nx = ((x / ancho) * 100000.0).round().clamp(0.0, 100000.0) as i64;
+                    let ny = ((y / alto) * 100000.0).round().clamp(0.0, 100000.0) as i64;
+                    if i == 0 {
+                        camino.push_str(&format!(
+                            "<a:moveTo><a:pt x=\"{nx}\" y=\"{ny}\"/></a:moveTo>"
+                        ));
+                    } else {
+                        camino.push_str(&format!(
+                            "<a:lnTo><a:pt x=\"{nx}\" y=\"{ny}\"/></a:lnTo>"
+                        ));
+                    }
+                }
+                if cerrado {
+                    caminos.push_str(&format!(
+                        "<a:path w=\"100000\" h=\"100000\">{camino}<a:close/></a:path>"
+                    ));
+                } else {
+                    caminos.push_str(&format!(
+                        "<a:path w=\"100000\" h=\"100000\" fill=\"none\">{camino}</a:path>"
+                    ));
+                }
+            }
+            let geom = format!(
+                "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=\"0\" t=\"0\" r=\"100000\" b=\"100000\"/><a:pathLst>{caminos}</a:pathLst></a:custGeom>"
+            );
+            (
+                emu(ext_ancho_pt.max(grosor_pt)).max(1),
+                emu(ext_alto_pt.max(grosor_pt)).max(1),
+                String::new(),
+                geom,
+            )
+        }
     };
     let relleno = match color_relleno {
         Some((r, g, b)) => format!(
@@ -1446,17 +1585,34 @@ fn xml_forma_grafico(
     // (el panel NUEVO de oficio-2). Sin texto, el bodyPr queda
     // vacío como antes.
     let (cnv_sp_pr, txbx, body_pr) = if contenido.is_empty() {
-        ("<wps:cNvSpPr/>", String::new(), "<wps:bodyPr/>")
+        (
+            "<wps:cNvSpPr/>".to_string(),
+            String::new(),
+            "<wps:bodyPr/>".to_string(),
+        )
+    } else if forma == FormaNativa::Libre {
+        // (v0.72, R58) Caja de diagrama con su nombre dentro: el
+        // texto va centrado vertical en la caja (anchor="ctr") con
+        // márgenes internos mínimos, sin spAutoFit: la caja tiene
+        // su tamaño medido y no debe crecer ni desplazar el nombre
+        // a su borde superior.
+        (
+            "<wps:cNvSpPr txBox=\"1\"/>".to_string(),
+            format!("<wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx>"),
+            "<wps:bodyPr anchor=\"ctr\" lIns=\"18288\" rIns=\"18288\" tIns=\"0\" bIns=\"0\"/>"
+                .to_string(),
+        )
     } else {
         (
-            "<wps:cNvSpPr txBox=\"1\"/>",
+            "<wps:cNvSpPr txBox=\"1\"/>".to_string(),
             format!("<wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx>"),
-            "<wps:bodyPr><a:spAutoFit/></wps:bodyPr>",
+            "<wps:bodyPr><a:spAutoFit/></wps:bodyPr>".to_string(),
         )
     };
     format!(
-        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Forma {id}"/>{cnv_sp_pr}<wps:spPr><a:xfrm{flip}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>{geom}{relleno}{linea}</wps:spPr><wps:style><a:lnRef idx="0"><a:schemeClr val="tx1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></wps:style>{body_pr}{txbx}</wps:wsp></a:graphicData></a:graphic>"##,
+        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="{nombre} {id}"/>{cnv_sp_pr}<wps:spPr><a:xfrm{flip}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>{geom}{relleno}{linea}</wps:spPr><wps:style><a:lnRef idx="0"><a:schemeClr val="tx1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></wps:style>{body_pr}{txbx}</wps:wsp></a:graphicData></a:graphic>"##,
         id = id_dibujo,
+        nombre = if de_racimo { "Racimo" } else { "Forma" },
         cx = cx,
         cy = cy,
         flip = flip,
@@ -1503,22 +1659,35 @@ fn xml_forma_anclada(
     polilineas: &[Vec<(f32, f32)>],
     id_dibujo: u32,
     contenido: &str,
+    de_racimo: bool,
 ) -> String {
     let (y_pt, alto_pt) = if y_pt < 0.0 && !ancla_parrafo {
         (0.0, (alto_pt + y_pt).max(1.0))
     } else {
         (y_pt, alto_pt)
     };
+    // (v0.66, R46) Forma girada: la extensión es la de los lados
+    // reales y el offset se corre para conservar el centro de la
+    // caja envolvente (Word gira sobre el centro de la forma).
+    let (x_pt, y_pt, cx, cy) = match rotacion_forma(forma, polilineas) {
+        Some((lado_a, lado_b, _)) => (
+            x_pt + (ancho_pt - lado_a) / 2.0,
+            y_pt + (alto_pt - lado_b) / 2.0,
+            emu(lado_a).max(1),
+            emu(lado_b).max(1),
+        ),
+        None => {
+            let (cx, cy) = match forma {
+                crate::pdf_entrada::FormaNativa::Linea => {
+                    extension_linea(ancho_pt, alto_pt, ancho_pt, alto_pt, grosor_pt)
+                }
+                _ => (emu(ancho_pt).max(1), emu(alto_pt).max(1)),
+            };
+            (x_pt, y_pt, cx, cy)
+        }
+    };
     let ox = emu(x_pt);
     let oy = emu(y_pt);
-    // La extensión del ancla es la de la forma (para una línea, el
-    // lado nulo va con el grosor: ver extension_linea).
-    let (cx, cy) = match forma {
-        crate::pdf_entrada::FormaNativa::Linea => {
-            extension_linea(ancho_pt, alto_pt, ancho_pt, alto_pt, grosor_pt)
-        }
-        _ => (emu(ancho_pt).max(1), emu(alto_pt).max(1)),
-    };
     let grafico = xml_forma_grafico(
         forma,
         ancho_pt,
@@ -1532,6 +1701,7 @@ fn xml_forma_anclada(
         polilineas,
         id_dibujo,
         contenido,
+        de_racimo,
     );
     let detras_xml = if detras { "1" } else { "0" };
     // (v0.46, WF) REGLA 4: un rectángulo de color detrás del texto
@@ -1557,12 +1727,13 @@ fn xml_forma_anclada(
         ("page", "page")
     };
     format!(
-        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{rel_height}" behindDoc="{detras_xml}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rel_h}"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{rel_v}"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Forma {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
+        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{rel_height}" behindDoc="{detras_xml}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rel_h}"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{rel_v}"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="{nombre} {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
         ox = ox,
         oy = oy,
         cx = cx,
         cy = cy,
         id = id_dibujo,
+        nombre = if de_racimo { "Racimo" } else { "Forma" },
         grafico = grafico
     )
 }
@@ -1650,18 +1821,36 @@ fn xml_forma_en_linea(
     polilineas: &[Vec<(f32, f32)>],
     id_dibujo: u32,
     contenido: &str,
+    de_racimo: bool,
 ) -> String {
     // Misma regla que en el ancla: para una línea, el lado nulo de
     // la extensión va con el grosor (ver extension_linea).
-    let (cx, cy) = match forma {
-        crate::pdf_entrada::FormaNativa::Linea => extension_linea(
-            ancho_pt,
-            alto_pt,
-            caja_ancho_pt,
-            caja_alto_pt,
-            grosor_pt,
-        ),
-        _ => (emu(ancho_pt).max(1), emu(alto_pt).max(1)),
+    let (cx, cy) = match rotacion_forma(forma, polilineas) {
+        // (v0.66, R46) Girada en línea: extensión de los lados
+        // reales, escalada como en xml_forma_grafico.
+        Some((lado_a, lado_b, _)) => {
+            let escala = if caja_ancho_pt > 0.0 && caja_alto_pt > 0.0 {
+                (ancho_pt / caja_ancho_pt)
+                    .min(alto_pt / caja_alto_pt)
+                    .min(1.0)
+            } else {
+                1.0
+            };
+            (
+                emu(lado_a * escala).max(1),
+                emu(lado_b * escala).max(1),
+            )
+        }
+        None => match forma {
+            crate::pdf_entrada::FormaNativa::Linea => extension_linea(
+                ancho_pt,
+                alto_pt,
+                caja_ancho_pt,
+                caja_alto_pt,
+                grosor_pt,
+            ),
+            _ => (emu(ancho_pt).max(1), emu(alto_pt).max(1)),
+        },
     };
     let grafico = xml_forma_grafico(
         forma,
@@ -1676,12 +1865,14 @@ fn xml_forma_en_linea(
         polilineas,
         id_dibujo,
         contenido,
+        de_racimo,
     );
     format!(
-        r#"<w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="Forma {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:inline></w:drawing>"#,
+        r#"<w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="{nombre} {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:inline></w:drawing>"#,
         cx = cx,
         cy = cy,
         id = id_dibujo,
+        nombre = if de_racimo { "Racimo" } else { "Forma" },
         grafico = grafico
     )
 }
@@ -1903,6 +2094,8 @@ fn xml_cuadro_texto_grafico(
     alto_pt: f32,
     borde: Option<((u8, u8, u8), f32)>,
     relleno: Option<(u8, u8, u8)>,
+    // (v0.71, R56) Giro horario del cuadro (0 = horizontal).
+    rotacion_grados: f32,
     id_dibujo: u32,
     ctx: &Ctx,
 ) -> String {
@@ -1968,9 +2161,18 @@ fn xml_cuadro_texto_grafico(
             ));
         }
     }
+    // (v0.71, R56) El giro va en a:xfrm rot (60000avos de grado,
+    // horario, como en las formas de la v0.66); a:ext conserva el
+    // tamaño sin girar y wp:extent lleva la caja envolvente.
+    let rot_xml = if rotacion_grados.abs() > 0.5 {
+        format!(" rot=\"{}\"", (rotacion_grados * 60000.0).round() as i64)
+    } else {
+        String::new()
+    };
     format!(
-        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Cuadro de texto {id}"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{relleno}{linea}</wps:spPr><wps:bodyPr/><wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic>"##,
+        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Cuadro de texto {id}"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm{rot}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{relleno}{linea}</wps:spPr><wps:bodyPr/><wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic>"##,
         id = id_dibujo,
+        rot = rot_xml,
         cx = cx,
         cy = cy,
         relleno = relleno_xml,
@@ -1993,15 +2195,31 @@ fn xml_cuadro_texto_anclado(
     // (v0.53) Ancla relativa al párrafo portador: el cuadro viaja con
     // su texto al repaginar, como las formas con ancla_parrafo.
     ancla_parrafo: bool,
+    rotacion_grados: f32,
     id_dibujo: u32,
     ctx: &Ctx,
 ) -> String {
     let ox = emu(x_pt);
     let oy = emu(y_pt);
-    let cx = emu(ancho_pt).max(1);
-    let cy = emu(alto_pt).max(1);
-    let grafico =
-        xml_cuadro_texto_grafico(parrafos, ancho_pt, alto_pt, borde, relleno, id_dibujo, ctx);
+    // (v0.71, R56) Girado 90/270, la caja envolvente intercambia
+    // ancho y alto; el gráfico conserva el tamaño sin girar.
+    let girado = (rotacion_grados.abs() - 90.0).abs() < 1.0
+        || (rotacion_grados.abs() - 270.0).abs() < 1.0;
+    let (cx, cy) = if girado {
+        (emu(alto_pt).max(1), emu(ancho_pt).max(1))
+    } else {
+        (emu(ancho_pt).max(1), emu(alto_pt).max(1))
+    };
+    let grafico = xml_cuadro_texto_grafico(
+        parrafos,
+        ancho_pt,
+        alto_pt,
+        borde,
+        relleno,
+        rotacion_grados,
+        id_dibujo,
+        ctx,
+    );
     // (v0.53) Como xml_forma_anclada: relativa al portador (dx desde
     // el margen, dy desde el párrafo) o absoluta de página.
     let (rel_h, rel_v) = if ancla_parrafo {
@@ -2037,7 +2255,7 @@ fn xml_cuadro_texto_en_linea(
     let cx = emu(ancho_pt).max(1);
     let cy = emu(alto_pt).max(1);
     let grafico =
-        xml_cuadro_texto_grafico(parrafos, ancho_pt, alto_pt, borde, relleno, id_dibujo, ctx);
+        xml_cuadro_texto_grafico(parrafos, ancho_pt, alto_pt, borde, relleno, 0.0, id_dibujo, ctx);
     format!(
         r#"<w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="Cuadro de texto {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:inline></w:drawing>"#,
         cx = cx,
@@ -4055,6 +4273,7 @@ fn xml_dibujo_portador(
             ancla_parrafo,
             polilineas,
             texto_dentro,
+            de_racimo,
             ..
         } => {
             let d = xml_forma_anclada(
@@ -4072,6 +4291,7 @@ fn xml_dibujo_portador(
                 polilineas,
                 *id_dibujo,
                 &xml_texto_dentro(texto_dentro, ctx),
+                *de_racimo,
             );
             *id_dibujo += 1;
             Some(d)
@@ -4138,6 +4358,7 @@ fn xml_dibujo_portador(
             borde,
             relleno,
             ancla_parrafo,
+            rotacion_grados,
             anclado: true,
             ..
         } => {
@@ -4153,6 +4374,7 @@ fn xml_dibujo_portador(
                 *borde,
                 *relleno,
                 *ancla_parrafo,
+                *rotacion_grados,
                 *id_dibujo,
                 ctx,
             );
@@ -4860,6 +5082,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                                 polilineas,
                                 id_dibujo,
                                 "",
+                                false,
                             ));
                             id_dibujo += 1;
                             s.push_str("</w:r>");
@@ -4949,6 +5172,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 polilineas,
                 espacio_antes_pt,
                 texto_dentro,
+                de_racimo,
                 ..
             } => {
                 // (v0.60, R12) Texto dentro de la forma, ya
@@ -4989,6 +5213,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         polilineas,
                         id_dibujo,
                         &contenido,
+                        *de_racimo,
                     ));
                     id_dibujo += 1;
                     s.push_str("</w:r></w:p>");
@@ -5026,6 +5251,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         polilineas,
                         id_dibujo,
                         &contenido,
+                        *de_racimo,
                     ));
                     id_dibujo += 1;
                     s.push_str("</w:r></w:p>");
@@ -5040,6 +5266,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 borde,
                 relleno,
                 ancla_parrafo,
+                rotacion_grados,
                 anclado,
                 espacio_antes_pt,
                 ..
@@ -5074,6 +5301,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         *borde,
                         *relleno,
                         *ancla_parrafo,
+                        *rotacion_grados,
                         id_dibujo,
                         ctx,
                     ));
@@ -6439,6 +6667,7 @@ mod pruebas_portadores {
             polilineas: vec![],
             espacio_antes_pt: 0.0,
             texto_dentro: Vec::new(),
+            de_racimo: false,
         }
     }
 
@@ -6550,6 +6779,7 @@ mod pruebas_portadores {
             borde: None,
             relleno: None,
             sobre_foto: true,
+            rotacion_grados: 0.0,
             ancla_parrafo: true,
             anclado: true,
             espacio_antes_pt: 0.0,
@@ -7093,6 +7323,7 @@ mod pruebas_portadores {
             &[],
             1,
             "<w:p><w:r><w:t>Texto dentro</w:t></w:r></w:p>",
+            false,
         );
         assert!(con.contains("txBox=\"1\""), "con contenido lleva txBox: {}", con);
         assert!(con.contains("<wps:txbx>"), "con contenido lleva txbx: {}", con);
@@ -7117,6 +7348,7 @@ mod pruebas_portadores {
             &[],
             1,
             "",
+            false,
         );
         assert!(!sin.contains("txBox"), "sin contenido no lleva txBox: {}", sin);
         assert!(!sin.contains("<wps:txbx>"), "sin contenido no lleva txbx: {}", sin);

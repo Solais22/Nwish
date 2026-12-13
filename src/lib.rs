@@ -20,6 +20,7 @@ pub mod verificacion_visual;
 pub mod vera_ojos;
 pub mod pdf_reparacion;
 pub mod vera;
+pub mod relaciones;
 pub mod config;
 pub mod orden_ppr;
 pub mod documento_logico;

@@ -530,8 +530,11 @@ mod pruebas {
     #[test]
     fn r26_wordcraft_cli_por_variable_de_entorno() {
         // (v0.61, R26) $WORDCRAFT_CLI manda cuando existe.
-        let real = "/home/hatch/workspace/wordcraft/bin/wordcraft-0.20.1-linux-x86_64/bin/wordcraft-cli";
-        let r = resolver_wordcraft(Some(real.to_string()));
+        let real = std::env::current_exe()
+            .expect("ruta del ejecutable de pruebas")
+            .to_string_lossy()
+            .into_owned();
+        let r = resolver_wordcraft(Some(real.clone()));
         assert!(r.is_ok(), "la ruta real resuelve: {:?}", r);
         assert_eq!(r.unwrap().to_string_lossy(), real);
         // Y una ruta que no existe da error claro, no un fallo

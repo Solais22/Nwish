@@ -497,6 +497,10 @@ pub enum FormaNativa {
     Triangulo,
     /// Subcamino cerrado cuyos puntos encajan en una elipse.
     Elipse,
+    /// (v0.66, R44) Forma libre: polilíneas/curvas/conectores que no
+    /// son una figura simple pero caben en un custGeom de Word con
+    /// sus coordenadas exactas. Antes (v0.10) iban a imagen.
+    Libre,
 }
 
 /// Un dibujo de vectores del PDF (v0.9): un trazado pintado que no es
@@ -548,6 +552,14 @@ pub struct DibujoVectorial {
     /// y el grosor del racimo son los del primer miembro y solo
     /// valen como respaldo.
     pub grupo_multicolor: Option<Vec<DibujoVectorial>>,
+    /// (v0.72, R57) Forma libre descompuesta de un racimo: una
+    /// racha de pintura de un racimo que antes rasterizaba entero.
+    /// Comparte la caja del racimo con sus hermanas, así que se
+    /// ancla como el racimo agrupado (a su párrafo portador, en sus
+    /// coordenadas del PDF); en línea, cada hermana ocuparía la
+    /// altura entera del racimo y se apilarían. false = dibujo
+    /// normal.
+    pub de_racimo: bool,
 }
 
 impl DibujoVectorial {
@@ -2983,6 +2995,7 @@ mod pruebas_cropbox {
             orden: 0,
             rect_original: None,
             grupo_multicolor: None,
+            de_racimo: false,
         }
     }
 

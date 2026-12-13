@@ -632,6 +632,14 @@ pub(crate) fn hueco_entre(prev: &Fragmento, frag: &Fragmento) -> f32 {
 /// (regla v0.32) y el mínimo sería un espacio real. Se devuelve
 /// recortado a ≥ 0 (un hueco negativo es solape, no tracking).
 pub(crate) fn seguimiento_linea(fragmentos: &[Fragmento]) -> f32 {
+    let refs: Vec<&Fragmento> = fragmentos.iter().collect();
+    seguimiento_linea_refs(&refs)
+}
+
+/// Igual que `seguimiento_linea`, para quien ya tiene los fragmentos
+/// por referencia (v0.67, R47: el verificador y `vera::lineas_pdf`
+/// agrupan referencias y no deben clonar la línea para medirla).
+pub(crate) fn seguimiento_linea_refs(fragmentos: &[&Fragmento]) -> f32 {
     let trae_espacio_glifo = fragmentos
         .iter()
         .any(|f| !f.texto.is_empty() && f.texto.trim().is_empty());
@@ -640,7 +648,7 @@ pub(crate) fn seguimiento_linea(fragmentos: &[Fragmento]) -> f32 {
     }
     let mut min = f32::INFINITY;
     for par in fragmentos.windows(2) {
-        let h = hueco_entre(&par[0], &par[1]);
+        let h = hueco_entre(par[0], par[1]);
         if h < min {
             min = h;
         }
