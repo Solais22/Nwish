@@ -219,6 +219,38 @@ fn fondo_bloque(b: &Bloque, y: f32) -> Option<f32> {
 /// esto, al suprimir el pie del cuerpo la página parecía vacía abajo
 /// y el salto forzado volvía (el Chromium ganaba 4 páginas por 10
 /// saltos). 0.0 = la página no trae bloque repetido.
+/// ¿Es esta página una lámina de diagrama? (v0.72 R58, ampliada
+/// en v0.74 R67 con la métrica renderizada R63.)
+///
+/// Qué pasa, por qué pasa: el contenido de una lámina va anclado
+/// en coordenadas de página y el flujo de Word no reproduce su
+/// altura; si la página no cierra con salto, los portadores de la
+/// página siguiente caen en la anterior y todo el diagrama se
+/// corre una página al repaginar. La señal original (≥8 cajas
+/// con su nombre dentro y pocos párrafos) no veía las láminas de
+/// cadenas: nombres unidos por flechas en el flujo o en una
+/// rejilla, con pocas cajas con nombre. Señales, todas con pocos
+/// párrafos de texto (≤12; una página de prosa no entra):
+/// - ≥8 cajas con nombre (R58);
+/// - ≥3 cajas con nombre entre ≥15 formas (diagrama con parte de
+///   los nombres fuera de su caja);
+/// - ≥1 caja con nombre, ≥1 tabla (la rejilla) y ≥3 flechas en
+///   el texto de flujo (cadena de rótulos).
+fn pagina_de_diagrama(
+    cajas_con_nombre: usize,
+    parrafos_texto: usize,
+    formas_total: usize,
+    tablas_total: usize,
+    flechas: usize,
+) -> bool {
+    if parrafos_texto > 12 {
+        return false;
+    }
+    cajas_con_nombre >= 8
+        || (cajas_con_nombre >= 3 && formas_total >= 15)
+        || (cajas_con_nombre >= 1 && tablas_total >= 1 && flechas >= 3)
+}
+
 fn salto_pagina_necesario(
     bloques_pagina: &[(Bloque, f32)],
     alto_pagina_pt: f32,
@@ -4606,6 +4638,10 @@ pub fn reconstruir(
     // Etiquetas de página (/PageLabels) del PDF (v0.18): alimentan
     // el pgNumType de cada sección del .docx.
     etiquetas_pagina: &[crate::pdf_entrada::RangoEtiqueta],
+    // Índice de marcadores del PDF (v0.75, R72): cada entrada
+    // deja un marcador de navegación «indice_N» al inicio de su
+    // página destino. Sin índice visible inventado.
+    indice_marcadores: &[(String, u32, u32)],
     config: &Config,
 ) -> (DocumentoSalida, ReporteReconstruccion) {
     let mut doc = DocumentoSalida::default();
@@ -6132,6 +6168,22 @@ pub fn reconstruir(
             bloques_pagina.insert(pos, (marcador, 0.0));
             reporte.marcadores += 1;
         }
+        // (v0.75, R72) Marcadores del índice del PDF que apuntan
+        // a esta página: navegación heredada, sin índice visible.
+        for (k, (_titulo, pg, _nivel)) in indice_marcadores.iter().enumerate() {
+            if *pg == pagina.numero {
+                bloques_pagina.insert(
+                    0,
+                    (
+                        Bloque::Marcador {
+                            nombre: format!("indice_{}", k + 1),
+                        },
+                        0.0,
+                    ),
+                );
+                reporte.marcadores += 1;
+            }
+        }
         // Figuras en columna lateral (v0.31): el rectángulo de color
         // de la columna se suprime y la figura y la leyenda se
         // estrechan a su ancho con el mismo fondo. Va antes del
@@ -6549,7 +6601,37 @@ pub fn reconstruir(
                 _ => false,
             })
             .count();
-        let pagina_diagrama = cajas_con_nombre >= 8 && parrafos_texto <= 12;
+        // (v0.74, R67) La señal de diagrama se amplía: una lámina
+        // de cadenas (rótulos unidos por flechas, pocas cajas con
+        // nombre porque los nombres van en el flujo o en la
+        // rejilla) también es página de diagrama — sin salto, su
+        // contenido anclado se corría a la página anterior al
+        // repaginar (medido con la métrica renderizada R63).
+        let formas_total = bloques_pagina
+            .iter()
+            .filter(|(b, _)| matches!(b, Bloque::Forma { .. }))
+            .count();
+        let tablas_total = bloques_pagina
+            .iter()
+            .filter(|(b, _)| matches!(b, Bloque::Tabla { .. }))
+            .count();
+        let flechas = bloques_pagina
+            .iter()
+            .map(|(b, _)| match b {
+                Bloque::Parrafo { corridas, .. } => corridas
+                    .iter()
+                    .map(|c| c.texto.chars().filter(|ch| *ch == '→' || *ch == '↓').count())
+                    .sum::<usize>(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        let pagina_diagrama = pagina_de_diagrama(
+            cajas_con_nombre,
+            parrafos_texto,
+            formas_total,
+            tablas_total,
+            flechas,
+        );
         let salto_necesario = config.modo != ModoSalida::Fiel
             || pagina_diagrama
             || salto_pagina_necesario(
@@ -8658,6 +8740,22 @@ mod pruebas_pagina_capitulo {
             x_pt: None,
             sangria_pt: 0.0,
         }
+    }
+
+    #[test]
+    fn r67_pagina_diagrama_senales() {
+        // Lámina clásica R58: muchas cajas con nombre.
+        assert!(pagina_de_diagrama(28, 3, 32, 2, 0));
+        // Diagrama con parte de los nombres fuera de su caja.
+        assert!(pagina_de_diagrama(5, 6, 22, 1, 4));
+        // Lámina de cadenas: 1 caja, rejilla y flechas en el flujo.
+        assert!(pagina_de_diagrama(1, 8, 2, 1, 6));
+        // Página de prosa con una figura: no es lámina.
+        assert!(!pagina_de_diagrama(1, 26, 15, 0, 0));
+        assert!(!pagina_de_diagrama(0, 5, 147, 3, 0));
+        // Cadena sin rejilla ni caja: puede ser texto con flechas.
+        assert!(!pagina_de_diagrama(0, 8, 2, 1, 6));
+        assert!(!pagina_de_diagrama(1, 8, 2, 0, 6));
     }
 
     #[test]
@@ -16174,7 +16272,7 @@ mod pruebas_continuacion_columnas {
         ];
         let paginas = vec![pagina(1, p1), pagina(2, p2), pagina(3, p3)];
         let config = Config::default();
-        let (doc, _rep) = reconstruir(&paginas, &[], &[], &config);
+        let (doc, _rep) = reconstruir(&paginas, &[], &[], &[], &config);
         // El párrafo [52] vive entre un CambioColumnas num=2 y el
         // cierre num=1 que lo sigue.
         let pos52 = doc

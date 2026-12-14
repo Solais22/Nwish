@@ -44,6 +44,17 @@
 //!   detrás (behindDoc=1) y una etiqueta suelta de figura se ata a
 //!   su figura como cuadro anclado en su posición relativa. Si la
 //!   relación es ambigua o contradictoria, no se mueve nada.
+//! - (v0.74, R64; secuencia del usuario 2026-12-13) VERA
+//!   SEMÁNTICA: además de geometría y relaciones, VERA mide el
+//!   TIPO de cada elemento (qué es, no solo dónde está) y puede
+//!   ordenar REINTERPRETACIÓN al motor dentro de las 3 rondas:
+//!   una rejilla de diagrama que no es tabla se disuelve en
+//!   cuadros anclados + espaciador (R65) y un texto suelto que
+//!   pertenece a una forma entra en su txbxContent (R66). Cada
+//!   desviación semántica pesa 20 pt en la métrica de
+//!   convergencia; ante ambigüedad VERA se abstiene (cuenta la
+//!   abstención, no corrige) y la guarda de convergencia
+//!   revierte la ronda si la medición siguiente empeora.
 //! - Si algo falla (no se escribe o no se relee el borrador), el
 //!   fallback es el borrador sin ajustar: el comparador NUNCA hace
 //!   fallar una conversión.
@@ -161,6 +172,37 @@ pub struct ResumenComparador {
     /// (Bloque::Dibujo). La posición puede ser correcta y aun así
     /// es desviación: se perdió la editabilidad de la forma.
     pub desviaciones_tipo: usize,
+    /// (v0.74, R64) Desviaciones semánticas de la última pasada:
+    /// elementos cuyo TIPO en el modelo no es el que el PDF
+    /// muestra (rejilla de diagrama como tabla, texto suelto que
+    /// pertenece a una forma). Incluye las abstenciones.
+    pub desviaciones_semanticas: usize,
+    /// (v0.74, R64) Detalle de las desviaciones semánticas de la
+    /// última pasada (tope 50).
+    pub semanticas: Vec<DesviacionSemantica>,
+    /// (v0.74, R64) Reinterpretaciones aplicadas en total (el
+    /// motor reclasificó el elemento tras la orden de VERA).
+    pub reinterpretaciones: usize,
+    /// (v0.74, R64) Abstenciones semánticas de la última pasada:
+    /// desviación detectada pero ambigua o sin guarda suficiente;
+    /// no se corrigió nada.
+    pub abstenciones_semanticas: usize,
+}
+
+/// Una desviación semántica (v0.74, R64): el elemento está en su
+/// sitio pero es de otro tipo en el PDF (una rejilla de diagrama
+/// no es una tabla de datos; un nombre suelto es el texto de su
+/// forma). VERA la comunica como orden de reinterpretación; si
+/// la guarda no se cumple, queda como abstención declarada.
+#[derive(Debug, Clone)]
+pub struct DesviacionSemantica {
+    /// Clase: "tabla que no es tabla", "texto que pertenece a
+    /// una forma".
+    pub kind: &'static str,
+    /// Elemento afectado y, si se abstuvo, el motivo.
+    pub texto: String,
+    /// Página del PDF (0 = el modelo no la conserva).
+    pub pagina_pdf: usize,
 }
 
 /// Una ronda de comprobación VERA (v0.64, R38): lo que el análisis
@@ -176,6 +218,8 @@ pub struct RondaVera {
     pub desviaciones_contencion: usize,
     /// (v0.65) Capas rotas + etiquetas sueltas de la ronda.
     pub desviaciones_relacion: usize,
+    /// (v0.74, R64) Desviaciones semánticas de la ronda.
+    pub desviaciones_semanticas: usize,
     /// Métrica total de desviación de la ronda (menor = mejor).
     pub metrica_pt: f32,
     /// Ajustes que el motor aplicó tras este análisis.
@@ -227,7 +271,7 @@ impl ResumenComparador {
 
     /// Elementos ajustados en total (todos los tipos).
     pub fn ajustados(&self) -> usize {
-        self.ajustados_ancla + self.ajustados_parrafo + self.ajustados_tabla + self.ajustados_color + self.ajustados_hueco + self.ajustados_capa + self.ajustados_etiqueta
+        self.ajustados_ancla + self.ajustados_parrafo + self.ajustados_tabla + self.ajustados_color + self.ajustados_hueco + self.ajustados_capa + self.ajustados_etiqueta + self.reinterpretaciones
     }
 
     /// Desplazamiento medio por ajuste con desplazamiento (anclas,
@@ -300,12 +344,13 @@ impl ResumenComparador {
                 .iter()
                 .map(|r| {
                     format!(
-                        "R{}: {} ajuste(s) pedido(s), {} hueco(s), {} contención, {} relación(es), métrica {:.1} pt, {} aplicado(s)",
+                        "R{}: {} ajuste(s) pedido(s), {} hueco(s), {} contención, {} relación(es), {} semántica(s), métrica {:.1} pt, {} aplicado(s)",
                         r.ronda,
                         r.ajustes_pendientes,
                         r.desviaciones_hueco,
                         r.desviaciones_contencion,
                         r.desviaciones_relacion,
+                        r.desviaciones_semanticas,
                         r.metrica_pt,
                         r.aplicados
                     )
@@ -344,6 +389,17 @@ impl ResumenComparador {
                 "; grafo de relaciones: {} contradicción(es) (sin corregir esos nodos)",
                 self.contradicciones_grafo
             ));
+        }
+        if self.desviaciones_semanticas > 0 || self.reinterpretaciones > 0 {
+            s.push_str(&format!(
+                "; semántica: {} desviación(es) de tipo, {} reinterpretación(es) aplicada(s), {} abstención(es)",
+                self.desviaciones_semanticas,
+                self.reinterpretaciones,
+                self.abstenciones_semanticas
+            ));
+            for d in self.semanticas.iter().take(tope) {
+                s.push_str(&format!("; {} «{}»", d.kind, d.texto));
+            }
         }
         if self.desviaciones_contencion > 0 {
             s.push_str(&format!(
@@ -1224,6 +1280,11 @@ pub struct LineaPdf {
     pub tamano: f32,
     /// (v0.58) Página del PDF (número original) que la contiene.
     pub pagina: usize,
+    /// (v0.75, R70) Fragmentos de la línea con su caja:
+    /// (texto, x, x1, tamaño). La unidad de diagrama reparte una
+    /// fila de nombres entre sus formas por contención de cada
+    /// fragmento, no del renglón entero.
+    pub fragmentos: Vec<(String, f32, f32, f32)>,
 }
 
 /// Texto compacto para comparar: minúsculas y sin espacios. Dos
@@ -1313,6 +1374,18 @@ pub fn lineas_pdf(paginas: &[PaginaExtraida], config: &Config) -> Vec<LineaPdf> 
                 .filter(|f| !f.texto.trim().is_empty())
                 .map(|f| f.tamano)
                 .fold(0.0f32, f32::max);
+            let fragmentos = linea
+                .iter()
+                .filter(|f| !f.texto.trim().is_empty())
+                .map(|f| {
+                    (
+                        crate::docx_salida::sanear_texto(&f.texto, &f.fuente),
+                        f.x,
+                        f.x + f.ancho,
+                        f.tamano,
+                    )
+                })
+                .collect();
             out.push(LineaPdf {
                 texto,
                 x,
@@ -1320,6 +1393,7 @@ pub fn lineas_pdf(paginas: &[PaginaExtraida], config: &Config) -> Vec<LineaPdf> 
                 y: linea[0].y,
                 tamano,
                 pagina: p.numero as usize,
+                fragmentos,
             });
         }
     }
@@ -1782,6 +1856,54 @@ pub enum Ajuste {
         alto_pt: f32,
         delta_pt: f32,
     },
+    /// Reinterpretación (v0.74, R65): una rejilla de diagrama que
+    /// no es tabla se disuelve: cada texto que quedaba en sus
+    /// celdas (flechas, nombres sin caja) pasa a cuadro anclado
+    /// en su posición medida del PDF y un espaciador conserva la
+    /// altura de flujo que la rejilla ocupaba, para que los
+    /// portadores de las formas ancladas no se adelanten.
+    ReinterpretarRejilla {
+        idx: usize,
+        espaciador_pt: f32,
+        cuadros: Vec<CuadroReinterpretado>,
+        delta_pt: f32,
+    },
+    /// Reinterpretación (v0.74, R66): un párrafo corto suelto
+    /// cuyo renglón del PDF cae dentro de una forma cerrada sin
+    /// texto es el texto DE esa forma: entra en su txbxContent
+    /// y el párrafo de origen queda como espaciador de su altura.
+    TextoEnForma {
+        idx_parrafo: usize,
+        idx_forma: usize,
+        alto_reserva_pt: f32,
+        delta_pt: f32,
+    },
+    /// Reinterpretación (v0.75, R70, unidad de diagrama): una
+    /// fila de nombres que el flujo junta en un solo párrafo
+    /// («Ana Bruno Carla…») pero que en el PDF vive cada
+    /// uno dentro de su forma cerrada vacía se reparte por
+    /// contención: cada nombre entra como texto de SU forma y
+    /// la fila viaja como unidad con su geometría interna, en
+    /// vez de quedar tapada detrás de las cápsulas vacías.
+    FilaEnFormas {
+        idx_parrafo: usize,
+        /// (índice de la forma, nombre que entra en ella)
+        asignaciones: Vec<(usize, String)>,
+        alto_reserva_pt: f32,
+        delta_pt: f32,
+    },
+}
+
+/// Un texto rescatado de una rejilla disuelta (v0.74, R65), con
+/// su posición medida del PDF para el cuadro anclado.
+#[derive(Debug, Clone)]
+pub struct CuadroReinterpretado {
+    pub x_pt: f32,
+    pub y_pt: f32,
+    pub ancho_pt: f32,
+    pub alto_pt: f32,
+    pub corridas: Vec<crate::lineas::Corrida>,
+    pub centrado: bool,
 }
 
 impl Ajuste {
@@ -1796,6 +1918,9 @@ impl Ajuste {
             Ajuste::HuecoEspaciador { delta_pt, .. } => *delta_pt,
             Ajuste::CapaDetras { delta_pt, .. } => *delta_pt,
             Ajuste::EtiquetaFigura { delta_pt, .. } => *delta_pt,
+            Ajuste::ReinterpretarRejilla { delta_pt, .. } => *delta_pt,
+            Ajuste::TextoEnForma { delta_pt, .. } => *delta_pt,
+            Ajuste::FilaEnFormas { delta_pt, .. } => *delta_pt,
         }
     }
 }
@@ -3353,6 +3478,9 @@ fn medir_ajustes(
     resumen.desviaciones_capa = 0;
     resumen.etiquetas_sueltas = 0;
     resumen.contradicciones_grafo = 0;
+    resumen.desviaciones_semanticas = 0;
+    resumen.semanticas.clear();
+    resumen.abstenciones_semanticas = 0;
     let sec = secuencias_modelo(doc);
     let mut ajustes: Vec<Ajuste> = Vec::new();
     ajustes.extend(medir_anclas(doc, geo, &sec, candidatos, lineas, resumen, config));
@@ -3369,6 +3497,532 @@ fn medir_ajustes(
     // (v0.65, R41/R42) Capas y pertenencia: VERA mide la relación
     // con el grafo y el motor la corrige en esta ronda.
     ajustes.extend(medir_capas_etiquetas(doc, geo, lineas, candidatos, resumen));
+    // (v0.74, R64) Semántica: desviaciones de TIPO con orden de
+    // reinterpretación (rejilla que no es tabla, texto que
+    // pertenece a una forma). Va tras capas/etiquetas para no
+    // reclamar dos veces el mismo párrafo.
+    ajustes.extend(medir_semantica(doc, geo, lineas, resumen));
+    ajustes
+}
+
+/// Semántica (v0.74, R64/R65/R66): la medición de tipos.
+///
+/// Qué pasa: hay elementos en su sitio pero de otro tipo — la
+/// retícula de un diagrama sale como tabla de datos casi vacía
+/// (bandas editables que no son datos) y un nombre suelto del
+/// flujo es en realidad el texto de su forma cerrada. Por qué
+/// pasaba: VERA medía el plano declarado (posición, capas,
+/// pertenencia) pero no podía pedir que algo se RECLASIFICARA;
+/// la contención era solo informe y la reconstrucción decidía
+/// el tipo una sola vez, sin segunda mirada.
+///
+/// Cómo se comunica: cada desviación de tipo se registra en el
+/// resumen y, si las guardas se cumplen, se convierte en orden
+/// de reinterpretación (`Ajuste::ReinterpretarRejilla` /
+/// `Ajuste::TextoEnForma`) que el motor aplica en esta ronda;
+/// la ronda siguiente re-mide y la guarda de convergencia
+/// revierte si empeora. Si la evidencia es ambigua, VERA se
+/// abstiene: la desviación queda declarada con su motivo y no
+/// se toca nada. Nunca se inventa contenido: la reinterpretación
+/// mueve el texto que ya existe a su tipo correcto.
+fn medir_semantica(
+    doc: &DocumentoSalida,
+    geo: &GeometriaWord,
+    lineas: &[LineaPdf],
+    resumen: &mut ResumenComparador,
+) -> Vec<Ajuste> {
+    let mut ajustes: Vec<Ajuste> = Vec::new();
+    let mut desv: Vec<DesviacionSemantica> = Vec::new();
+    let mut abstenciones = 0usize;
+
+    // ---- R65: tabla que no es tabla (rejilla de diagrama) ----
+    // Evidencia de diagrama: formas cerradas con su nombre dentro
+    // (R58) cerca de la rejilla. Sin diagrama alrededor, una
+    // tabla dispersa puede ser datos reales y no se toca.
+    let formas_con_nombre: Vec<usize> = doc
+        .bloques
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| match b {
+            Bloque::Forma { texto_dentro, .. } if !texto_dentro.is_empty() => Some(i),
+            _ => None,
+        })
+        .collect();
+    for (idx, b) in doc.bloques.iter().enumerate() {
+        let Bloque::Tabla {
+            anchos_pt,
+            encabezado,
+            filas,
+            titulo,
+            medidas_fila,
+            relleno_vertical_pt,
+            ..
+        } = b
+        else {
+            continue;
+        };
+        if titulo.is_some() || anchos_pt.len() < 3 {
+            continue;
+        }
+        let celdas: Vec<&crate::documento_logico::Celda> = encabezado
+            .iter()
+            .flatten()
+            .chain(filas.iter().flatten())
+            .collect();
+        if celdas.len() < 6 {
+            continue;
+        }
+        let texto_celda = |c: &crate::documento_logico::Celda| -> String {
+            c.lineas
+                .iter()
+                .flatten()
+                .map(|r| r.texto.as_str())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        };
+        let con_texto: Vec<&&crate::documento_logico::Celda> = celdas
+            .iter()
+            .filter(|c| !texto_celda(c).is_empty())
+            .collect();
+        if con_texto.is_empty() {
+            continue;
+        }
+        let vacias = celdas.len() - con_texto.len();
+        // Rejilla de diagrama: mayoría de celdas vacías y todo el
+        // texto que queda es corto (flecha o nombre). Una tabla
+        // de datos dispersa con textos largos no entra.
+        let todo_corto = con_texto.iter().all(|c| {
+            let t = texto_celda(c);
+            t.split_whitespace().count() <= 5 && t.chars().count() <= 32
+        });
+        if vacias * 10 < celdas.len() * 6 || !todo_corto {
+            continue;
+        }
+        // Es candidata semántica; a partir de aquí, si una guarda
+        // falla, se declara abstención con el motivo.
+        let cerca = formas_con_nombre
+            .iter()
+            .filter(|i| (**i as i64 - idx as i64).abs() <= 60)
+            .count();
+        // Sombreado uniforme en la rejilla = el relleno de las
+        // cajas del diagrama duplicado en la celda (un rectángulo
+        // crema detrás de la forma redondeada que ya lleva su
+        // relleno): al disolver se pierde el halo cuadrado y la
+        // forma queda como en el PDF. Sombreado de varios colores
+        // sí puede ser un panel o datos con código de color.
+        let colores_sombreado: std::collections::HashSet<&str> = celdas
+            .iter()
+            .filter_map(|c| c.sombreado.as_deref())
+            .collect();
+        let motivo: Option<&str> = if cerca < 3 {
+            Some("sin formas con nombre cerca: puede ser tabla de datos dispersa")
+        } else if colores_sombreado.len() > 1 {
+            Some("sombreado de varios colores: puede ser panel o datos")
+        } else if con_texto.iter().any(|c| {
+            // Sin posición medida de alguna línea no se puede
+            // anclar su cuadro donde el PDF lo pinta.
+            c.lineas_y.iter().all(|y| *y <= 0.0)
+                || c.lineas_x.iter().all(|(x0, x1)| x1 <= x0)
+        }) {
+            Some("texto sin posición medida para anclarlo")
+        } else {
+            None
+        };
+        if let Some(motivo) = motivo {
+            abstenciones += 1;
+            desv.push(DesviacionSemantica {
+                kind: "tabla que no es tabla",
+                texto: format!(
+                    "rejilla de {} celdas ({} con texto) sin disolver: {}",
+                    celdas.len(),
+                    con_texto.len(),
+                    motivo
+                ),
+                pagina_pdf: 0,
+            });
+            continue;
+        }
+        // Orden de reinterpretación: cada texto restante a su
+        // cuadro anclado en la posición del PDF.
+        let mut cuadros: Vec<CuadroReinterpretado> = Vec::new();
+        for c in &con_texto {
+            for (li, linea) in c.lineas.iter().enumerate() {
+                let texto: String = linea.iter().map(|r| r.texto.as_str()).collect();
+                if texto.trim().is_empty() {
+                    continue;
+                }
+                let base = c.lineas_y.get(li).copied().unwrap_or(0.0);
+                let (lx0, lx1) = c.lineas_x.get(li).copied().unwrap_or((0.0, 0.0));
+                if base <= 0.0 || lx1 <= lx0 {
+                    continue;
+                }
+                let tam = linea.iter().map(|r| r.tamano).fold(0.0f32, f32::max).max(6.0);
+                // (v0.74) El cuadro lleva holgura de métrica: la
+                // fuente de Word mide más ancha que la del PDF y
+                // un cuadro justo al ancho medido parte o recorta
+                // el rótulo al renderizar (medido con R63: nombres
+                // de rejilla salían truncados). Si va centrado, la
+                // holgura se reparte a ambos lados.
+                let ancho_texto = lx1 - lx0;
+                let holgura = ancho_texto * 0.15 + 12.0;
+                let x = if c.centrado {
+                    lx0 - holgura / 2.0
+                } else {
+                    lx0 - 2.0
+                };
+                cuadros.push(CuadroReinterpretado {
+                    x_pt: x.max(0.0),
+                    y_pt: (base - tam).max(0.0),
+                    ancho_pt: ancho_texto + holgura,
+                    alto_pt: tam * 1.4,
+                    corridas: linea.clone(),
+                    centrado: c.centrado,
+                });
+            }
+        }
+        if cuadros.is_empty() {
+            abstenciones += 1;
+            desv.push(DesviacionSemantica {
+                kind: "tabla que no es tabla",
+                texto: format!(
+                    "rejilla de {} celdas sin disolver: ningún texto anclable",
+                    celdas.len()
+                ),
+                pagina_pdf: 0,
+            });
+            continue;
+        }
+        // Altura de flujo de la rejilla (misma fórmula que la
+        // reconstrucción usa para el fondo de una tabla): el
+        // espaciador la conserva para que los portadores de las
+        // formas ancladas caigan en su página.
+        let n_filas = filas.len() + usize::from(encabezado.is_some());
+        let altura = if medidas_fila.is_empty() {
+            let tam = con_texto
+                .iter()
+                .flat_map(|c| c.lineas.iter().flatten())
+                .map(|r| r.tamano)
+                .fold(0.0f32, f32::max)
+                .max(6.0);
+            n_filas as f32 * 1.2 * tam
+        } else {
+            medidas_fila
+                .iter()
+                .map(|(_, n_base, tam)| {
+                    (*n_base as f32).max(1.0) * 1.2 * tam.max(6.0) + relleno_vertical_pt
+                })
+                .sum()
+        };
+        desv.push(DesviacionSemantica {
+            kind: "tabla que no es tabla",
+            texto: format!(
+                "rejilla de diagrama de {} celdas ({} con texto) disuelta en {} cuadro(s) anclado(s)",
+                celdas.len(),
+                con_texto.len(),
+                cuadros.len()
+            ),
+            pagina_pdf: 0,
+        });
+        ajustes.push(Ajuste::ReinterpretarRejilla {
+            idx,
+            // Cada cuadro anclado deja un párrafo portador mínimo
+            // (~1 pt) en el flujo: se descuenta del espaciador.
+            espaciador_pt: (altura - cuadros.len() as f32).max(1.0),
+            cuadros,
+            delta_pt: 10.0,
+        });
+    }
+
+    // ---- R66: texto que pertenece a una forma ----
+    // Formas cerradas elegibles sin texto (mismo criterio que
+    // R58), ancladas absolutas para que sus coordenadas sean las
+    // del PDF y comparables con el renglón.
+    use crate::pdf_entrada::FormaNativa;
+    let cajas: Vec<(usize, f32, f32, f32, f32)> = doc
+        .bloques
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| match b {
+            Bloque::Forma {
+                forma,
+                x_pt,
+                y_pt,
+                ancho_pt,
+                alto_pt,
+                anclado: true,
+                ancla_parrafo: false,
+                detras: false,
+                texto_dentro,
+                de_racimo: false,
+                polilineas,
+                ..
+            } if texto_dentro.is_empty()
+                && (22.0..=320.0).contains(ancho_pt)
+                && (12.0..=90.0).contains(alto_pt) =>
+            {
+                let cerrada = match forma {
+                    FormaNativa::Rectangulo | FormaNativa::Elipse => true,
+                    FormaNativa::Libre => polilineas.iter().any(|p| {
+                        p.len() >= 4
+                            && ((p[0].0 - p[p.len() - 1].0).powi(2)
+                                + (p[0].1 - p[p.len() - 1].1).powi(2))
+                            .sqrt()
+                                <= 0.05
+                    }),
+                    _ => false,
+                };
+                cerrada.then_some((i, *x_pt, *y_pt, *ancho_pt, *alto_pt))
+            }
+            _ => None,
+        })
+        .collect();
+    if !cajas.is_empty() {
+        // Párrafos cortos únicos del flujo y su renglón del PDF.
+        let mut conteo: HashMap<String, usize> = HashMap::new();
+        for b in &doc.bloques {
+            if let Bloque::Parrafo { corridas, .. } = b {
+                let t: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+                *conteo.entry(compacto(&t)).or_default() += 1;
+            }
+        }
+        let texto_en_anclas: Vec<String> = geo
+            .anclas
+            .iter()
+            .filter(|a| !a.texto.trim().is_empty())
+            .map(|a| compacto(&a.texto))
+            .collect();
+        let mut cajas_reclamadas: std::collections::HashSet<usize> = Default::default();
+        // ---- R70: fila de nombres en sus formas (unidad de diagrama) ----
+        // Qué pasa: una fila de cápsulas con su nombre dentro se
+        // reconstruye como UN párrafo de flujo con todos los
+        // nombres seguidos y las formas vacías ancladas encima:
+        // al renderizar, las cápsulas tapan la fila y se ven
+        // vacías con letras asomando. Por qué: R66 solo mueve un
+        // párrafo corto entero a UNA forma; una fila no cabe en
+        // ninguna. La unidad de diagrama reparte por contención
+        // de cada fragmento: si cada nombre del renglón cae
+        // dentro de una forma cerrada vacía distinta, cada uno
+        // entra como texto de su forma y la fila conserva su
+        // geometría interna editable. Si un solo nombre no
+        // encaja, abstención: no se reparte a medias.
+        let mut parrafos_repartidos: std::collections::HashSet<usize> = Default::default();
+        for (idx, b) in doc.bloques.iter().enumerate() {
+            let Bloque::Parrafo {
+                corridas,
+                lista: None,
+                paso_linea_pt,
+                ..
+            } = b
+            else {
+                continue;
+            };
+            let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+            let palabras: Vec<&str> = texto.split_whitespace().collect();
+            if palabras.len() < 2
+                || palabras.len() > 12
+                || palabras.iter().any(|w| w.chars().count() > 24)
+                || texto.chars().any(|c| c == '→' || c == '↓')
+                || es_texto_pie(texto.trim())
+            {
+                continue;
+            }
+            let clave = compacto(&texto);
+            if conteo.get(&clave).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let renglones: Vec<&LineaPdf> = lineas
+                .iter()
+                .filter(|l| compacto(&l.texto) == clave)
+                .collect();
+            if renglones.len() != 1 {
+                continue;
+            }
+            let l = renglones[0];
+            // Cada fragmento del renglón es un nombre de la fila.
+            if l.fragmentos.len() != palabras.len()
+                || !l
+                    .fragmentos
+                    .iter()
+                    .zip(&palabras)
+                    .all(|((ft, ..), w)| compacto(ft) == compacto(w))
+            {
+                continue;
+            }
+            let mut asignaciones: Vec<(usize, String)> = Vec::new();
+            let mut usadas: std::collections::HashSet<usize> = Default::default();
+            let mut completa = true;
+            for ((ft, fx, fx1, ftam), _) in l.fragmentos.iter().zip(&palabras) {
+                let (cx, cy) = ((fx + fx1) / 2.0, l.y - ftam / 2.0);
+                let mut dentro: Vec<&(usize, f32, f32, f32, f32)> = cajas
+                    .iter()
+                    .filter(|(i, x, y, ancho, alto)| {
+                        (*i as i64 - idx as i64).abs() <= 80
+                            && cx >= *x
+                            && cx <= x + ancho
+                            && cy >= *y
+                            && cy <= y + alto
+                            && (fx1 - fx) <= ancho + 4.0
+                            && !cajas_reclamadas.contains(i)
+                            && !usadas.contains(i)
+                    })
+                    .collect();
+                if dentro.is_empty() {
+                    completa = false;
+                    break;
+                }
+                dentro.sort_by(|a, b| {
+                    (a.3 * a.4)
+                        .partial_cmp(&(b.3 * b.4))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let elegida = if dentro.len() > 1
+                    && (dentro[1].3 * dentro[1].4) < (dentro[0].3 * dentro[0].4) * 2.0
+                {
+                    dentro.iter().max_by_key(|c| c.0).copied().unwrap()
+                } else {
+                    dentro[0]
+                };
+                usadas.insert(elegida.0);
+                asignaciones.push((elegida.0, ft.trim().to_string()));
+            }
+            if !completa || asignaciones.len() != palabras.len() {
+                continue;
+            }
+            for (i, _) in &asignaciones {
+                cajas_reclamadas.insert(*i);
+            }
+            parrafos_repartidos.insert(idx);
+            let tam = corridas.iter().map(|c| c.tamano).fold(0.0f32, f32::max);
+            desv.push(DesviacionSemantica {
+                kind: "fila de nombres en sus formas",
+                texto: format!(
+                    "fila de {} nombre(s) repartida en sus formas: «{}»",
+                    asignaciones.len(),
+                    recortar(texto.trim())
+                ),
+                pagina_pdf: l.pagina,
+            });
+            ajustes.push(Ajuste::FilaEnFormas {
+                idx_parrafo: idx,
+                asignaciones,
+                alto_reserva_pt: if *paso_linea_pt > 0.0 {
+                    *paso_linea_pt
+                } else {
+                    tam.max(6.0) * 1.2
+                },
+                delta_pt: 10.0,
+            });
+        }
+        for (idx, b) in doc.bloques.iter().enumerate() {
+            if parrafos_repartidos.contains(&idx) {
+                continue;
+            }
+            let Bloque::Parrafo {
+                corridas,
+                estilo: Estilo::Normal,
+                lista: None,
+                paso_linea_pt,
+                ..
+            } = b
+            else {
+                continue;
+            };
+            let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+            let t = texto.trim();
+            if t.is_empty()
+                // Un párrafo de solo flechas/separadores no es el
+                // texto de una forma (v0.74, R68: las flechas de
+                // una cadena ya van ancladas en su sitio).
+                || t.chars().all(|c| c == '→' || c == '↓' || c == '·' || c.is_whitespace())
+                || t.split_whitespace().count() > 9
+                || t.chars().count() > 80
+                || es_texto_pie(t)
+            {
+                continue;
+            }
+            let clave = compacto(t);
+            if conteo.get(&clave).copied().unwrap_or(0) != 1
+                || texto_en_anclas.iter().any(|a| a.contains(&clave))
+            {
+                continue;
+            }
+            // Renglón único del PDF con ese texto exacto.
+            let renglones: Vec<&LineaPdf> = lineas
+                .iter()
+                .filter(|l| compacto(&l.texto) == clave)
+                .collect();
+            if renglones.len() != 1 {
+                continue;
+            }
+            let l = renglones[0];
+            let (cx, cy) = ((l.x + l.x1) / 2.0, l.y - l.tamano / 2.0);
+            // Cajas que contienen el centro y están cerca en el
+            // documento (misma página de diagrama: la forma no
+            // conserva su página en el modelo).
+            let mut dentro: Vec<&(usize, f32, f32, f32, f32)> = cajas
+                .iter()
+                .filter(|(i, x, y, ancho, alto)| {
+                    (*i as i64 - idx as i64).abs() <= 80
+                        && cx >= *x
+                        && cx <= x + ancho
+                        && cy >= *y
+                        && cy <= y + alto
+                        && (l.x1 - l.x) <= ancho + 4.0
+                })
+                .collect();
+            if dentro.is_empty() {
+                continue;
+            }
+            dentro.sort_by(|a, b| {
+                (a.3 * a.4)
+                    .partial_cmp(&(b.3 * b.4))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            // Dueña: la caja más pequeña que contiene el centro;
+            // si otra parecida también lo contiene (área ratio
+            // <2), desempata la forma SUPERIOR — la pintada
+            // después en el documento, que es la que se ve
+            // encima y a la que el texto pertenece visualmente.
+            let elegida = if dentro.len() > 1
+                && (dentro[1].3 * dentro[1].4) < (dentro[0].3 * dentro[0].4) * 2.0
+            {
+                dentro.iter().max_by_key(|c| c.0).copied().unwrap()
+            } else {
+                dentro[0]
+            };
+            if cajas_reclamadas.contains(&elegida.0) {
+                abstenciones += 1;
+                desv.push(DesviacionSemantica {
+                    kind: "texto que pertenece a una forma",
+                    texto: format!("«{}» sin mover: su forma ya reclamó otro texto", recortar(t)),
+                    pagina_pdf: l.pagina,
+                });
+                continue;
+            }
+            cajas_reclamadas.insert(elegida.0);
+            let tam = corridas.iter().map(|c| c.tamano).fold(0.0f32, f32::max);
+            desv.push(DesviacionSemantica {
+                kind: "texto que pertenece a una forma",
+                texto: format!("«{}» entra en su forma", recortar(t)),
+                pagina_pdf: l.pagina,
+            });
+            ajustes.push(Ajuste::TextoEnForma {
+                idx_parrafo: idx,
+                idx_forma: elegida.0,
+                alto_reserva_pt: if *paso_linea_pt > 0.0 {
+                    *paso_linea_pt
+                } else {
+                    tam.max(6.0) * 1.2
+                },
+                delta_pt: 10.0,
+            });
+        }
+    }
+
+    resumen.desviaciones_semanticas = desv.len();
+    resumen.semanticas = desv.into_iter().take(50).collect();
+    resumen.abstenciones_semanticas = abstenciones;
     ajustes
 }
 
@@ -3884,9 +4538,19 @@ fn aplicar_ajustes(doc: &mut DocumentoSalida, ajustes: Vec<Ajuste>, resumen: &mu
     // (v0.65, R42) Las etiquetas mueven bloques (salen del flujo y
     // entran tras su figura): se aplican al final, de mayor a menor
     // índice de párrafo, para no invalidar los índices del resto.
-    let (etiquetas, ajustes): (Vec<Ajuste>, Vec<Ajuste>) = ajustes
-        .into_iter()
-        .partition(|a| matches!(a, Ajuste::EtiquetaFigura { .. }));
+    // (v0.74, R64) Las reinterpretaciones también son estructurales
+    // (una rejilla se convierte en espaciador + cuadros; un párrafo
+    // entra en su forma): mismo tratamiento, de mayor a menor
+    // índice de origen.
+    let (estructurales, ajustes): (Vec<Ajuste>, Vec<Ajuste>) = ajustes.into_iter().partition(|a| {
+        matches!(
+            a,
+            Ajuste::EtiquetaFigura { .. }
+                | Ajuste::ReinterpretarRejilla { .. }
+                | Ajuste::TextoEnForma { .. }
+            | Ajuste::FilaEnFormas { .. }
+        )
+    });
     for a in ajustes {
         let delta = a.delta_pt();
         match a {
@@ -4066,8 +4730,11 @@ fn aplicar_ajustes(doc: &mut DocumentoSalida, ajustes: Vec<Ajuste>, resumen: &mu
                     _ => {}
                 }
             }
-            Ajuste::EtiquetaFigura { .. } => {
-                unreachable!("las etiquetas se aplican al final")
+            Ajuste::EtiquetaFigura { .. }
+            | Ajuste::ReinterpretarRejilla { .. }
+            | Ajuste::TextoEnForma { .. }
+            | Ajuste::FilaEnFormas { .. } => {
+                unreachable!("los ajustes estructurales se aplican al final")
             }
             Ajuste::AnclaALinea { idx, .. } => {
                 // (v0.43, punto 3) Degradar un ancla a flujo en línea:
@@ -4113,23 +4780,152 @@ fn aplicar_ajustes(doc: &mut DocumentoSalida, ajustes: Vec<Ajuste>, resumen: &mu
             }
         }
     }
-    // (v0.65, R42) Atar etiquetas a su figura.
-    let mut etiquetas = etiquetas;
-    etiquetas.sort_by_key(|a| match a {
-        Ajuste::EtiquetaFigura { idx_parrafo, .. } => std::cmp::Reverse(*idx_parrafo),
-        _ => std::cmp::Reverse(0),
+    // Ajustes estructurales (v0.65 etiquetas; v0.74
+    // reinterpretaciones), de mayor a menor índice de origen.
+    let mut estructurales = estructurales;
+    estructurales.sort_by_key(|a| {
+        std::cmp::Reverse(match a {
+            Ajuste::EtiquetaFigura { idx_parrafo, .. } => *idx_parrafo,
+            Ajuste::ReinterpretarRejilla { idx, .. } => *idx,
+            Ajuste::TextoEnForma { idx_parrafo, .. } => *idx_parrafo,
+            Ajuste::FilaEnFormas { idx_parrafo, .. } => *idx_parrafo,
+            _ => 0,
+        })
     });
-    for a in etiquetas {
-        if let Ajuste::EtiquetaFigura {
+    for a in estructurales {
+        match a {
+            Ajuste::ReinterpretarRejilla {
+                idx,
+                espaciador_pt,
+                cuadros,
+                ..
+            } => {
+                if idx >= doc.bloques.len()
+                    || !matches!(doc.bloques[idx], Bloque::Tabla { .. })
+                {
+                    continue;
+                }
+                // (v0.74, R65) La rejilla sale del flujo como
+                // tabla y entra como espaciador de su altura más
+                // un cuadro anclado por texto rescatado, en su
+                // posición del PDF.
+                let mut nuevos: Vec<Bloque> = vec![Bloque::Espaciador {
+                    alto_pt: espaciador_pt.clamp(1.0, 2000.0),
+                }];
+                for c in cuadros {
+                    nuevos.push(Bloque::CuadroTexto {
+                        x_pt: c.x_pt,
+                        y_pt: c.y_pt,
+                        ancho_pt: c.ancho_pt.max(4.0),
+                        alto_pt: c.alto_pt.max(4.0),
+                        parrafos: vec![ParrafoTexto {
+                            corridas: c.corridas,
+                            estilo: Estilo::Normal,
+                            lista: None,
+                            centrado: c.centrado,
+                        }],
+                        borde: None,
+                        relleno: None,
+                        sobre_foto: false,
+                        rotacion_grados: 0.0,
+                        ancla_parrafo: false,
+                        anclado: true,
+                        espacio_antes_pt: 0.0,
+                    });
+                }
+                doc.bloques.splice(idx..=idx, nuevos);
+                resumen.reinterpretaciones += 1;
+            }
+            Ajuste::TextoEnForma {
+                idx_parrafo,
+                idx_forma,
+                alto_reserva_pt,
+                ..
+            } => {
+                if idx_parrafo >= doc.bloques.len() || idx_forma >= doc.bloques.len() {
+                    continue;
+                }
+                // (v0.74, R66) El párrafo entra en su forma; su
+                // sitio en el flujo queda como espaciador.
+                let (corridas, estilo) = match &doc.bloques[idx_parrafo] {
+                    Bloque::Parrafo {
+                        corridas, estilo, ..
+                    } => (corridas.clone(), *estilo),
+                    _ => continue,
+                };
+                let entra = match &mut doc.bloques[idx_forma] {
+                    Bloque::Forma { texto_dentro, .. } if texto_dentro.is_empty() => {
+                        texto_dentro.push(ParrafoTexto {
+                            corridas,
+                            estilo,
+                            lista: None,
+                            centrado: true,
+                        });
+                        true
+                    }
+                    _ => false,
+                };
+                if entra {
+                    doc.bloques[idx_parrafo] = Bloque::Espaciador {
+                        alto_pt: alto_reserva_pt.clamp(1.0, 2000.0),
+                    };
+                    resumen.reinterpretaciones += 1;
+                }
+            }
+            Ajuste::FilaEnFormas {
+                idx_parrafo,
+                asignaciones,
+                alto_reserva_pt,
+                ..
+            } => {
+                if idx_parrafo >= doc.bloques.len() {
+                    continue;
+                }
+                // (v0.75, R70) Cada nombre entra en su forma con
+                // el formato de la fila; el párrafo queda como
+                // espaciador de su altura. Todo o nada: si una
+                // forma ya no está vacía, no se reparte.
+                let (plantilla, estilo) = match &doc.bloques[idx_parrafo] {
+                    Bloque::Parrafo {
+                        corridas, estilo, ..
+                    } if !corridas.is_empty() => (corridas[0].clone(), *estilo),
+                    _ => continue,
+                };
+                let todas_libres = asignaciones.iter().all(|(i, _)| {
+                    matches!(
+                        doc.bloques.get(*i),
+                        Some(Bloque::Forma { texto_dentro, .. }) if texto_dentro.is_empty()
+                    )
+                });
+                if !todas_libres {
+                    continue;
+                }
+                for (idx_forma, nombre) in &asignaciones {
+                    let mut corrida = plantilla.clone();
+                    corrida.texto = nombre.clone();
+                    if let Bloque::Forma { texto_dentro, .. } = &mut doc.bloques[*idx_forma] {
+                        texto_dentro.push(ParrafoTexto {
+                            corridas: vec![corrida],
+                            estilo,
+                            lista: None,
+                            centrado: true,
+                        });
+                    }
+                }
+                doc.bloques[idx_parrafo] = Bloque::Espaciador {
+                    alto_pt: alto_reserva_pt.clamp(1.0, 2000.0),
+                };
+                resumen.reinterpretaciones += 1;
+            }
+            Ajuste::EtiquetaFigura {
             idx_parrafo,
             idx_figura,
             x_pt,
             y_pt,
             ancho_pt,
             alto_pt,
-            ..
-        } = a
-        {
+                ..
+            } => {
             if idx_parrafo >= doc.bloques.len() || idx_figura >= doc.bloques.len() {
                 continue;
             }
@@ -4173,6 +4969,8 @@ fn aplicar_ajustes(doc: &mut DocumentoSalida, ajustes: Vec<Ajuste>, resumen: &mu
             .min(doc.bloques.len());
             doc.bloques.insert(destino, cuadro);
             resumen.ajustados_etiqueta += 1;
+            }
+            _ => {}
         }
     }
 }
@@ -4189,6 +4987,7 @@ fn metrica_desviacion(resumen: &ResumenComparador, ajustes: &[Ajuste]) -> f32 {
     resumen.suma_desviacion_hueco_pt
         + 20.0 * resumen.desviaciones_contencion as f32
         + 20.0 * (resumen.desviaciones_capa + resumen.etiquetas_sueltas) as f32
+        + 20.0 * resumen.desviaciones_semanticas as f32
         + ajustes.iter().map(|a| a.delta_pt()).sum::<f32>()
 }
 
@@ -4264,6 +5063,7 @@ pub fn comparar_y_ajustar(
             suma_desviacion_hueco_pt: resumen.suma_desviacion_hueco_pt,
             desviaciones_contencion: resumen.desviaciones_contencion,
             desviaciones_relacion: resumen.desviaciones_capa + resumen.etiquetas_sueltas,
+            desviaciones_semanticas: resumen.desviaciones_semanticas,
             metrica_pt: metrica,
             aplicados: 0,
         });
@@ -4394,6 +5194,7 @@ mod pruebas {
 
     fn linea(texto: &str, x: f32, y: f32, tamano: f32) -> LineaPdf {
         LineaPdf {
+            fragmentos: vec![(texto.to_string(), x, x + 50.0, tamano)],
             texto: texto.to_string(),
             x,
             x1: x + 100.0,
@@ -4783,6 +5584,300 @@ mod pruebas {
         assert_eq!(resumen.sin_correspondencia, 0);
     }
 
+    // ---- v0.74 R64/R65/R66: VERA semántica ----
+
+    fn celda_semantica(texto: &str, x: f32, y: f32) -> crate::documento_logico::Celda {
+        crate::documento_logico::Celda {
+            lineas: if texto.is_empty() {
+                vec![]
+            } else {
+                vec![vec![corrida(texto)]]
+            },
+            grid_span: 1,
+            v_merge: crate::documento_logico::VMerge::Ninguno,
+            sombreado: None,
+            centrado: true,
+            alineacion: crate::documento_logico::AlineacionCelda::Izquierda,
+            lineas_x: if texto.is_empty() { vec![] } else { vec![(x, x + 20.0)] },
+            lineas_y: if texto.is_empty() { vec![] } else { vec![y] },
+            fin_x: x + 20.0,
+            sin_bordes: false,
+            es_pie: false,
+            sangria_izquierda_pt: 0.0,
+        }
+    }
+
+    fn forma_semantica(x: f32, y: f32, con_nombre: bool) -> Bloque {
+        Bloque::Forma {
+            forma: crate::pdf_entrada::FormaNativa::Rectangulo,
+            x_pt: x,
+            y_pt: y,
+            ancho_pt: 100.0,
+            alto_pt: 30.0,
+            grosor_pt: 1.0,
+            color_trazo: (0, 0, 0),
+            color_relleno: None,
+            con_trazo: true,
+            anclado: true,
+            detras: false,
+            ancla_parrafo: false,
+            rect_original: None,
+            polilineas: vec![],
+            espacio_antes_pt: 0.0,
+            texto_dentro: if con_nombre {
+                vec![ParrafoTexto {
+                    corridas: vec![corrida("Nombre")],
+                    estilo: Estilo::Normal,
+                    lista: None,
+                    centrado: true,
+                }]
+            } else {
+                vec![]
+            },
+            de_racimo: false,
+        }
+    }
+
+    fn geo_vacia() -> GeometriaWord {
+        GeometriaWord {
+            anclas: vec![],
+            inlines: vec![],
+            parrafos: vec![],
+            tablas: vec![],
+            tiene_columnas: false,
+            flujo: vec![],
+        }
+    }
+
+    #[test]
+    fn semantica_rejilla_diagrama_se_disuelve() {
+        // Rejilla 3x3 casi vacía con dos flechas y formas con
+        // nombre cerca: no es tabla, se reinterpreta.
+        let mut bloques: Vec<Bloque> = (0..3)
+            .map(|i| forma_semantica(72.0 + i as f32 * 120.0, 100.0, true))
+            .collect();
+        bloques.push(Bloque::Tabla {
+            anchos_pt: vec![100.0, 100.0, 100.0],
+            encabezado: None,
+            filas: vec![
+                vec![
+                    celda_semantica("", 0.0, 0.0),
+                    celda_semantica("↓", 200.0, 160.0),
+                    celda_semantica("", 0.0, 0.0),
+                ],
+                vec![
+                    celda_semantica("", 0.0, 0.0),
+                    celda_semantica("", 0.0, 0.0),
+                    celda_semantica("", 0.0, 0.0),
+                ],
+                vec![
+                    celda_semantica("→", 100.0, 220.0),
+                    celda_semantica("", 0.0, 0.0),
+                    celda_semantica("", 0.0, 0.0),
+                ],
+            ],
+            con_bordes: true,
+            titulo: None,
+            medidas_fila: vec![(160.0, 1, 11.0), (190.0, 1, 11.0), (220.0, 1, 11.0)],
+            relleno_vertical_pt: 0.0,
+            x_pt: Some(72.0),
+            sangria_pt: 0.0,
+        });
+        let mut doc = doc_con(bloques);
+        let mut resumen = ResumenComparador::default();
+        let ajustes = medir_semantica(&doc, &geo_vacia(), &[], &mut resumen);
+        assert_eq!(resumen.desviaciones_semanticas, 1);
+        assert_eq!(resumen.abstenciones_semanticas, 0);
+        assert_eq!(ajustes.len(), 1);
+        aplicar_ajustes(&mut doc, ajustes, &mut resumen);
+        assert_eq!(resumen.reinterpretaciones, 1);
+        assert!(!doc.bloques.iter().any(|b| matches!(b, Bloque::Tabla { .. })));
+        assert_eq!(
+            doc.bloques
+                .iter()
+                .filter(|b| matches!(b, Bloque::CuadroTexto { .. }))
+                .count(),
+            2
+        );
+        assert!(doc
+            .bloques
+            .iter()
+            .any(|b| matches!(b, Bloque::Espaciador { alto_pt } if *alto_pt > 30.0)));
+    }
+
+    #[test]
+    fn semantica_tabla_datos_no_se_toca() {
+        // Tabla densa de datos, aunque haya diagrama cerca: no es
+        // desviación semántica.
+        let mut bloques: Vec<Bloque> = (0..3)
+            .map(|i| forma_semantica(72.0 + i as f32 * 120.0, 100.0, true))
+            .collect();
+        bloques.push(Bloque::Tabla {
+            anchos_pt: vec![100.0, 100.0, 100.0],
+            encabezado: None,
+            filas: vec![
+                vec![
+                    celda_semantica("Dato uno", 72.0, 160.0),
+                    celda_semantica("Dato dos", 172.0, 160.0),
+                    celda_semantica("Dato tres", 272.0, 160.0),
+                ],
+                vec![
+                    celda_semantica("Dato cuatro", 72.0, 190.0),
+                    celda_semantica("Dato cinco", 172.0, 190.0),
+                    celda_semantica("Dato seis", 272.0, 190.0),
+                ],
+            ],
+            con_bordes: true,
+            titulo: None,
+            medidas_fila: vec![],
+            relleno_vertical_pt: 0.0,
+            x_pt: Some(72.0),
+            sangria_pt: 0.0,
+        });
+        let doc = doc_con(bloques);
+        let mut resumen = ResumenComparador::default();
+        let ajustes = medir_semantica(&doc, &geo_vacia(), &[], &mut resumen);
+        assert!(ajustes.is_empty());
+        assert_eq!(resumen.desviaciones_semanticas, 0);
+    }
+
+    #[test]
+    fn semantica_rejilla_sin_diagrama_se_abstiene() {
+        // Rejilla dispersa sin formas con nombre cerca: desviación
+        // declarada, abstención, sin corrección.
+        let doc = doc_con(vec![Bloque::Tabla {
+            anchos_pt: vec![100.0, 100.0, 100.0],
+            encabezado: None,
+            filas: vec![
+                vec![
+                    celda_semantica("", 0.0, 0.0),
+                    celda_semantica("↓", 200.0, 160.0),
+                    celda_semantica("", 0.0, 0.0),
+                ],
+                vec![
+                    celda_semantica("", 0.0, 0.0),
+                    celda_semantica("", 0.0, 0.0),
+                    celda_semantica("", 0.0, 0.0),
+                ],
+            ],
+            con_bordes: true,
+            titulo: None,
+            medidas_fila: vec![],
+            relleno_vertical_pt: 0.0,
+            x_pt: Some(72.0),
+            sangria_pt: 0.0,
+        }]);
+        let mut resumen = ResumenComparador::default();
+        let ajustes = medir_semantica(&doc, &geo_vacia(), &[], &mut resumen);
+        assert!(ajustes.is_empty());
+        assert_eq!(resumen.desviaciones_semanticas, 1);
+        assert_eq!(resumen.abstenciones_semanticas, 1);
+    }
+
+    #[test]
+    fn semantica_texto_suelto_entra_en_su_forma() {
+        // Párrafo corto cuyo renglón cae dentro de una forma
+        // cerrada sin texto: es el texto de la forma.
+        let mut doc = doc_con(vec![
+            forma_semantica(100.0, 200.0, false),
+            parrafo("Etiqueta suelta"),
+        ]);
+        let mut l = linea("Etiqueta suelta", 120.0, 220.0, 11.0);
+        l.x1 = 180.0;
+        let mut resumen = ResumenComparador::default();
+        let ajustes = medir_semantica(&doc, &geo_vacia(), &[l], &mut resumen);
+        assert_eq!(ajustes.len(), 1);
+        aplicar_ajustes(&mut doc, ajustes, &mut resumen);
+        assert_eq!(resumen.reinterpretaciones, 1);
+        match &doc.bloques[0] {
+            Bloque::Forma { texto_dentro, .. } => assert_eq!(texto_dentro.len(), 1),
+            otro => panic!("se esperaba Forma, llegó {:?}", otro),
+        }
+        assert!(matches!(doc.bloques[1], Bloque::Espaciador { .. }));
+    }
+
+    #[test]
+    fn semantica_desempate_forma_superior() {
+        // Dos cajas parecidas contienen el centro: dueña la
+        // superior (pintada después, mayor índice).
+        let mut doc = doc_con(vec![
+            forma_semantica(100.0, 200.0, false),
+            forma_semantica(105.0, 202.0, false),
+            parrafo("Nombre disputado"),
+        ]);
+        let mut l = linea("Nombre disputado", 120.0, 220.0, 11.0);
+        l.x1 = 180.0;
+        let mut resumen = ResumenComparador::default();
+        let ajustes = medir_semantica(&doc, &geo_vacia(), &[l], &mut resumen);
+        assert_eq!(ajustes.len(), 1);
+        match &ajustes[0] {
+            Ajuste::TextoEnForma { idx_forma, .. } => assert_eq!(*idx_forma, 1),
+            otro => panic!("se esperaba TextoEnForma, llegó {:?}", otro),
+        }
+        aplicar_ajustes(&mut doc, ajustes, &mut resumen);
+        match &doc.bloques[1] {
+            Bloque::Forma { texto_dentro, .. } => assert_eq!(texto_dentro.len(), 1),
+            otro => panic!("se esperaba Forma, llegó {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn semantica_fila_nombres_se_reparte_en_sus_formas() {
+        // (v0.75, R70) Fila de tres nombres en un solo párrafo de
+        // flujo, cada fragmento dentro de su forma vacía: cada
+        // nombre entra en su forma y el párrafo queda espaciador.
+        let mut doc = doc_con(vec![
+            forma_semantica(72.0, 200.0, false),
+            forma_semantica(192.0, 200.0, false),
+            forma_semantica(312.0, 200.0, false),
+            parrafo("Ana Bruno Carla"),
+        ]);
+        let mut l = linea("Ana Bruno Carla", 100.0, 220.0, 11.0);
+        l.x1 = 380.0;
+        l.fragmentos = vec![
+            ("Ana".to_string(), 100.0, 140.0, 11.0),
+            ("Bruno".to_string(), 220.0, 270.0, 11.0),
+            ("Carla".to_string(), 340.0, 385.0, 11.0),
+        ];
+        let mut resumen = ResumenComparador::default();
+        let ajustes = medir_semantica(&doc, &geo_vacia(), &[l], &mut resumen);
+        assert_eq!(ajustes.len(), 1);
+        assert!(matches!(ajustes[0], Ajuste::FilaEnFormas { .. }));
+        aplicar_ajustes(&mut doc, ajustes, &mut resumen);
+        assert_eq!(resumen.reinterpretaciones, 1);
+        for (i, nombre) in ["Ana", "Bruno", "Carla"].iter().enumerate() {
+            match &doc.bloques[i] {
+                Bloque::Forma { texto_dentro, .. } => {
+                    assert_eq!(texto_dentro.len(), 1);
+                    assert_eq!(texto_dentro[0].corridas[0].texto, *nombre);
+                }
+                otro => panic!("se esperaba Forma, llegó {:?}", otro),
+            }
+        }
+        assert!(matches!(doc.bloques[3], Bloque::Espaciador { .. }));
+    }
+
+    #[test]
+    fn semantica_fila_incompleta_no_se_reparte() {
+        // (v0.75, R70) Si un nombre de la fila no cae en ninguna
+        // forma vacía, abstención total: no se reparte a medias.
+        let doc = doc_con(vec![
+            forma_semantica(72.0, 200.0, false),
+            forma_semantica(192.0, 200.0, false),
+            parrafo("Ana Bruno Carla"),
+        ]);
+        let mut l = linea("Ana Bruno Carla", 100.0, 220.0, 11.0);
+        l.x1 = 500.0;
+        l.fragmentos = vec![
+            ("Ana".to_string(), 100.0, 140.0, 11.0),
+            ("Bruno".to_string(), 220.0, 270.0, 11.0),
+            ("Carla".to_string(), 460.0, 505.0, 11.0),
+        ];
+        let mut resumen = ResumenComparador::default();
+        let ajustes = medir_semantica(&doc, &geo_vacia(), &[l], &mut resumen);
+        assert!(ajustes.is_empty());
+    }
+
     #[test]
     fn aplicar_ajustes_mueve_modelo() {
         let mut doc = doc_con(vec![
@@ -5007,6 +6102,7 @@ mod pruebas {
             &pdf.paginas,
             &pdf.destinos_paginas,
             &pdf.etiquetas_pagina,
+            &pdf.indice_marcadores,
             &config,
         );
         let borrador = crate::docx_salida::escribir_docx(&doc).unwrap();

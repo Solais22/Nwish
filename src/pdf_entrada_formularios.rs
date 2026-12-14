@@ -44,6 +44,12 @@ pub struct PdfLeido {
     /// ("dest_N") al inicio de su contenido en el Word. Solo las
     /// páginas que el PDF sí señala; nunca se inventa un marcador.
     pub destinos_paginas: Vec<u32>,
+    /// Índice de marcadores del PDF (/Outlines, v0.75 R72):
+    /// (título, página destino 1-based, nivel desde 1). Se hereda
+    /// como marcadores de navegación del Word; nunca se inventa
+    /// un índice visible (la orden «quitar el índice siempre» es
+    /// sobre contenido inventado, no sobre marcadores reales).
+    pub indice_marcadores: Vec<(String, u32, u32)>,
     /// Dibujos de vectores agrupados en racimos densos (v0.15).
     pub dibujos_agrupados: usize,
     /// Racimos densos de dibujos formados (v0.15).
@@ -708,6 +714,92 @@ pub fn leer_destinos(
             leer_arbol_destinos(doc, &dests, paginas_por_id, &mut out);
         }
     }
+    out
+}
+
+/// Índice de marcadores del PDF (/Outlines, v0.75 R72): recorre
+/// el árbol /First//Next//First en orden de lectura y devuelve
+/// (título, página destino, nivel). Sin /Outlines, vacío. Un
+/// marcador cuyo destino no se resuelve se salta, no se inventa.
+pub fn leer_indice_marcadores(
+    doc: &Document,
+    paginas_por_id: &HashMap<lopdf::ObjectId, u32>,
+    destinos: &HashMap<String, u32>,
+) -> Vec<(String, u32, u32)> {
+    fn recorrer(
+        doc: &Document,
+        mut nodo: Option<lopdf::Dictionary>,
+        nivel: u32,
+        paginas_por_id: &HashMap<lopdf::ObjectId, u32>,
+        destinos: &HashMap<String, u32>,
+        out: &mut Vec<(String, u32, u32)>,
+        vistos: &mut std::collections::HashSet<lopdf::ObjectId>,
+    ) {
+        while let Some(d) = nodo {
+            if out.len() >= 1000 || nivel > 10 {
+                return;
+            }
+            let titulo = dict_get(&d, b"Title")
+                .and_then(|o| resolver(doc, o))
+                .map(|o| cadena_pdf_a_str(&o))
+                .unwrap_or_default();
+            let pagina = dict_get(&d, b"Dest")
+                .and_then(|o| resolver_destino(doc, o, paginas_por_id, destinos))
+                .or_else(|| {
+                    dict_get(&d, b"A")
+                        .and_then(|o| resolver(doc, o))
+                        .and_then(|o| o.as_dict().ok().cloned())
+                        .and_then(|a| {
+                            dict_get(&a, b"D").and_then(|o| {
+                                resolver_destino(doc, o, paginas_por_id, destinos)
+                            })
+                        })
+                });
+            if !titulo.trim().is_empty() {
+                if let Some(pg) = pagina {
+                    out.push((titulo.trim().to_string(), pg, nivel));
+                }
+            }
+            if let Some(hijo) = dict_get(&d, b"First") {
+                if let Object::Reference(id) = hijo {
+                    if vistos.insert(*id) {
+                        let hijo_dict = resolver(doc, hijo)
+                            .and_then(|o| o.as_dict().ok().cloned());
+                        recorrer(doc, hijo_dict, nivel + 1, paginas_por_id, destinos, out, vistos);
+                    }
+                }
+            }
+            nodo = match dict_get(&d, b"Next") {
+                Some(Object::Reference(id)) if vistos.insert(*id) => {
+                    resolver(doc, &Object::Reference(*id))
+                        .and_then(|o| o.as_dict().ok().cloned())
+                }
+                _ => None,
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let Ok(catalogo) = doc.catalog() else {
+        return out;
+    };
+    let Some(outlines) = dict_get(&catalogo, b"Outlines")
+        .and_then(|o| resolver(doc, o))
+        .and_then(|o| o.as_dict().ok().cloned())
+    else {
+        return out;
+    };
+    let primero = dict_get(&outlines, b"First")
+        .and_then(|o| resolver(doc, o))
+        .and_then(|o| o.as_dict().ok().cloned());
+    recorrer(
+        doc,
+        primero,
+        1,
+        paginas_por_id,
+        destinos,
+        &mut out,
+        &mut Default::default(),
+    );
     out
 }
 

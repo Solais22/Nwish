@@ -205,6 +205,13 @@ pub struct Config {
     /// estilos reales de Word. Viaja en la `Config` por todo el
     /// pipeline (reconstrucción, VERA, escritor vía `DocumentoSalida`).
     pub modo: ModoSalida,
+    /// Verificación contra el renderizado (v0.74, R63): tras
+    /// escribir el .docx, renderizarlo con el renderizador de
+    /// prueba (WordCraft CLI, dependencia externa declarada) y
+    /// contar desviaciones visibles en el reporte. Por defecto
+    /// NO: renderizar tarda y en el teléfono no hay renderizador;
+    /// sin activarla, el reporte declara la métrica no ejecutada.
+    pub verificar_render: bool,
 }
 
 impl Default for Config {
@@ -243,6 +250,7 @@ impl Default for Config {
             agrupar_linea_tol_pt: 2.5,
             agrupar_columna_tol_pt: 4.0,
             modo: ModoSalida::Fiel,
+            verificar_render: false,
         }
     }
 }

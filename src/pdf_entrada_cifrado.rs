@@ -13,7 +13,7 @@ use crate::pdf_entrada::{Fragmento, atrapar_panico, leer_pagina};
 use crate::pdf_reparacion::inyectar_pagina_huerfana;
 use crate::pdf_entrada_formularios::{
     MetadatosPdf, PdfLeido, TipoCampo, detectar_javascript, leer_adjuntos, leer_campos,
-    leer_destinos, leer_etiquetas_pagina, leer_metadatos, leer_visibilidad_ocg,
+    leer_destinos, leer_etiquetas_pagina, leer_indice_marcadores, leer_metadatos, leer_visibilidad_ocg,
 };
 
 /// Carga un PDF desde sus bytes y extrae el texto de todas sus páginas.
@@ -248,6 +248,7 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
                 contenido_oculto: 0,
                 adjuntos: Vec::new(),
                 destinos_paginas: Vec::new(),
+                indice_marcadores: Vec::new(),
                 dibujos_agrupados: 0,
                 racimos_dibujos: 0,
                 etiquetas_pagina: Vec::new(),
@@ -267,6 +268,9 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
         .map(|(num, id)| (*id, *num))
         .collect();
     let destinos = leer_destinos(&doc, &paginas_por_id);
+    // Índice de marcadores (v0.75, R72): se hereda como
+    // navegación del Word, sin índice visible inventado.
+    let indice_marcadores = leer_indice_marcadores(&doc, &paginas_por_id, &destinos);
     let mut paginas = Vec::new();
     for (num, id_pagina) in paginas_doc.iter() {
         let pagina = leer_pagina(&doc, *num, *id_pagina, &ocg_visible, &paginas_por_id, &destinos, config)
@@ -508,6 +512,7 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
         contenido_oculto,
         adjuntos: leer_adjuntos(&doc),
         destinos_paginas,
+        indice_marcadores,
         dibujos_agrupados,
         racimos_dibujos,
         etiquetas_pagina,

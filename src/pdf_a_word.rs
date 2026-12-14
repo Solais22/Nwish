@@ -198,6 +198,9 @@ pub struct ReporteConversion {
     pub enlaces_internos: usize,
     /// Marcadores internos emitidos ("dest_N", v0.15, Paquete C).
     pub marcadores: usize,
+    /// Entradas del índice de marcadores del PDF heredadas como
+    /// navegación (v0.75, R72).
+    pub indice_marcadores: usize,
     /// Dibujos de vectores agrupados en racimos densos (v0.15).
     pub dibujos_agrupados: usize,
     /// Racimos densos de dibujos formados (v0.15).
@@ -279,6 +282,14 @@ pub struct ReporteConversion {
     /// páginas (puntuación < 85) con su desglose.
     pub visual_media: f32,
     pub visual_peor_paginas: Vec<crate::verificacion_visual::PaginaVisual>,
+    /// Verificación contra el renderizado (v0.74, R63): métrica de
+    /// desviaciones visibles si se activó (`--verificar-render`) y
+    /// el renderizador de prueba respondió; None si no se ejecutó
+    /// o no se pudo medir (el motivo va en `render_error`).
+    pub render_metrica: Option<crate::verificacion_render::MetricaRender>,
+    /// Motivo por el que la métrica renderizada no se midió pese a
+    /// pedirse (sin renderizador, fallo al renderizar...).
+    pub render_error: Option<String>,
     pub medios_docx: usize,
     pub medios_esperados: usize,
     /// VERA (v0.41): elementos ajustados contra la
@@ -776,6 +787,12 @@ impl ReporteConversion {
                 self.enlaces_internos, self.marcadores
             ));
         }
+        if self.indice_marcadores > 0 {
+            s.push_str(&format!(
+                "Índice de marcadores del PDF heredado: {} entrada(s) como marcadores de navegación del Word (sin índice visible inventado)\n",
+                self.indice_marcadores
+            ));
+        }
         if !self.fuente_principal.is_empty() {
             s.push_str(&format!("Fuente principal: {}\n", self.fuente_principal));
         }
@@ -944,6 +961,28 @@ impl ReporteConversion {
                     pv.imagenes_docx,
                     pv.imagenes_pdf
                 ));
+            }
+        }
+        // Verificación renderizada (v0.74, R63): la métrica va en
+        // el reporte de cada conversión; si no se ejecutó o no se
+        // pudo medir, se declara, nunca se inventa el número.
+        match (&self.render_metrica, &self.render_error) {
+            (Some(m), _) => {
+                s.push_str(&format!("{}\n", m.como_texto()));
+                for d in m.detalle.iter().take(10) {
+                    s.push_str(&format!("  pág. render: {}\n", d));
+                }
+            }
+            (None, Some(e)) => {
+                s.push_str(&format!(
+                    "Verificación renderizada: no medida ({})\n",
+                    e
+                ));
+            }
+            (None, None) => {
+                s.push_str(
+                    "Verificación renderizada: no ejecutada (actívala con --verificar-render; renderizador de prueba WordCraft)\n",
+                );
             }
         }
         // VERA (v0.41): una línea con lo ajustado contra
@@ -1275,6 +1314,7 @@ fn convertir_pdf_a_word_interno(
         &pdf.paginas,
         &pdf.destinos_paginas,
         &pdf.etiquetas_pagina,
+        &pdf.indice_marcadores,
         config,
     );
     // Idioma del PDF etiquetado (v0.14): va al documento para que el
@@ -1381,6 +1421,7 @@ fn convertir_pdf_a_word_interno(
     reporte.hipervinculos = rep_rec.hipervinculos;
     reporte.enlaces_internos = rep_rec.enlaces_internos;
     reporte.marcadores = rep_rec.marcadores;
+    reporte.indice_marcadores = pdf.indice_marcadores.len();
     reporte.dibujos_agrupados = rep_rec.dibujos_agrupados;
     reporte.racimos_dibujos = rep_rec.racimos_dibujos;
     reporte.etiquetas_pagina = pdf.etiquetas_pagina.clone();
@@ -1662,6 +1703,16 @@ fn convertir_pdf_a_word_interno(
         let vis = crate::verificacion_visual::verificar_visual(&paginas_expandidas, &docx, config);
         reporte.visual_media = vis.media;
         reporte.visual_peor_paginas = vis.peor;
+    }
+    // Verificación contra el renderizado (v0.74, R63): si se pidió,
+    // el borrador se renderiza con el renderizador de prueba y las
+    // desviaciones visibles se cuentan en el reporte. Un fallo no
+    // tumba la conversión: la métrica queda declarada no medida.
+    if config.verificar_render {
+        match crate::verificacion_render::verificar_render(bytes, &docx, config) {
+            Ok(m) => reporte.render_metrica = Some(m),
+            Err(e) => reporte.render_error = Some(e),
+        }
     }
     // Contenido cortado por el límite de tokens (v0.12, guarda contra
     // bucles infinitos en content streams dañados).

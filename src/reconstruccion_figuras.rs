@@ -1306,7 +1306,20 @@ pub(crate) fn recoger_nombres_en_cajas(
                 cajas[dentro[1]].4 * cajas[dentro[1]].5,
             );
             if a1 < a0 * 2.0 {
-                return None;
+                // (v0.75, R70) Dos cajas parecidas que contienen
+                // el centro suelen ser el relleno y el contorno
+                // de la MISMA cápsula pintados como trazos
+                // separados: abstenerse dejaba la fila tapada
+                // por cápsulas vacías. Dueña la forma superior
+                // (pintada después, mayor índice), como el
+                // desempate R66 de VERA.
+                let superior = dentro
+                    .iter()
+                    .filter(|k| cajas[**k].4 * cajas[**k].5 < a0 * 2.0)
+                    .map(|k| cajas[*k].0)
+                    .max()
+                    .unwrap();
+                return Some(superior);
             }
         }
         Some(cajas[dentro[0]].0)
@@ -1317,7 +1330,9 @@ pub(crate) fn recoger_nombres_en_cajas(
     };
     // Movimientos: (caja, origen) donde origen es párrafo o celda.
     enum Origen {
-        Parrafo(usize, f32), // índice, alto a reservar en el flujo
+        // índice, alto a reservar, cuadros-flecha anclados en su
+        // posición del PDF (v0.74, R68: cadena de rótulos).
+        Parrafo(usize, f32, Vec<Bloque>),
         Celda(usize, bool, usize, usize), // bloque, es_encabezado, fila, celda
     }
     let mut movimientos: Vec<(usize, Origen, ParrafoTexto)> = Vec::new();
@@ -1330,14 +1345,29 @@ pub(crate) fn recoger_nombres_en_cajas(
     // corridas (que se reparten por palabras conservando su
     // estilo: cada nombre puede llevar su color). Abstención si
     // algo no casa.
+    // (v0.74, R68) Cadena de rótulos («Ana → Bruno → Carla»):
+    // cada nombre vive en su caja y las flechas, que no están en
+    // ninguna caja, quedan en el flujo. Sin esto, un solo
+    // fragmento-flecha fuera de caja hacía abstenerse a todo el
+    // párrafo y las cápsulas salían vacías tapando los nombres
+    // (medido con la métrica renderizada R63). Solo en párrafos:
+    // en una celda la flecha es el contenido y no se toca.
+    let es_flecha = |t: &str| {
+        let t = t.trim();
+        !t.is_empty() && t.chars().all(|c| c == '→' || c == '↓' || c == '·')
+    };
     let repartir = |frags: &[&Fragmento],
-                    corridas: &[Corrida]|
+                    corridas: &[Corrida],
+                    permitir_flechas: bool|
      -> Option<Vec<(usize, Vec<Corrida>)>> {
         if frags.is_empty() {
             return None;
         }
         let mut grupos: Vec<(usize, Vec<&Fragmento>)> = Vec::new();
         for f in frags {
+            if permitir_flechas && es_flecha(&f.texto) {
+                continue;
+            }
             let idx = destino(f.x + f.ancho / 2.0, f.y - f.tamano / 2.0, &[*f])?;
             match grupos.last_mut() {
                 Some((u, g)) if *u == idx => g.push(f),
@@ -1376,7 +1406,13 @@ pub(crate) fn recoger_nombres_en_cajas(
                 for (k, f) in g.iter().enumerate() {
                     if k > 0 {
                         let hueco = f.x - (g[k - 1].x + g[k - 1].ancho);
-                        if hueco > 0.3 * f.tamano {
+                        // (v0.75, R70) Nombre letra a letra con
+                        // tracking: el hueco entre letras (~0,1×
+                        // tamaño) no es espacio de palabra; con
+                        // 0,3× salía «E l i a b» y la fila no
+                        // casaba con sus corridas, quedando tapada
+                        // por sus cápsulas vacías.
+                        if hueco > 0.55 * f.tamano {
                             t.push(' ');
                         }
                     }
@@ -1395,15 +1431,32 @@ pub(crate) fn recoger_nombres_en_cajas(
         let mut salida: Vec<(usize, Vec<Corrida>)> = Vec::new();
         let mut pos = 0usize;
         for (k, (idx, _)) in grupos.iter().enumerate() {
-            let n_pal = textos[k].split_whitespace().count();
-            if n_pal == 0 || pos + n_pal > palabras.len() {
+            // Las palabras-flecha de las corridas no van a ninguna
+            // caja: se saltan al casar (quedan en el flujo, R68).
+            while permitir_flechas
+                && pos < palabras.len()
+                && es_flecha(&palabras[pos].0)
+            {
+                pos += 1;
+            }
+            // (v0.75, R70) Casado por compacto: el nº de palabras
+            // del grupo se deduce acumulando palabras de las
+            // corridas hasta igualar el texto del grupo sin
+            // espacios (un nombre compuesto puede venir junto).
+            let compacto = |t: &str| -> String {
+                t.chars().filter(|c| !c.is_whitespace()).collect()
+            };
+            let objetivo = compacto(&textos[k]);
+            let mut n_pal = 0usize;
+            let mut acumulado = String::new();
+            while pos + n_pal < palabras.len() && acumulado.len() < objetivo.len() {
+                acumulado.push_str(&palabras[pos + n_pal].0);
+                n_pal += 1;
+            }
+            if n_pal == 0 || acumulado != objetivo {
                 return None;
             }
             let trozo = &palabras[pos..pos + n_pal];
-            let texto_trozo: Vec<&str> = trozo.iter().map(|(p, _)| p.as_str()).collect();
-            if texto_trozo.join(" ") != textos[k] {
-                return None;
-            }
             let mut cs: Vec<Corrida> = Vec::new();
             for (p, estilo) in trozo {
                 match cs.last_mut() {
@@ -1425,7 +1478,10 @@ pub(crate) fn recoger_nombres_en_cajas(
             salida.push((*idx, cs));
             pos += n_pal;
         }
-        if pos != palabras.len() {
+        while permitir_flechas && pos < palabras.len() && es_flecha(&palabras[pos].0) {
+            pos += 1;
+        }
+        if pos != palabras.len() || salida.is_empty() {
             return None;
         }
         Some(salida)
@@ -1452,13 +1508,29 @@ pub(crate) fn recoger_nombres_en_cajas(
             _ => continue,
         };
         if titulo_por_rol || lista.is_some() || es_pie_figura(&bloques[j].0) {
+            if debug {
+                let t: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+                if t.split_whitespace().count() >= 2 {
+                    eprintln!("[cajas] párrafo saltado rol/lista/pie: {t:?} rol={titulo_por_rol} lista={}", lista.is_some());
+                }
+            }
             continue;
         }
         let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
-        if !texto_corto(&texto) {
+        // (v0.74, R68) Una cadena de rótulos supera el texto corto
+        // (6 nombres + 5 flechas = 11 palabras): entra si trae ≥2
+        // flechas y los nombres siguen siendo cortos en total.
+        let n_flechas = texto
+            .split_whitespace()
+            .filter(|w| w.chars().all(|c| c == '→' || c == '↓' || c == '·'))
+            .count();
+        let es_cadena = n_flechas >= 2
+            && texto.split_whitespace().count() <= 25
+            && texto.chars().count() <= 160;
+        if !texto_corto(&texto) && !es_cadena {
             continue;
         }
-        let Some(frags) = fragmentos_de_parrafo(
+        let frags = match fragmentos_de_parrafo(
             &texto,
             bloques[j].1,
             fin,
@@ -1466,12 +1538,72 @@ pub(crate) fn recoger_nombres_en_cajas(
             fragmentos,
             (0.0, 0.0, 10000.0, 10000.0),
             false,
-        ) else {
+        ) {
+            Some(f) => f,
+            None => {
+                // (v0.75, R70, unidad de diagrama) Respaldo de la
+                // fila de nombres: el emparejado por baselines del
+                // párrafo falla cuando su fin no se midió (fila
+                // clasificada como título), y la fila quedaba en
+                // el flujo tapada por sus cápsulas vacías. Se
+                // buscan los fragmentos por identidad: misma
+                // baseline, secuencia exacta de palabras del
+                // párrafo, única en la página. Si hay dos filas
+                // iguales o falta una palabra, abstención.
+                let palabras: Vec<&str> = texto.split_whitespace().collect();
+                let mut secuencias: Vec<Vec<&Fragmento>> = Vec::new();
+                for f0 in fragmentos.iter().filter(|f| {
+                    f.texto.trim() == palabras.first().copied().unwrap_or("")
+                        && f.angulo == 0.0
+                        && !f.vertical
+                }) {
+                    let mut linea: Vec<&Fragmento> = fragmentos
+                        .iter()
+                        .filter(|f| {
+                            !f.texto.trim().is_empty()
+                                && f.angulo == 0.0
+                                && !f.vertical
+                                && (f.y - f0.y).abs() <= 1.5
+                        })
+                        .collect();
+                    linea.sort_by(|a, b| {
+                        a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    // La secuencia exacta puede ser un tramo de la
+                    // baseline (otros rótulos comparten renglón).
+                    if linea.len() >= palabras.len() {
+                        for tramo in linea.windows(palabras.len()) {
+                            if tramo
+                                .iter()
+                                .zip(&palabras)
+                                .all(|(f, w)| f.texto.trim() == *w)
+                            {
+                                secuencias.push(tramo.to_vec());
+                            }
+                        }
+                    }
+                }
+                if secuencias.len() != 1 {
+                    if debug && palabras.len() >= 2 {
+                        eprintln!(
+                            "[cajas] fila sin secuencia única ({}): {texto:?}",
+                            secuencias.len()
+                        );
+                    }
+                    continue;
+                }
+                secuencias.pop().unwrap()
+            }
+        };
+        let Some(grupos) = repartir(&frags, &corridas, es_cadena) else {
+            if debug {
+                eprintln!("[cajas] párrafo sin reparto: {texto:?} frags={:?}", frags.iter().map(|f| (f.texto.clone(), f.x, f.y)).collect::<Vec<_>>());
+            }
             continue;
         };
-        let Some(grupos) = repartir(&frags, &corridas) else {
+        if es_cadena && grupos.len() < 2 {
             continue;
-        };
+        }
         candidatos += grupos.len();
         if debug {
             eprintln!("[cajas] párrafo movido: {texto:?}");
@@ -1482,6 +1614,66 @@ pub(crate) fn recoger_nombres_en_cajas(
             }
             continue;
         }
+        // Flechas de la cadena (R68): cada una sale como cuadro
+        // anclado en su posición medida del PDF, entre cápsula y
+        // cápsula; en el flujo quedarían amontonadas arriba. El
+        // contenido no se pierde: solo los nombres viajan a su
+        // caja y las flechas a su sitio.
+        let cuadros_flecha: Vec<Bloque> = if es_cadena {
+            let estilo_flecha = corridas
+                .iter()
+                .find(|c| {
+                    c.texto
+                        .split_whitespace()
+                        .any(|w| w.chars().all(|ch| ch == '→' || ch == '↓' || ch == '·'))
+                })
+                .cloned();
+            frags
+                .iter()
+                .filter(|f| es_flecha(&f.texto))
+                .map(|f| {
+                    let mut corrida = estilo_flecha.clone().unwrap_or_else(|| Corrida {
+                        texto: String::new(),
+                        negrita: false,
+                        cursiva: false,
+                        subrayado: false,
+                        tachado: false,
+                        vert_align: VertAlign::Ninguno,
+                        resaltado: None,
+                        tamano: f.tamano,
+                        fuente: String::new(),
+                        color: None,
+                        enlace: None,
+                        enlace_interno: None,
+                        nota_pie: None,
+                        campo_formulario: None,
+                        lang: None,
+                    });
+                    corrida.texto = f.texto.trim().to_string();
+                    Bloque::CuadroTexto {
+                        x_pt: (f.x - 2.0).max(0.0),
+                        y_pt: (f.y - f.tamano).max(0.0),
+                        ancho_pt: f.ancho + 8.0,
+                        alto_pt: f.tamano * 1.4,
+                        parrafos: vec![ParrafoTexto {
+                            corridas: vec![corrida],
+                            estilo,
+                            lista: None,
+                            centrado: true,
+                        }],
+                        borde: None,
+                        relleno: None,
+                        sobre_foto: false,
+                        rotacion_grados: 0.0,
+                        ancla_parrafo: false,
+                        anclado: true,
+                        espacio_antes_pt: 0.0,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         for (idx_caja, cs) in grupos {
             cajas_reclamadas.insert(idx_caja);
             movimientos.push((
@@ -1493,6 +1685,7 @@ pub(crate) fn recoger_nombres_en_cajas(
                     } else {
                         corridas.iter().map(|c| c.tamano).fold(0.0f32, f32::max) * 1.2
                     },
+                    cuadros_flecha.clone(),
                 ),
                 ParrafoTexto {
                     corridas: cs,
@@ -1590,7 +1783,7 @@ pub(crate) fn recoger_nombres_en_cajas(
                     }
                     continue;
                 }
-                let Some(grupos) = repartir(&frags, &corridas) else {
+                let Some(grupos) = repartir(&frags, &corridas, false) else {
                     if debug {
                         eprintln!("[cajas] celda {texto:?} sin caja destino");
                     }
@@ -1653,7 +1846,7 @@ pub(crate) fn recoger_nombres_en_cajas(
         return 0;
     }
     let n = movimientos.len();
-    let mut parrafos_reservar: Vec<(usize, f32)> = Vec::new();
+    let mut parrafos_reservar: Vec<(usize, f32, Vec<Bloque>)> = Vec::new();
     for (idx_caja, origen, par) in movimientos {
         if let Bloque::Forma {
             texto_dentro,
@@ -1675,9 +1868,9 @@ pub(crate) fn recoger_nombres_en_cajas(
             *ancla_parrafo = false;
         }
         match origen {
-            Origen::Parrafo(j, alto) => {
-                if !parrafos_reservar.iter().any(|(u, _)| *u == j) {
-                    parrafos_reservar.push((j, alto));
+            Origen::Parrafo(j, alto, flechas) => {
+                if !parrafos_reservar.iter().any(|(u, _, _)| *u == j) {
+                    parrafos_reservar.push((j, alto, flechas));
                 }
             }
             Origen::Celda(t, es_enc, f_idx, c_idx) => {
@@ -1732,8 +1925,17 @@ pub(crate) fn recoger_nombres_en_cajas(
     // El párrafo de origen se sustituye por un espaciador de su
     // altura: el nombre ya vive en su caja, pero el flujo debe
     // seguir ocupando lo que el diagrama ocupa en el PDF.
-    for (j, alto) in parrafos_reservar {
+    for (j, alto, cuadros_flecha) in parrafos_reservar {
         bloques[j].0 = Bloque::Espaciador { alto_pt: alto };
+        // Cadena (R68): las flechas van ancladas en su posición
+        // del PDF, como cuadros de la misma página.
+        for cuadro in cuadros_flecha {
+            let y = match &cuadro {
+                Bloque::CuadroTexto { y_pt, .. } => *y_pt,
+                _ => 0.0,
+            };
+            bloques.push((cuadro, y));
+        }
     }
     n
 }
@@ -5542,6 +5744,47 @@ mod pruebas_etiquetas_en_dibujos {
                 panic!("la caja debe seguir siendo Forma");
             }
         }
+    }
+
+    /// (v0.74, R68) Cadena de rótulos con flechas: cada nombre
+    /// entra en su caja y las flechas quedan en el flujo (sin
+    /// perder contenido).
+    #[test]
+    fn r68_cadena_con_flechas_reparte_nombres() {
+        let mut bloques: Vec<(Bloque, f32)> = vec![
+            caja_libre(100.0, 100.0, 60.0, 20.0),
+            caja_libre(200.0, 100.0, 60.0, 20.0),
+            caja_libre(300.0, 100.0, 60.0, 20.0),
+            parrafo("Ana → Bruno → Carla", 114.0, 10.0),
+        ];
+        let fragmentos = vec![
+            frag("Ana", 105.0, 114.0, 10.0, 30.0),
+            frag("→", 170.0, 114.0, 10.0, 10.0),
+            frag("Bruno", 205.0, 114.0, 10.0, 40.0),
+            frag("→", 270.0, 114.0, 10.0, 10.0),
+            frag("Carla", 305.0, 114.0, 10.0, 40.0),
+        ];
+        assert_eq!(recoger_nombres_en_cajas(&mut bloques, &fragmentos), 3);
+        for (i, esperado) in [(0usize, "Ana"), (1, "Bruno"), (2, "Carla")] {
+            if let Bloque::Forma { texto_dentro, .. } = &bloques[i].0 {
+                assert_eq!(texto_dentro[0].corridas[0].texto, esperado);
+            } else {
+                panic!("la caja debe seguir siendo Forma");
+            }
+        }
+        // Las flechas quedan como cuadros anclados en su sitio:
+        // nada se pierde y el párrafo deja su espaciador.
+        assert!(matches!(bloques[3].0, Bloque::Espaciador { .. }));
+        let flechas: Vec<String> = bloques[4..]
+            .iter()
+            .filter_map(|(b, _)| match b {
+                Bloque::CuadroTexto { parrafos, .. } => {
+                    Some(parrafos[0].corridas[0].texto.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flechas, vec!["→".to_string(), "→".to_string()]);
     }
 
     /// (v0.72, R58) Texto que no cabe en la caja (más ancho que

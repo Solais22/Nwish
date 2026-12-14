@@ -1,7 +1,15 @@
 //! Herramienta de prueba de Nwish.
 //! Uso:
 //!   nwish entrada.docx salida.pdf [--fuentes DIR] [--log archivo.log]
-//!   nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos]
+//!   nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos] [--verificar-render]
+//!   nwish verificar-render original.pdf convertido.docx
+//!
+//! Con `--verificar-render` (v0.74, R63), tras convertir, el
+//! borrador se renderiza con el renderizador de prueba (WordCraft
+//! CLI, declarado como tal) y el reporte cuenta las desviaciones
+//! visibles. El subcomando `verificar-render` mide cualquier
+//! .docx ya convertido contra su PDF original (salida 2 si hay
+//! desviaciones visibles, 1 si no se pudo medir).
 //!
 //! Con `--vera-ojos` (v0.46), tras convertir, ejecuta la
 //! verificación visual VERA con ojos (el binario `vera-ojos` junto
@@ -76,6 +84,7 @@ fn normalizar_args(args: &[String]) -> Vec<String> {
             || args[i] == "--password"
             || args[i] == "--modo"
             || args[i] == "--vera-ojos"
+            || args[i] == "--verificar-render"
         {
             // Flag sin valor: se conserva al final; los bucles lo ignoran.
             flags.push(args[i].clone());
@@ -136,9 +145,14 @@ fn main() {
         pdf_a_word(&args);
         return;
     }
+    if args.len() >= 2 && args[1] == "verificar-render" {
+        verificar_render_cli(&args);
+        return;
+    }
     if args.len() < 3 {
         eprintln!("Uso: nwish entrada.docx salida.pdf [--fuentes DIR] [--log archivo.log]");
-        eprintln!("     nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos]");
+        eprintln!("     nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos] [--verificar-render]");
+        eprintln!("     nwish verificar-render original.pdf convertido.docx");
         exit(3);
     }
     let entrada = PathBuf::from(&args[1]);
@@ -176,9 +190,48 @@ fn main() {
     }
 }
 
+/// Subcomando `verificar-render` (v0.74, R63): mide un .docx ya
+/// convertido contra su PDF original renderizándolo con el
+/// renderizador de prueba. Salida 0 sin desviaciones visibles,
+/// 2 con desviaciones, 1 si no se pudo medir, 3 uso incorrecto.
+fn verificar_render_cli(args: &[String]) {
+    if args.len() < 4 {
+        eprintln!("Uso: nwish verificar-render original.pdf convertido.docx");
+        exit(3);
+    }
+    let pdf = match std::fs::read(&args[2]) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("No pude leer {}: {}", args[2], e);
+            exit(1);
+        }
+    };
+    let docx = match std::fs::read(&args[3]) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("No pude leer {}: {}", args[3], e);
+            exit(1);
+        }
+    };
+    let config = nwish::config::Config::default();
+    match nwish::verificacion_render::verificar_render(&pdf, &docx, &config) {
+        Ok(m) => {
+            println!("{}", m.como_texto());
+            for d in &m.detalle {
+                println!("  pág. render: {}", d);
+            }
+            exit(if m.desviaciones() > 0 { 2 } else { 0 });
+        }
+        Err(e) => {
+            eprintln!("Verificación renderizada: no medida ({})", e);
+            exit(1);
+        }
+    }
+}
+
 fn pdf_a_word(args: &[String]) {
     if args.len() < 4 {
-        eprintln!("Uso: nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos]");
+        eprintln!("Uso: nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos] [--verificar-render]");
         exit(3);
     }
     let entrada = PathBuf::from(&args[2]);
@@ -186,6 +239,7 @@ fn pdf_a_word(args: &[String]) {
     let mut contrasena: Option<String> = None;
     let mut modo = ModoSalida::Fiel;
     let mut vera_ojos = false;
+    let mut verificar_render = false;
     let mut i = 4;
     while i < args.len() {
         if args[i] == "--password" && i + 1 < args.len() {
@@ -193,6 +247,9 @@ fn pdf_a_word(args: &[String]) {
             i += 2;
         } else if args[i] == "--vera-ojos" {
             vera_ojos = true;
+            i += 1;
+        } else if args[i] == "--verificar-render" {
+            verificar_render = true;
             i += 1;
         } else if args[i] == "--modo" && i + 1 < args.len() {
             match parse_modo(&args[i + 1]) {
@@ -214,6 +271,7 @@ fn pdf_a_word(args: &[String]) {
     }
     let mut config = nwish::config::Config::default();
     config.modo = modo;
+    config.verificar_render = verificar_render;
     log_info(
         None,
         "CLI",
@@ -376,6 +434,16 @@ mod pruebas {
                 "nwish", "pdf-a-word", "in.pdf", "out.docx", "--vera-ojos"
             ])),
             v(&["nwish", "pdf-a-word", "in.pdf", "out.docx", "--vera-ojos"])
+        );
+    }
+
+    #[test]
+    fn verificar_render_antes_del_subcomando() {
+        assert_eq!(
+            normalizar_args(&v(&[
+                "nwish", "--verificar-render", "pdf-a-word", "in.pdf", "out.docx"
+            ])),
+            v(&["nwish", "pdf-a-word", "in.pdf", "out.docx", "--verificar-render"])
         );
     }
 

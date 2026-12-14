@@ -17,6 +17,7 @@ pub mod reconstruccion;
 pub mod registro_logs;
 pub mod verificacion;
 pub mod verificacion_visual;
+pub mod verificacion_render;
 pub mod vera_ojos;
 pub mod pdf_reparacion;
 pub mod vera;

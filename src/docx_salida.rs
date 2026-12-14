@@ -1359,6 +1359,273 @@ fn rotacion_forma(
     Some((lado_a, lado_b, grados))
 }
 
+/// (v0.73, R59) Radio de esquina de una «pastilla»: qué pasa — el
+/// PDF dibuja un rectángulo redondeado como un contorno de cientos
+/// de puntos (las curvas aplanadas a polilínea); por qué importa —
+/// emitirlo tal cual infla el .docx y deja la caja como polígono
+/// no editable como forma. Si TODOS los puntos caen sobre un lado
+/// recto o sobre el arco de su esquina (±0,6 pt) con un mismo
+/// radio, devuelve ese radio en pt y la forma se emite como
+/// 4 lados + 4 arcos (arcTo). Abstención (None) ante cualquier
+/// duda: la forma sigue como forma libre, como hasta ahora.
+/// `pts` va sin el punto de cierre repetido y en coordenadas de
+/// la caja (0..ancho, 0..alto). Se exige evidencia de arco
+/// (puntos fuera de los lados en las cuatro esquinas) para no
+/// redondear un rectángulo de esquinas vivas, y se elige el radio
+/// de menor desviación máxima, no el primero que encaja.
+fn radio_pastilla(pts: &[(f32, f32)], ancho: f32, alto: f32) -> Option<f32> {
+    const TOL: f32 = 0.6;
+    if pts.len() < 12 || ancho <= 2.0 || alto <= 2.0 {
+        return None;
+    }
+    // La caja declarada debe ser la envolvente real del contorno.
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    if x0.abs() > TOL || y0.abs() > TOL || (x1 - ancho).abs() > TOL || (y1 - alto).abs() > TOL {
+        return None;
+    }
+    // Evidencia de arco: puntos que no están sobre ningún lado,
+    // repartidos en las cuatro esquinas.
+    let mut esquinas = [0usize; 4];
+    for &(x, y) in pts {
+        if x > TOL && x < ancho - TOL && y > TOL && y < alto - TOL {
+            let i = (x > ancho / 2.0) as usize + 2 * (y > alto / 2.0) as usize;
+            esquinas[i] += 1;
+        }
+    }
+    if esquinas.iter().any(|&n| n == 0) || esquinas.iter().sum::<usize>() < 8 {
+        return None;
+    }
+    // Desviación máxima de los puntos para un radio candidato:
+    // en zona de esquina, distancia al arco; fuera, distancia al
+    // lado más cercano.
+    let desviacion = |r: f32| -> f32 {
+        let mut peor = 0.0_f32;
+        for &(x, y) in pts {
+            let en_x = x < r - TOL || x > ancho - r + TOL;
+            let en_y = y < r - TOL || y > alto - r + TOL;
+            let d = if en_x && en_y {
+                let cx = if x < ancho / 2.0 { r } else { ancho - r };
+                let cy = if y < alto / 2.0 { r } else { alto - r };
+                (((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - r).abs()
+            } else {
+                x.min(ancho - x).min(y).min(alto - y).abs()
+            };
+            peor = peor.max(d);
+            if peor > TOL {
+                break;
+            }
+        }
+        peor
+    };
+    let r_max = ancho.min(alto) / 2.0;
+    if r_max < 1.0 {
+        return None;
+    }
+    // Barrido grueso (0,25 pt) y refinado (±0,25 en pasos de
+    // 0,05) alrededor del mejor: el radio que menos se desvía.
+    let mut mejor: Option<(f32, f32)> = None; // (desviación, radio)
+    let mut r = 1.0_f32;
+    while r <= r_max + 0.01 {
+        let d = desviacion(r.min(r_max));
+        if d <= TOL && mejor.is_none_or(|(bd, _)| d < bd) {
+            mejor = Some((d, r.min(r_max)));
+        }
+        r += 0.25;
+    }
+    let (_, r_grueso) = mejor?;
+    let mut r = (r_grueso - 0.25).max(0.5);
+    while r <= (r_grueso + 0.25).min(r_max) + 0.001 {
+        let d = desviacion(r);
+        if d <= TOL && mejor.is_none_or(|(bd, _)| d < bd - 0.001) {
+            mejor = Some((d, r));
+        }
+        r += 0.05;
+    }
+    mejor.map(|(_, r)| r)
+}
+
+/// (v0.74, R69) Escalera de sustitución a formas predefinidas:
+/// qué pasa — una forma libre custGeom se ve bien pero no es la
+/// forma editable de Word (no se le cambia el radio ni el tipo
+/// desde la galería); por qué — el PDF trae el contorno, no el
+/// tipo. Regla general: si el contorno encaja con una forma
+/// predefinida dentro de tolerancia medida, se emite el preset
+/// equivalente con su ajuste, conservando color de fondo, color
+/// y grosor de contorno y texto dentro (todo eso vive fuera de
+/// la geometría, en el mismo wps:wsp). Si ninguna encaja, forma
+/// libre como hoy; imagen solo último recurso declarado (R44).
+/// La pastilla (R59) es el rectángulo redondeado: preset
+/// roundRect con adj = radio / lado menor (en 100000avos, tope
+/// 50000 = estadio). Antes salía custGeom de 4 lados + 4 arcos
+/// (v0.73); el preset es la misma silueta y editable como forma.
+fn geom_pastilla(radio_pt: f32, ancho_pt: f32, alto_pt: f32) -> String {
+    let adj = ((radio_pt / ancho_pt.min(alto_pt)) * 100000.0)
+        .round()
+        .clamp(0.0, 50000.0) as i64;
+    format!(
+        "<a:prstGeom prst=\"roundRect\"><a:avLst><a:gd name=\"adj\" fmla=\"val {adj}\"/></a:avLst></a:prstGeom>"
+    )
+}
+
+/// (v0.74, R69) Preset de un contorno cerrado simple: rombo
+/// (4 esquinas en los puntos medios de los lados) o triángulo
+/// (3 esquinas: ápice arriba y base abajo, con adj = fracción x
+/// del ápice). Tolerancia 3 % de la caja (mín. 1,5 pt): si el
+/// contorno no encaja, None y sigue forma libre custGeom con
+/// sus coordenadas exactas. `pts` sin cierre repetido, en
+/// coordenadas de la caja.
+fn preset_contorno(pts: &[(f32, f32)], ancho: f32, alto: f32) -> Option<String> {
+    if ancho <= 2.0 || alto <= 2.0 {
+        return None;
+    }
+    // Esquinas: puntos donde la dirección gira de verdad (los
+    // puntos intermedios de un lado recto no son esquina).
+    let n = pts.len();
+    if n < 3 || n > 200 {
+        return None;
+    }
+    let mut esquinas: Vec<(f32, f32)> = Vec::new();
+    for i in 0..n {
+        let a = pts[(i + n - 1) % n];
+        let b = pts[i];
+        let c = pts[(i + 1) % n];
+        let (v1, v2) = ((b.0 - a.0, b.1 - a.1), (c.0 - b.0, c.1 - b.1));
+        let (l1, l2) = (
+            (v1.0.powi(2) + v1.1.powi(2)).sqrt(),
+            (v2.0.powi(2) + v2.1.powi(2)).sqrt(),
+        );
+        if l1 < 0.01 || l2 < 0.01 {
+            continue;
+        }
+        let coseno = (v1.0 * v2.0 + v1.1 * v2.1) / (l1 * l2);
+        if coseno < 0.98 {
+            esquinas.push(b);
+        }
+    }
+    let tol_x = (ancho * 0.03).max(1.5);
+    let tol_y = (alto * 0.03).max(1.5);
+    let cerca = |p: (f32, f32), x: f32, y: f32| (p.0 - x).abs() <= tol_x && (p.1 - y).abs() <= tol_y;
+    match esquinas.len() {
+        4 => {
+            // Rombo: esquinas en los puntos medios de cada lado.
+            let medios = [
+                (ancho / 2.0, 0.0),
+                (ancho, alto / 2.0),
+                (ancho / 2.0, alto),
+                (0.0, alto / 2.0),
+            ];
+            if medios
+                .iter()
+                .all(|&(x, y)| esquinas.iter().any(|&p| cerca(p, x, y)))
+            {
+                return Some(
+                    "<a:prstGeom prst=\"diamond\"><a:avLst/></a:prstGeom>".to_string(),
+                );
+            }
+            None
+        }
+        3 => {
+            // Triángulo: ápice en el lado superior y base en el
+            // inferior (esquinas de la base en los extremos).
+            let apice = esquinas.iter().find(|p| p.1.abs() <= tol_y)?;
+            let base: Vec<&(f32, f32)> = esquinas
+                .iter()
+                .filter(|p| (p.1 - alto).abs() <= tol_y)
+                .collect();
+            if base.len() == 2
+                && base.iter().any(|p| p.0.abs() <= tol_x)
+                && base.iter().any(|p| (p.0 - ancho).abs() <= tol_x)
+            {
+                let adj = ((apice.0 / ancho) * 100000.0).round().clamp(0.0, 100000.0) as i64;
+                return Some(format!(
+                    "<a:prstGeom prst=\"triangle\"><a:avLst><a:gd name=\"adj\" fmla=\"val {adj}\"/></a:avLst></a:prstGeom>"
+                ));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// (v0.73, R62) Anillo: qué pasa — un borde grueso pintado en el
+/// PDF como relleno entre dos contornos cerrados (uno dentro del
+/// otro, a pocos pt) salía como dos caminos rellenos y el de
+/// dentro tapaba el interior de la forma; por qué — Word rellena
+/// cada a:path por separado. Si hay exactamente dos contornos
+/// cerrados anidados con margen uniforme de 0,1 a 5 pt, con
+/// relleno y sin trazo previo, se emite un solo contorno (el de
+/// dentro llevado a la mitad del margen) con trazo del color del
+/// relleno y grosor el margen: el anillo pintado ocupa el mismo
+/// sitio y el interior queda libre. Devuelve el contorno medio
+/// en coordenadas de la caja y el grosor; None = abstención.
+fn contorno_anillo(
+    polilineas: &[Vec<(f32, f32)>],
+) -> Option<(Vec<(f32, f32)>, f32)> {
+    if polilineas.len() != 2 {
+        return None;
+    }
+    let caja = |p: &[(f32, f32)]| {
+        p.iter().fold(
+            (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+            |c, q| (c.0.min(q.0), c.1.min(q.1), c.2.max(q.0), c.3.max(q.1)),
+        )
+    };
+    let cerrado = |p: &[(f32, f32)]| {
+        p.len() > 2
+            && ((p[0].0 - p[p.len() - 1].0).powi(2) + (p[0].1 - p[p.len() - 1].1).powi(2))
+                .sqrt()
+                <= 0.05
+    };
+    if !polilineas.iter().all(|p| cerrado(p)) {
+        return None;
+    }
+    let (a, b) = (caja(&polilineas[0]), caja(&polilineas[1]));
+    let (fuera, dentro, i_dentro) = if (a.2 - a.0) * (a.3 - a.1) >= (b.2 - b.0) * (b.3 - b.1) {
+        (a, b, 1)
+    } else {
+        (b, a, 0)
+    };
+    // Márgenes por lado: pequeños y parecidos entre sí (un borde,
+    // no un panel con otro dibujo dentro).
+    let m = [
+        dentro.0 - fuera.0,
+        dentro.1 - fuera.1,
+        fuera.2 - dentro.2,
+        fuera.3 - dentro.3,
+    ];
+    let medio = m.iter().sum::<f32>() / 4.0;
+    if m.iter().any(|&v| !(0.1..=5.0).contains(&v))
+        || m.iter().any(|&v| (v - medio).abs() > 1.0_f32.max(0.5 * medio))
+    {
+        return None;
+    }
+    // Contorno medio: el de dentro, llevado linealmente de su
+    // caja a la caja mitad entre la suya y la de fuera.
+    let mitad = (
+        (fuera.0 + dentro.0) / 2.0,
+        (fuera.1 + dentro.1) / 2.0,
+        (fuera.2 + dentro.2) / 2.0,
+        (fuera.3 + dentro.3) / 2.0,
+    );
+    let (wd, hd) = ((dentro.2 - dentro.0).max(0.01), (dentro.3 - dentro.1).max(0.01));
+    let pts: Vec<(f32, f32)> = polilineas[i_dentro]
+        .iter()
+        .map(|&(x, y)| {
+            (
+                mitad.0 + (x - dentro.0) / wd * (mitad.2 - mitad.0),
+                mitad.1 + (y - dentro.1) / hd * (mitad.3 - mitad.1),
+            )
+        })
+        .collect();
+    Some((pts, medio))
+}
+
 fn xml_forma_grafico(
     forma: crate::pdf_entrada::FormaNativa,
     ext_ancho_pt: f32,
@@ -1375,7 +1642,8 @@ fn xml_forma_grafico(
     de_racimo: bool,
 ) -> String {
     use crate::pdf_entrada::FormaNativa;
-    let (cx, cy, flip, geom) = match forma {
+    // (v0.73) es_pastilla (R59/R61) y anillo (R62): ver abajo.
+    let (cx, cy, flip, geom, es_pastilla, anillo) = match forma {
         FormaNativa::Linea => {
             // Dirección del segmento: primer y último punto de la
             // polilínea (y hacia abajo). La preset "line" va de la
@@ -1408,6 +1676,8 @@ fn xml_forma_grafico(
                 cy,
                 flip,
                 "<a:prstGeom prst=\"line\"><a:avLst/></a:prstGeom>".to_string(),
+                false,
+                None,
             )
         }
         FormaNativa::Rectangulo | FormaNativa::Elipse => {
@@ -1432,6 +1702,8 @@ fn xml_forma_grafico(
                         emu(lado_b * escala).max(1),
                         format!(" rot=\"{}\"", (grados * 60000.0).round() as i64),
                         format!("<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>"),
+                        false,
+                        None,
                     )
                 }
                 None => (
@@ -1439,6 +1711,8 @@ fn xml_forma_grafico(
                     emu(ext_alto_pt).max(1),
                     String::new(),
                     format!("<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>"),
+                    false,
+                    None,
                 ),
             }
         }
@@ -1483,7 +1757,7 @@ fn xml_forma_grafico(
                     }
                 }
                 format!(
-                    "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=\"0\" t=\"0\" r=\"100000\" b=\"100000\"/><a:pathLst><a:path w=\"100000\" h=\"100000\">{camino}<a:close/></a:path></a:pathLst></a:custGeom>"
+                    "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=\"l\" t=\"t\" r=\"r\" b=\"b\"/><a:pathLst><a:path w=\"100000\" h=\"100000\">{camino}<a:close/></a:path></a:pathLst></a:custGeom>"
                 )
             } else {
                 "<a:prstGeom prst=\"triangle\"><a:avLst/></a:prstGeom>".to_string()
@@ -1493,6 +1767,8 @@ fn xml_forma_grafico(
                 emu(ext_alto_pt).max(1),
                 String::new(),
                 geom,
+                false,
+                None,
             )
         }
         // (v0.66, R44) Forma libre: custGeom con un a:path por
@@ -1505,8 +1781,83 @@ fn xml_forma_grafico(
         FormaNativa::Libre => {
             let ancho = caja_ancho_pt.max(0.01);
             let alto = caja_alto_pt.max(0.01);
+            // (v0.73, R59) Pastilla: un solo contorno cerrado que
+            // es un rectángulo redondeado sale como 4 lados + 4
+            // arcos, no como polígono de cientos de puntos.
+            let pastilla = if polilineas.len() == 1 {
+                let mut v = polilineas[0].clone();
+                if v.len() > 2
+                    && (v[0].0 - v[v.len() - 1].0).abs() <= 0.05
+                    && (v[0].1 - v[v.len() - 1].1).abs() <= 0.05
+                {
+                    v.pop();
+                    radio_pastilla(&v, ancho, alto)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // (v0.73, R62) Anillo: borde grueso como relleno entre
+            // dos contornos → un contorno con trazo (ver
+            // contorno_anillo). Solo con relleno y sin trazo: si
+            // ya hay trazo, los dos contornos son dibujo propio.
+            let anillo = if pastilla.is_none() && color_relleno.is_some() && !con_trazo {
+                contorno_anillo(polilineas)
+            } else {
+                None
+            };
+            if let Some(r) = pastilla {
+                (
+                    emu(ext_ancho_pt.max(grosor_pt)).max(1),
+                    emu(ext_alto_pt.max(grosor_pt)).max(1),
+                    String::new(),
+                    geom_pastilla(r, ancho, alto),
+                    true,
+                    None,
+                )
+            } else if anillo.is_none()
+                && polilineas.len() == 1
+                && preset_contorno(
+                    &{
+                        let mut v = polilineas[0].clone();
+                        if v.len() > 2
+                            && (v[0].0 - v[v.len() - 1].0).abs() <= 0.05
+                            && (v[0].1 - v[v.len() - 1].1).abs() <= 0.05
+                        {
+                            v.pop();
+                        }
+                        v
+                    },
+                    ancho,
+                    alto,
+                )
+                .is_some()
+            {
+                // (v0.74, R69) Rombo/triángulo predefinido: misma
+                // silueta, forma editable de Word.
+                let mut v = polilineas[0].clone();
+                if v.len() > 2
+                    && (v[0].0 - v[v.len() - 1].0).abs() <= 0.05
+                    && (v[0].1 - v[v.len() - 1].1).abs() <= 0.05
+                {
+                    v.pop();
+                }
+                (
+                    emu(ext_ancho_pt.max(grosor_pt)).max(1),
+                    emu(ext_alto_pt.max(grosor_pt)).max(1),
+                    String::new(),
+                    preset_contorno(&v, ancho, alto).unwrap(),
+                    false,
+                    None,
+                )
+            } else {
+            let fuente: Vec<Vec<(f32, f32)>> = match &anillo {
+                Some((pts, _)) => vec![pts.clone()],
+                None => polilineas.to_vec(),
+            };
             let mut caminos = String::new();
-            for p in polilineas {
+            for p in &fuente {
                 let mut pts: Vec<(f32, f32)> = p.clone();
                 pts.dedup_by(|a, b| {
                     ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt() <= 0.01
@@ -1545,16 +1896,32 @@ fn xml_forma_grafico(
                     ));
                 }
             }
+            // (v0.73, R60) Rectángulo de texto con guías válidas
+            // (l/t/r/b = lados de la forma): qué pasa — salía
+            // l="0" t="0" r="100000" b="100000", que no son guías
+            // del custGeom; por qué importa — Word puede ignorar
+            // un rectángulo de texto inválido y calcular el área
+            // de texto de la forma a su manera (recortando por
+            // las esquinas o partiendo el nombre).
             let geom = format!(
-                "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=\"0\" t=\"0\" r=\"100000\" b=\"100000\"/><a:pathLst>{caminos}</a:pathLst></a:custGeom>"
+                "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=\"l\" t=\"t\" r=\"r\" b=\"b\"/><a:pathLst>{caminos}</a:pathLst></a:custGeom>"
             );
             (
                 emu(ext_ancho_pt.max(grosor_pt)).max(1),
                 emu(ext_alto_pt.max(grosor_pt)).max(1),
                 String::new(),
                 geom,
+                false,
+                anillo.map(|(_, g)| (color_relleno.unwrap_or(color_trazo), g)),
             )
+            }
         }
+    };
+    // (v0.73, R62) Anillo: sin relleno y con trazo del color que
+    // era relleno, de grosor el margen entre contornos.
+    let (color_relleno, con_trazo, color_trazo, grosor_pt) = match anillo {
+        Some((color, grosor)) => (None, true, color, grosor),
+        None => (color_relleno, con_trazo, color_trazo, grosor_pt),
     };
     let relleno = match color_relleno {
         Some((r, g, b)) => format!(
@@ -1589,6 +1956,21 @@ fn xml_forma_grafico(
             "<wps:cNvSpPr/>".to_string(),
             String::new(),
             "<wps:bodyPr/>".to_string(),
+        )
+    } else if forma == FormaNativa::Libre && es_pastilla {
+        // (v0.73, R61) Nombre dentro de una pastilla: qué pasa —
+        // un nombre largo que en el PDF cabe en un renglón se
+        // partía en dos dentro de la caja baja y quedaba
+        // recortado; por qué — el área de texto útil se estrecha
+        // (márgenes internos + esquinas redondeadas) y Word
+        // envuelve el texto. El rótulo de una pastilla es de un
+        // renglón por construcción (R58 exige que quepa), así que
+        // wrap="none" y sin márgenes internos: no se parte.
+        (
+            "<wps:cNvSpPr txBox=\"1\"/>".to_string(),
+            format!("<wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx>"),
+            "<wps:bodyPr wrap=\"none\" anchor=\"ctr\" lIns=\"0\" rIns=\"0\" tIns=\"0\" bIns=\"0\"/>"
+                .to_string(),
         )
     } else if forma == FormaNativa::Libre {
         // (v0.72, R58) Caja de diagrama con su nombre dentro: el
@@ -2459,8 +2841,17 @@ fn xml_parrafo(
                 // lo fijó la recurrencia (ley 0,2/0,8) y la guarda
                 // 1,2× no vale — el título de la portada necesita
                 // 10 pt con fuente de 29 pt.
+                // (v0.75, R71, correspondencia de páginas) El paso
+                // medido entre baselines del PDF es la altura real
+                // del renglón: emitirlo exacto cuando es coherente
+                // con el tamaño (≥1,02×) en vez de exigir 1,2× y
+                // caer al sencillo de Word (~1,15–1,2×), que
+                // inflaba cada página de prosa y rompía la
+                // correspondencia página PDF = página Word
+                // (pesado: 43 pp con sencillo, 40 con el paso
+                // medido exacto, medido en el render de prueba).
                 let exacto = paso_linea_pt > 0.0
-                    && (linea_exacta_panel || paso_linea_pt >= 1.2 * tam_max);
+                    && (linea_exacta_panel || paso_linea_pt >= 1.02 * tam_max);
                 let linea = if paso_linea_pt > 0.0 {
                     (paso_linea_pt * 20.0).round() as i32
                 } else {
@@ -6097,6 +6488,167 @@ mod pruebas {
             lista: None,
             centrado: false,
         }
+    }
+
+    /// Contorno de rectángulo redondeado como lo aplana el PDF:
+    /// lados rectos y arcos de esquina muestreados en polilínea,
+    /// cerrado (primer punto repetido al final).
+    fn contorno_pastilla(ancho: f32, alto: f32, r: f32) -> Vec<(f32, f32)> {
+        let mut pts = Vec::new();
+        let esquinas = [
+            (ancho - r, r, -90.0_f32),
+            (ancho - r, alto - r, 0.0),
+            (r, alto - r, 90.0),
+            (r, r, 180.0),
+        ];
+        pts.push((r, 0.0));
+        for (cx, cy, ini) in esquinas {
+            for i in 0..=24 {
+                let a = (ini + 90.0 * i as f32 / 24.0).to_radians();
+                pts.push((cx + r * a.cos(), cy + r * a.sin()));
+            }
+        }
+        pts.push(pts[0]);
+        pts
+    }
+
+    #[test]
+    fn pastilla_detecta_su_radio() {
+        // (v0.73, R59) Rectángulo redondeado 80×20 con radio 8:
+        // la detección devuelve ese radio (±0,3 pt).
+        use super::radio_pastilla;
+        let mut pts = contorno_pastilla(80.0, 20.0, 8.0);
+        pts.pop();
+        let r = radio_pastilla(&pts, 80.0, 20.0).expect("pastilla no detectada");
+        assert!((r - 8.0).abs() <= 0.3, "radio {r}");
+        // Estadio: radio = mitad del alto.
+        let mut pts = contorno_pastilla(60.0, 20.0, 10.0);
+        pts.pop();
+        let r = radio_pastilla(&pts, 60.0, 20.0).expect("estadio no detectado");
+        assert!((r - 10.0).abs() <= 0.3, "radio {r}");
+    }
+
+    #[test]
+    fn pastilla_no_redondea_esquinas_vivas_ni_elipse() {
+        // (v0.73, R59) Abstención: rectángulo de esquinas vivas
+        // (sin evidencia de arco), elipse y forma en L no son
+        // pastillas y siguen como forma libre.
+        use super::radio_pastilla;
+        let rect: Vec<(f32, f32)> = (0..=20)
+            .map(|i| (i as f32 * 4.0, 0.0))
+            .chain((1..=5).map(|i| (80.0, i as f32 * 4.0)))
+            .chain((0..20).rev().map(|i| (i as f32 * 4.0, 20.0)))
+            .chain((1..5).rev().map(|i| (0.0, i as f32 * 4.0)))
+            .collect();
+        assert!(radio_pastilla(&rect, 80.0, 20.0).is_none());
+        let elipse: Vec<(f32, f32)> = (0..72)
+            .map(|i| {
+                let a = (i as f32 * 5.0).to_radians();
+                (40.0 + 40.0 * a.cos(), 10.0 + 10.0 * a.sin())
+            })
+            .collect();
+        assert!(radio_pastilla(&elipse, 80.0, 20.0).is_none());
+        let ele = vec![
+            (0.0, 0.0), (80.0, 0.0), (80.0, 8.0), (30.0, 8.0),
+            (30.0, 20.0), (0.0, 20.0), (10.0, 10.0), (20.0, 4.0),
+            (40.0, 4.0), (60.0, 4.0), (15.0, 15.0), (5.0, 18.0),
+        ];
+        assert!(radio_pastilla(&ele, 80.0, 20.0).is_none());
+    }
+
+    #[test]
+    fn pastilla_con_nombre_largo_sale_con_arcos_y_sin_partir() {
+        // (v0.74, R69; antes R59 custGeom con arcos) La pastilla
+        // con su nombre dentro sale como preset roundRect con su
+        // ajuste de radio y wrap="none" para que el nombre largo
+        // no se parta en dos renglones.
+        use super::xml_forma_grafico;
+        use crate::pdf_entrada::FormaNativa;
+        let pts = contorno_pastilla(90.0, 18.0, 9.0);
+        let xml = xml_forma_grafico(
+            FormaNativa::Libre, 90.0, 18.0, 90.0, 18.0, 1.0,
+            (0, 0, 0), Some((227, 236, 255)), true, &[pts], 7,
+            "<w:p><w:r><w:t>Nombre Muy Largo De Ejemplo</w:t></w:r></w:p>",
+            false,
+        );
+        assert!(xml.contains("<a:prstGeom prst=\"roundRect\">"), "{xml}");
+        assert!(xml.contains("name=\"adj\" fmla=\"val 50000\""), "{xml}");
+        assert!(!xml.contains("<a:custGeom>"), "{xml}");
+        assert!(xml.contains("wrap=\"none\""), "{xml}");
+        assert!(xml.contains("Nombre Muy Largo De Ejemplo"), "{xml}");
+    }
+
+    #[test]
+    fn libre_no_pastilla_con_texto_no_lleva_wrap_none() {
+        // (v0.73, R61) Solo la pastilla lleva wrap="none": otra
+        // forma libre con texto conserva el bodyPr de R58, y su
+        // rectángulo de texto también va con guías (R60).
+        use super::xml_forma_grafico;
+        use crate::pdf_entrada::FormaNativa;
+        let rombo = vec![vec![
+            (40.0, 0.0), (80.0, 10.0), (40.0, 20.0), (0.0, 10.0), (40.0, 0.0),
+        ]];
+        let xml = xml_forma_grafico(
+            FormaNativa::Libre, 80.0, 20.0, 80.0, 20.0, 1.0,
+            (0, 0, 0), Some((255, 255, 255)), true, &rombo, 8,
+            "<w:p><w:r><w:t>Rombo</w:t></w:r></w:p>", false,
+        );
+        assert!(!xml.contains("wrap=\"none\""), "{xml}");
+        // (v0.74, R69) El rombo exacto sale como preset diamond.
+        assert!(xml.contains("<a:prstGeom prst=\"diamond\">"), "{xml}");
+        assert!(xml.contains("Rombo"), "{xml}");
+    }
+
+    #[test]
+    fn r69_preset_contorno_rombo_triangulo_y_abstencion() {
+        use super::preset_contorno;
+        // Rombo con puntos intermedios en los lados.
+        let rombo = vec![
+            (40.0, 0.0), (60.0, 5.0), (80.0, 10.0), (60.0, 15.0),
+            (40.0, 20.0), (20.0, 15.0), (0.0, 10.0), (20.0, 5.0),
+        ];
+        assert!(preset_contorno(&rombo, 80.0, 20.0)
+            .unwrap()
+            .contains("diamond"));
+        // Triángulo con ápice desplazado: adj = fracción del ápice.
+        let tri = vec![(20.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
+        let g = preset_contorno(&tri, 80.0, 40.0).unwrap();
+        assert!(g.contains("triangle") && g.contains("val 25000"), "{g}");
+        // Cuadrilátero irregular y pentágono: forma libre.
+        let irregular = vec![(10.0, 0.0), (80.0, 5.0), (70.0, 20.0), (0.0, 15.0)];
+        assert!(preset_contorno(&irregular, 80.0, 20.0).is_none());
+        let penta = vec![
+            (40.0, 0.0), (80.0, 15.0), (65.0, 40.0), (15.0, 40.0), (0.0, 15.0),
+        ];
+        assert!(preset_contorno(&penta, 80.0, 40.0).is_none());
+    }
+
+    #[test]
+    fn anillo_de_dos_contornos_sale_como_trazo() {
+        // (v0.73, R62) Borde grueso como relleno entre dos
+        // contornos: un solo camino, sin relleno y con trazo del
+        // color del relleno; con trazo previo no se toca.
+        use super::xml_forma_grafico;
+        use crate::pdf_entrada::FormaNativa;
+        let fuera = contorno_pastilla(84.0, 24.0, 10.0);
+        let dentro: Vec<(f32, f32)> = contorno_pastilla(80.0, 20.0, 8.0)
+            .iter()
+            .map(|&(x, y)| (x + 2.0, y + 2.0))
+            .collect();
+        let xml = xml_forma_grafico(
+            FormaNativa::Libre, 84.0, 24.0, 84.0, 24.0, 0.5,
+            (0, 0, 0), Some((200, 30, 30)), false,
+            &[fuera.clone(), dentro.clone()], 9, "", false,
+        );
+        assert_eq!(xml.matches("<a:path ").count(), 1, "{xml}");
+        assert!(xml.contains("<a:noFill/>"), "{xml}");
+        assert!(xml.contains("val=\"C81E1E\"") && xml.contains("<a:ln w="), "{xml}");
+        let con_trazo = xml_forma_grafico(
+            FormaNativa::Libre, 84.0, 24.0, 84.0, 24.0, 0.5,
+            (0, 0, 0), Some((200, 30, 30)), true,
+            &[fuera, dentro], 10, "", false,
+        );
+        assert_eq!(con_trazo.matches("<a:path ").count(), 2, "{con_trazo}");
     }
 
     #[test]
