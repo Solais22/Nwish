@@ -6,12 +6,13 @@ de `.docx`, reconstrucción de líneas, párrafos, columnas y tablas, diseño
 y paginación, escritura de PDF y de `.docx`— está escrito en Rust en este
 repositorio, con reglas propias medidas documento a documento.
 
-**Estado:** la release publicada más reciente es la **v0.75.0** (ver
-[Releases](../../releases)): reúne tres versiones de trabajo desde la
-v0.72.0 — arcos verdaderos y formas predefinidas de Word, verificación
-del documento renderizado con reinterpretación semántica de VERA,
-unidad de diagrama por contención, correspondencia de páginas e índice
-de marcadores del PDF heredado como navegación del Word. Licencia:
+**Estado:** la release publicada más reciente es la **v0.76.0** (ver
+[Releases](../../releases)): desde la v0.75.0 corrige el orden XML de
+las formas con texto (con validador automático), el espaciado dentro
+de las formas, las capas por orden de dibujo y el anclaje de diagrama
+a la página; un racimo denso de cápsulas sale como una forma editable
+por cápsula, la línea bajo el título ya no se duplica, el punteado del
+PDF se conserva y la verificación renderizada corre por defecto. Licencia:
 **Apache License 2.0** (ver `LICENSE`).
 
 ![Diagrama del proceso de Nwish con las 3 rondas de VERA](demo/proceso/diagrama-proceso.svg)
@@ -22,7 +23,7 @@ La serie usa una hoja cargada de contenido —la página 6 de un artículo
 científico público de 32 páginas a dos columnas (OmniDocBench,
 arXiv:2412.07626), con cuatro tablas de resultados y texto a dos
 columnas— convertida con el binario v0.72 en modo fiel (la serie ilustra el
-proceso; las cifras vigentes de la v0.75 están en «Lo nuevo»). Los renders del
+proceso; las cifras vigentes de la v0.76 están en «Lo nuevo»). Los renders del
 Word son de **WordCraft** (renderizador de prueba); el documento final se
 comprueba en Microsoft Word real, que puede paginar distinto.
 
@@ -81,7 +82,7 @@ hace todavía».
 
 ![Original contra Word convertido](demo/proceso/paso7-lado-a-lado.svg)
 
-## Lo nuevo en la v0.75 (desde la v0.72)
+## Lo nuevo en la v0.76 (desde la v0.75)
 
 - **v0.73**: arcos verdaderos en las cápsulas redondeadas (el documento
   de diagrama de prueba bajó de 754 a 131 KB con el mismo contenido),
@@ -92,16 +93,26 @@ hace todavía».
   escalera de formas predefinidas de Word. En el documento de diagrama:
   tablas inventadas 11 → 0, palabras en página distinta 23 → 0,
   desviaciones visibles 36 → 20.
-- **v0.75**: unidad de diagrama por contención, correspondencia de
-  páginas (paso medido exacto; láminas de diagrama con salto) e índice
-  de marcadores heredado. Desviaciones visibles del documento de
-  diagrama 20 → 12, formas con texto 187 → 194, todo el texto real y
-  editable, 0 tablas inventadas.
+- **v0.76**: orden XML de las formas con texto corregido según el
+  esquema de Word (`txbx` antes que `bodyPr`), con un validador
+  automático del orden de hijos en cada parte XML emitida — los
+  renderizadores tolerantes lo mostraban bien, pero Word real podía
+  dejar la forma vacía —; espaciado cero dentro de formas y cuadros;
+  capas crecientes según el orden de dibujo; en páginas de diagrama
+  los objetos se anclan a la página en X e Y; un racimo denso de
+  cápsulas con texto sale como una forma editable por cápsula en vez
+  de una imagen con los textos sueltos; una sola línea bajo el título
+  con el hueco medido; el punteado del PDF se emite como punteado de
+  Word; la verificación renderizada corre por defecto y una similitud
+  baja se reporta como aviso, nunca «sin errores». En el documento de
+  diagrama de prueba: desviaciones visibles 12 → 0, formas con texto
+  194 → 230, trazos nativos 217 → 257 con 0 imágenes, todo el texto
+  real y editable.
 
 Medido en el documento científico de prueba (32 páginas, dos
 columnas): 13.623 de 13.799 palabras en el Word, 45 tablas reales,
-505 de 524 trazos como forma nativa editable, índice de marcadores
-heredado con sus 24 entradas. **Límite declarado:** la paginación
+562 trazos como forma nativa editable frente a 18 rasterizados,
+índice de marcadores heredado con sus 24 entradas. **Límite declarado:** la paginación
 sigue en 43 páginas en el render de prueba frente a 32 del PDF;
 forzar un interlineado menor la bajaría falseando el PDF y se rechazó.
 
@@ -142,6 +153,12 @@ forzar un interlineado menor la bajaría falseando el PDF y se rechazó.
   número en el reporte, y VERA puede ordenar reinterpretar el tipo de
   un elemento (una tabla que no es tabla, un texto que pertenece a una
   forma) dentro de sus 3 rondas.
+- **Formas válidas y diagrama anclado a página** (v0.76): el XML de
+  cada forma con texto sigue el orden del esquema de Word, verificado
+  por un validador automático en cada conversión; las capas siguen el
+  orden de dibujo del PDF; los objetos de una página de diagrama se
+  anclan a la página y un racimo denso de cápsulas se descompone en
+  una forma editable por cápsula.
 - **Unidad de diagrama e índice heredado** (v0.75): una fila de textos
   que en el PDF vive cada uno dentro de su forma cerrada se reparte,
   cada texto dentro de su forma, todo o nada; el paso medido entre
@@ -175,13 +192,13 @@ forzar un interlineado menor la bajaría falseando el PDF y se rechazó.
 
 ## Ejemplo visual (demo de 3 páginas)
 
-![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.75](demo/antes-despues.svg)
+![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.76](demo/antes-despues.svg)
 
 El demo de 3 páginas sobre el propio motor (encabezados, tabla, figura,
 formas vectoriales, fotos y listas) se regenera con cada versión y se
 puede ver página por página en [EJEMPLO.html](EJEMPLO.html). La imagen
-de arriba es el render de la v0.75 (re-renderizado con el binario
-v0.75, no reetiquetado): las tablas y las formas nativas
+de arriba es el render de la v0.76 (re-renderizado con el binario
+v0.76, no reetiquetado): las tablas y las formas nativas
 salen en su sitio, y el límite de paginación se ve tal cual — pagina
 en 4 páginas frente a 3 del original, declarado sin maquillar.
 
@@ -264,7 +281,7 @@ Los permisos del documento (`/Perms`) se leen pero no se imponen.
 cargo test --release
 ```
 
-La suite tiene **745 pruebas de biblioteca + 12 + 2 + 11 del binario** (v0.75,
+La suite tiene **747 pruebas de biblioteca + 12 + 2 + 11 del binario** (v0.76,
 suite pública en frío desde el zip del release,
 0 fallos). La mayoría son pruebas unitarias autocontenidas; unas pocas
 necesitan archivos de prueba que **no forman parte de este repositorio**
@@ -316,7 +333,7 @@ credenciales de ningún servicio.
 
 ## Documentación
 
-- `TESTS.md` — resultados de pruebas anonimizados (v0.75): suite,
+- `TESTS.md` — resultados de pruebas anonimizados (v0.76): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas,
 algoritmos, VERA, color, cifrado, límites).
