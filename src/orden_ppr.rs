@@ -222,6 +222,128 @@ pub const ORDEN_WSP: &[&str] = &[
     "wps:bodyPr",  // 5
 ];
 
+/// (v0.77, R87) Orden de hijos en las demás partes principales
+/// que el escritor emite: tablas, numeración, estilos y dibujos.
+/// Qué pasa — el validador R73 solo cubría propiedades (pPr, rPr,
+/// tblPr… y wsp); un hijo fuera de orden en `w:tbl`, `w:numbering`
+/// o `wp:anchor` salía sin que nadie lo viera, y Word real es el
+/// lector estricto que ya castigó el orden en v0.75. Por qué
+/// importa — la puerta automática debe cubrir todo lo que el
+/// escritor emite, no solo lo que ya falló una vez. Los hijos
+/// repetibles del esquema van en la lista de repetidos de cada
+/// regla.
+pub const ORDEN_TBL: &[&str] = &["w:tblPr", "w:tblGrid", "w:tr"];
+pub const ORDEN_TR: &[&str] = &["w:trPr", "w:tc"];
+pub const ORDEN_TC: &[&str] = &["w:tcPr", "w:p", "w:tbl"];
+pub const ORDEN_NUMBERING: &[&str] = &[
+    "w:numPicBullet",
+    "w:abstractNum",
+    "w:num",
+    "w:numIdMacCleanup",
+];
+pub const ORDEN_ABSTRACTNUM: &[&str] = &[
+    "w:nsid",
+    "w:multiLevelType",
+    "w:tmpl",
+    "w:name",
+    "w:styleLink",
+    "w:numStyleLink",
+    "w:lvl",
+];
+pub const ORDEN_LVL: &[&str] = &[
+    "w:start",
+    "w:numFmt",
+    "w:lvlRestart",
+    "w:pStyle",
+    "w:isLgl",
+    "w:suff",
+    "w:lvlText",
+    "w:lvlPicBulletId",
+    "w:legacy",
+    "w:lvlJc",
+    "w:pPr",
+    "w:rPr",
+];
+pub const ORDEN_NUM: &[&str] = &["w:abstractNumId", "w:lvlOverride"];
+pub const ORDEN_LVLOVERRIDE: &[&str] = &["w:startOverride", "w:lvl"];
+pub const ORDEN_STYLES: &[&str] = &["w:docDefaults", "w:latentStyles", "w:style"];
+pub const ORDEN_STYLE: &[&str] = &[
+    "w:name",
+    "w:aliases",
+    "w:basedOn",
+    "w:next",
+    "w:link",
+    "w:autoRedefine",
+    "w:hidden",
+    "w:uiPriority",
+    "w:semiHidden",
+    "w:unhideWhenUsed",
+    "w:qFormat",
+    "w:locked",
+    "w:personal",
+    "w:personalCompose",
+    "w:personalReply",
+    "w:rsid",
+    "w:pPr",
+    "w:rPr",
+    "w:tblPr",
+    "w:trPr",
+    "w:tcPr",
+    "w:tblStylePr",
+];
+pub const ORDEN_ANCHOR: &[&str] = &[
+    "wp:simplePos",
+    "wp:positionH",
+    "wp:positionV",
+    "wp:extent",
+    "wp:effectExtent",
+    "wp:wrapNone",
+    "wp:wrapSquare",
+    "wp:wrapTight",
+    "wp:wrapThrough",
+    "wp:wrapTopAndBottom",
+    "wp:docPr",
+    "wp:cNvGraphicFramePr",
+    "a:graphic",
+];
+pub const ORDEN_INLINE: &[&str] = &[
+    "wp:extent",
+    "wp:effectExtent",
+    "wp:docPr",
+    "wp:cNvGraphicFramePr",
+    "a:graphic",
+];
+pub const ORDEN_SPPR: &[&str] = &[
+    "a:xfrm",
+    "a:custGeom",
+    "a:prstGeom",
+    "a:noFill",
+    "a:solidFill",
+    "a:gradFill",
+    "a:blipFill",
+    "a:pattFill",
+    "a:grpFill",
+    "a:ln",
+    "a:effectLst",
+    "a:effectDag",
+    "a:scene3d",
+    "a:sp3d",
+    "a:extLst",
+];
+pub const ORDEN_LN: &[&str] = &[
+    "a:noFill",
+    "a:solidFill",
+    "a:gradFill",
+    "a:pattFill",
+    "a:prstDash",
+    "a:custDash",
+    "a:round",
+    "a:bevel",
+    "a:miter",
+    "a:headEnd",
+    "a:tailEnd",
+];
+
 /// Posición de un hijo en el esquema (`None` si no es hijo de `w:pPr`).
 pub fn rango_ppr(nombre: &str) -> Option<usize> {
     ORDEN_PPR.iter().position(|n| *n == nombre)
@@ -359,6 +481,25 @@ pub fn validar_orden_documento(xml: &str) -> Vec<String> {
                 &["w:headerReference", "w:footerReference"],
             ),
             ("wps:wsp", ORDEN_WSP, &[]),
+            // (v0.77, R87) Partes principales.
+            ("w:tbl", ORDEN_TBL, &["w:tr"]),
+            ("w:tr", ORDEN_TR, &["w:tc"]),
+            ("w:tc", ORDEN_TC, &["w:p", "w:tbl"]),
+            (
+                "w:numbering",
+                ORDEN_NUMBERING,
+                &["w:numPicBullet", "w:abstractNum", "w:num"],
+            ),
+            ("w:abstractNum", ORDEN_ABSTRACTNUM, &["w:lvl"]),
+            ("w:lvl", ORDEN_LVL, &[]),
+            ("w:num", ORDEN_NUM, &["w:lvlOverride"]),
+            ("w:lvlOverride", ORDEN_LVLOVERRIDE, &[]),
+            ("w:styles", ORDEN_STYLES, &["w:style"]),
+            ("w:style", ORDEN_STYLE, &["w:tblStylePr"]),
+            ("wp:anchor", ORDEN_ANCHOR, &[]),
+            ("wp:inline", ORDEN_INLINE, &[]),
+            ("a:spPr", ORDEN_SPPR, &[]),
+            ("a:ln", ORDEN_LN, &[]),
         ],
     )
 }
@@ -486,6 +627,14 @@ fn violaciones_hijos(
                 ));
             }
             Some(rango) => {
+                // (R87) En w:tc el contenido (párrafos y tablas
+                // anidadas) se mezcla libremente tras tcPr: solo
+                // tcPr debe ir primero.
+                let rango = if padre == "w:tc" && hijo != "w:tcPr" {
+                    1
+                } else {
+                    rango
+                };
                 if vistos.contains(&hijo.as_str()) && !repetibles.contains(&hijo.as_str()) {
                     fuera.push(format!(
                         "{} #{}: <{}> duplicado (el esquema lo admite una sola vez)",
@@ -695,6 +844,29 @@ mod pruebas {
         let v = validar_orden_documento(xml);
         assert_eq!(v.len(), 1, "{:?}", v);
         assert!(v[0].contains("w:rPr") && v[0].contains("w:lang"), "{}", v[0]);
+    }
+
+    #[test]
+    fn r87_partes_principales_en_orden() {
+        // Tabla, numeración, estilos y ancla en orden del esquema.
+        let bueno = "<w:document><w:body><w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:trPr/><w:tc><w:tcPr/><w:p/><w:tbl><w:tblPr/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p><w:r><w:drawing><wp:anchor><wp:simplePos/><wp:positionH/><wp:positionV/><wp:extent/><wp:wrapNone/><wp:docPr/><a:graphic><a:graphicData><wps:wsp><wps:cNvPr/><wps:cNvSpPr/><wps:spPr><a:xfrm/><a:prstGeom/><a:noFill/><a:ln><a:solidFill/><a:prstDash/></a:ln></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p></w:body></w:document>";
+        assert!(validar_orden_documento(bueno).is_empty(), "{:?}", validar_orden_documento(bueno));
+        let numbering = "<w:numbering><w:abstractNum><w:multiLevelType/><w:lvl><w:start/><w:numFmt/><w:lvlText/><w:lvlJc/><w:pPr/><w:rPr/></w:lvl></w:abstractNum><w:num><w:abstractNumId/><w:lvlOverride><w:startOverride/></w:lvlOverride></w:num></w:numbering>";
+        assert!(validar_orden_documento(numbering).is_empty(), "{:?}", validar_orden_documento(numbering));
+        let styles = "<w:styles><w:docDefaults/><w:style><w:name/><w:basedOn/><w:next/><w:qFormat/><w:pPr/><w:rPr/></w:style><w:style><w:name/></w:style></w:styles>";
+        assert!(validar_orden_documento(styles).is_empty(), "{:?}", validar_orden_documento(styles));
+        // Fuera de orden: tr antes de tblGrid, num antes de
+        // abstractNum, extent antes de positionH, prstDash antes
+        // del relleno de la línea.
+        for malo in [
+            "<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr><w:tblGrid/></w:tbl>",
+            "<w:numbering><w:num><w:abstractNumId/></w:num><w:abstractNum/></w:numbering>",
+            "<wp:anchor><wp:extent/><wp:positionH/></wp:anchor>",
+            "<a:spPr><a:ln><a:prstDash/><a:solidFill/></a:ln></a:spPr>",
+            "<w:tc><w:p/><w:tcPr/></w:tc>",
+        ] {
+            assert!(!validar_orden_documento(malo).is_empty(), "sin violación: {malo}");
+        }
     }
 
     #[test]

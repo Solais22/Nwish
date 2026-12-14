@@ -669,8 +669,13 @@ pub(crate) fn quitar_fondos_duplicados_de_tabla(bloques: &mut Vec<(Bloque, f32)>
 pub(crate) fn cajas_fondos_anclados(bloques: &[(Bloque, f32)]) -> Vec<(f32, f32, f32, f32)> {
     let mut cajas = Vec::new();
     for (b, _) in bloques {
+        // (v0.78, R91) Cualquier forma con relleno anclada detrás
+        // del texto es fondo, no solo el rectángulo: el panel de
+        // portada con esquinas redondeadas y la píldora ovalada con
+        // texto blanco dentro no contaban como fondo y el post-pase
+        // oscurecía su texto a negro sobre el color.
         if let Bloque::Forma {
-            forma: crate::pdf_entrada::FormaNativa::Rectangulo,
+            forma,
             anclado: true,
             color_relleno: Some(_),
             x_pt,
@@ -680,7 +685,9 @@ pub(crate) fn cajas_fondos_anclados(bloques: &[(Bloque, f32)]) -> Vec<(f32, f32,
             ..
         } = b
         {
-            cajas.push((*x_pt, *y_pt, *x_pt + *ancho_pt, *y_pt + *alto_pt));
+            if *forma != crate::pdf_entrada::FormaNativa::Linea {
+                cajas.push((*x_pt, *y_pt, *x_pt + *ancho_pt, *y_pt + *alto_pt));
+            }
         }
     }
     cajas
@@ -1161,6 +1168,13 @@ pub(crate) fn recoger_texto_en_formas(
             if es_panel_anclado {
                 recogidos_panel += 1;
             }
+            // (v0.77, R82) Centrado medido: si el centro del texto
+            // coincide con el centro de la forma (±3 pt), el
+            // párrafo dentro va centrado aunque el de origen no lo
+            // trajera marcado (Betsabé salía 7–12 pt a la
+            // izquierda dentro de su cápsula).
+            let centrado = centrado
+                || ((x0 + x1) / 2.0 - (x_pt + ancho_pt / 2.0)).abs() <= 3.0;
             movimientos.push((
                 i,
                 j,
@@ -1334,6 +1348,12 @@ pub(crate) fn recoger_nombres_en_cajas(
         // posición del PDF (v0.74, R68: cadena de rótulos).
         Parrafo(usize, f32, Vec<Bloque>),
         Celda(usize, bool, usize, usize), // bloque, es_encabezado, fila, celda
+        // (v0.77, R82) Cuadro de texto ya creado cuyo texto cae
+        // dentro de una caja elegible vacía: el nombre es de la
+        // forma superior que lo contiene, no del cuadro aparte
+        // (Secanías salía en un rectángulo suelto junto a su
+        // cápsula vacía).
+        Cuadro(usize),
     }
     let mut movimientos: Vec<(usize, Origen, ParrafoTexto)> = Vec::new();
     let mut cajas_reclamadas: std::collections::HashSet<usize> = Default::default();
@@ -1648,6 +1668,8 @@ pub(crate) fn recoger_nombres_en_cajas(
                         nota_pie: None,
                         campo_formulario: None,
                         lang: None,
+                    
+                        espaciado_letra_pt: 0.0,
                     });
                     corrida.texto = f.texto.trim().to_string();
                     Bloque::CuadroTexto {
@@ -1835,6 +1857,199 @@ pub(crate) fn recoger_nombres_en_cajas(
             );
         }
     }
+    // (v0.77, R82) Cuadros de texto cortos dentro de una caja
+    // elegible vacía: su texto pasa a la forma superior que lo
+    // contiene y el cuadro desaparece. Guardas: un solo párrafo,
+    // texto corto, sin rotación, fragmentos que casan por
+    // identidad dentro de la caja del cuadro, y el reparto a
+    // cajas elegibles de siempre (abstención si no casa o la
+    // caja ya está reclamada).
+    for j in 0..bloques.len() {
+        let (cx, cy, cancho, calto, parrafos) = match &bloques[j].0 {
+            Bloque::CuadroTexto {
+                x_pt,
+                y_pt,
+                ancho_pt,
+                alto_pt,
+                parrafos,
+                rotacion_grados,
+                ancla_parrafo,
+                ..
+            } if *rotacion_grados == 0.0 && parrafos.len() == 1 => {
+                let _ = ancla_parrafo;
+                (*x_pt, *y_pt, *ancho_pt, *alto_pt, parrafos.clone())
+            }
+            _ => continue,
+        };
+        let corridas = parrafos[0].corridas.clone();
+        if parrafos[0].lista.is_some() {
+            continue;
+        }
+        let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+        if debug {
+            eprintln!("[cajas] cuadro candidato: {texto:?} en {cx:.0},{cy:.0} {cancho:.0}x{calto:.0}");
+        }
+        if !texto_corto(&texto) {
+            continue;
+        }
+        let mut frags: Vec<&Fragmento> = fragmentos
+            .iter()
+            .filter(|f| {
+                !f.texto.trim().is_empty()
+                    && f.angulo == 0.0
+                    && !f.vertical
+                    && f.x + f.ancho / 2.0 >= cx - 2.0
+                    && f.x + f.ancho / 2.0 <= cx + cancho + 2.0
+                    && f.y - f.tamano / 2.0 >= cy - 2.0
+                    && f.y - f.tamano / 2.0 <= cy + calto + 2.0
+            })
+            .collect();
+        frags.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        let unido: String = frags
+            .iter()
+            .map(|f| f.texto.as_str())
+            .collect::<String>()
+            .split_whitespace()
+            .collect();
+        let esperado: String = texto.split_whitespace().collect();
+        if frags.is_empty() || unido != esperado {
+            // Respaldo por identidad (cuadro anclado a párrafo:
+            // su x/y ya son desplazamientos, no la caja del PDF):
+            // fragmentos con el texto exacto cuyo centro cae en
+            // una caja elegible; único o abstención.
+            let mut hallados: Vec<Vec<&Fragmento>> = Vec::new();
+            for f0 in fragmentos.iter().filter(|f| {
+                f.texto.split_whitespace().collect::<String>() == esperado
+                    && f.angulo == 0.0
+                    && !f.vertical
+            }) {
+                if destino(f0.x + f0.ancho / 2.0, f0.y - f0.tamano / 2.0, &[f0]).is_some() {
+                    hallados.push(vec![f0]);
+                }
+            }
+            if hallados.len() != 1 {
+                continue;
+            }
+            frags = hallados.pop().unwrap();
+        }
+        let Some(grupos) = repartir(&frags, &corridas, false) else {
+            continue;
+        };
+        if grupos.len() != 1
+            || grupos.iter().any(|(idx, _)| cajas_reclamadas.contains(idx))
+        {
+            continue;
+        }
+        candidatos += 1;
+        if debug {
+            eprintln!("[cajas] cuadro movido a su cápsula: {texto:?}");
+        }
+        for (idx_caja, cs) in grupos {
+            cajas_reclamadas.insert(idx_caja);
+            movimientos.push((
+                idx_caja,
+                Origen::Cuadro(j),
+                ParrafoTexto {
+                    corridas: cs,
+                    estilo: parrafos[0].estilo,
+                    lista: None,
+                    centrado: true,
+                },
+            ));
+        }
+    }
+    // (v0.77, R82) Forma pequeña con texto contenida en una
+    // cápsula vacía mayor: el nombre es de la forma superior
+    // que lo contiene (Secanías salía en un rectángulo suelto
+    // tapado por su cápsula vacía, capa superior). Su texto
+    // pasa a la cápsula y la forma pequeña desaparece.
+    for j in 0..bloques.len() {
+        let (fx, fy, fancho, falto, parrafos) = match &bloques[j].0 {
+            Bloque::Forma {
+                x_pt,
+                y_pt,
+                ancho_pt,
+                alto_pt,
+                texto_dentro,
+                ..
+            } if texto_dentro.len() == 1 => {
+                (*x_pt, *y_pt, *ancho_pt, *alto_pt, texto_dentro.clone())
+            }
+            _ => continue,
+        };
+        let corridas = parrafos[0].corridas.clone();
+        let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+        if !texto_corto(&texto) || parrafos[0].lista.is_some() {
+            continue;
+        }
+        // Fragmentos por identidad dentro de la forma pequeña.
+        let mut frags: Vec<&Fragmento> = fragmentos
+            .iter()
+            .filter(|f| {
+                !f.texto.trim().is_empty()
+                    && f.angulo == 0.0
+                    && !f.vertical
+                    && f.x + f.ancho / 2.0 >= fx - 2.0
+                    && f.x + f.ancho / 2.0 <= fx + fancho + 2.0
+                    && f.y - f.tamano / 2.0 >= fy - 2.0
+                    && f.y - f.tamano / 2.0 <= fy + falto + 2.0
+            })
+            .collect();
+        frags.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        let unido: String = frags
+            .iter()
+            .map(|f| f.texto.as_str())
+            .collect::<String>()
+            .split_whitespace()
+            .collect();
+        let esperado: String = texto.split_whitespace().collect();
+        if frags.is_empty() || unido != esperado {
+            continue;
+        }
+        let Some(grupos) = repartir(&frags, &corridas, false) else {
+            continue;
+        };
+        if grupos.len() != 1
+            || grupos[0].0 == j
+            || grupos.iter().any(|(idx, _)| cajas_reclamadas.contains(idx))
+        {
+            continue;
+        }
+        // Guarda anti-anillo: la forma pequeña debe ser
+        // estrictamente más baja que la cápsula destino y no un
+        // anillo de doble contorno (el borde grueso de David/
+        // Jesús lleva el nombre dentro y NO se mueve: es el
+        // resaltado, no un rectángulo suelto).
+        let Some((_, _, _, _, caja_ancho, caja_alto, _)) =
+            cajas.iter().find(|(i, ..)| *i == grupos[0].0)
+        else {
+            continue;
+        };
+        let es_anillo = match &bloques[j].0 {
+            Bloque::Forma { polilineas, .. } => polilineas.len() >= 2,
+            _ => false,
+        };
+        if es_anillo || fancho > caja_ancho + 2.0 || falto > caja_alto - 4.0 {
+            continue;
+        }
+        candidatos += 1;
+        if debug {
+            eprintln!("[cajas] forma con texto movida a su cápsula: {texto:?}");
+        }
+        for (idx_caja, cs) in grupos {
+            cajas_reclamadas.insert(idx_caja);
+            movimientos.push((
+                idx_caja,
+                Origen::Cuadro(j),
+                ParrafoTexto {
+                    corridas: cs,
+                    estilo: parrafos[0].estilo,
+                    lista: None,
+                    centrado: true,
+                },
+            ));
+        }
+    }
     if debug {
         eprintln!(
             "[cajas] cajas elegibles: {}, candidatos dentro de caja: {candidatos}, movidos: {}",
@@ -1847,6 +2062,7 @@ pub(crate) fn recoger_nombres_en_cajas(
     }
     let n = movimientos.len();
     let mut parrafos_reservar: Vec<(usize, f32, Vec<Bloque>)> = Vec::new();
+    let mut cuadros_borrar: Vec<usize> = Vec::new();
     for (idx_caja, origen, par) in movimientos {
         if let Bloque::Forma {
             texto_dentro,
@@ -1868,6 +2084,7 @@ pub(crate) fn recoger_nombres_en_cajas(
             *ancla_parrafo = false;
         }
         match origen {
+            Origen::Cuadro(j) => cuadros_borrar.push(j),
             Origen::Parrafo(j, alto, flechas) => {
                 if !parrafos_reservar.iter().any(|(u, _, _)| *u == j) {
                     parrafos_reservar.push((j, alto, flechas));
@@ -1913,6 +2130,8 @@ pub(crate) fn recoger_nombres_en_cajas(
                                 nota_pie: None,
                                 campo_formulario: None,
                                 lang: None,
+                            
+                                espaciado_letra_pt: 0.0,
                             });
                         vacia.texto = String::new();
                         celda.lineas = vec![vec![vacia]];
@@ -1937,7 +2156,167 @@ pub(crate) fn recoger_nombres_en_cajas(
             bloques.push((cuadro, y));
         }
     }
+    // (v0.77, R82) Los cuadros cuyo texto pasó a su cápsula se
+    // borran al final (los índices de arriba ya se aplicaron).
+    cuadros_borrar.sort_unstable();
+    cuadros_borrar.dedup();
+    for j in cuadros_borrar.into_iter().rev() {
+        bloques.remove(j);
+    }
     n
+}
+
+
+/// (v0.77, R81) Rótulos de una lámina de diagrama anclados en su
+/// coordenada: qué pasa — en una página de diagrama todo va
+/// anclado a la página (R76) menos los rótulos que quedaron como
+/// párrafos de flujo (flechas ↓ sueltas, «legal»/«PARIENTES» y la
+/// línea de fuentes de la última lámina), que al repaginar caían
+/// cientos de puntos fuera de sitio o tapados; por qué importa —
+/// la lámina es geometría de página, no prosa: un rótulo de una
+/// línea en una página de diagrama es un cuadro anclado en su
+/// posición medida, dentro del modelo (VERA y el reporte lo
+/// ven), una sola vez. Guardas anti-prosa/tablas: solo con la
+/// señal de diagrama ya medida (≤12 párrafos, cajas con nombre;
+/// una página de prosa o de tablas del pesado no entra), la
+/// cabecera de la lámina (los dos primeros párrafos de texto:
+/// etiqueta y título) se queda en el flujo, y el rótulo debe ser
+/// de una línea, sin lista ni pie, con fragmentos que casan.
+/// Devuelve cuántos rótulos se anclaron.
+pub(crate) fn anclar_rotulos_diagrama(
+    bloques: &mut Vec<(Bloque, f32)>,
+    fragmentos: &[Fragmento],
+    es_diagrama: bool,
+) -> usize {
+    if !es_diagrama {
+        return 0;
+    }
+    let debug = std::env::var_os("NWISH_DEBUG_CAJAS").is_some();
+    let mut texto_vistos = 0usize;
+    let mut anclados = 0usize;
+    for j in 0..bloques.len() {
+        let (corridas, estilo, lista, centrado, titulo_por_rol, fin, paso) =
+            match &bloques[j].0 {
+                Bloque::Parrafo {
+                    corridas,
+                    estilo,
+                    lista,
+                    centrado,
+                    titulo_por_rol,
+                    fin,
+                    paso_linea_pt,
+                    ..
+                } => (
+                    corridas.clone(),
+                    *estilo,
+                    *lista,
+                    *centrado,
+                    *titulo_por_rol,
+                    *fin,
+                    *paso_linea_pt,
+                ),
+                _ => continue,
+            };
+        let texto: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+        if texto.trim().is_empty() {
+            continue;
+        }
+        texto_vistos += 1;
+        // Cabecera de la lámina (etiqueta + título): en el flujo.
+        if texto_vistos <= 2 {
+            continue;
+        }
+        if titulo_por_rol || lista.is_some() || es_pie_figura(&bloques[j].0) {
+            continue;
+        }
+        let palabras = texto.split_whitespace().count();
+        if palabras == 0 || palabras > 25 || texto.chars().count() > 220 {
+            continue;
+        }
+        // Una sola línea: el fin medido no pasa de un paso.
+        let y_base = bloques[j].1;
+        if fin.0 > 0.0 && paso > 0.0 && fin.0 - y_base > paso * 1.5 {
+            continue;
+        }
+        let frags = match fragmentos_de_parrafo(
+            &texto,
+            y_base,
+            fin,
+            paso,
+            fragmentos,
+            (0.0, 0.0, 10000.0, 10000.0),
+            false,
+        ) {
+            Some(f) => f,
+            None => {
+                // Identidad por baseline: fragmentos de la misma
+                // base cuyo texto unido casa con el párrafo.
+                let mut linea: Vec<&Fragmento> = fragmentos
+                    .iter()
+                    .filter(|f| {
+                        !f.texto.trim().is_empty()
+                            && f.angulo == 0.0
+                            && !f.vertical
+                            && (f.y - y_base).abs() <= 1.5
+                    })
+                    .collect();
+                linea.sort_by(|a, b| {
+                    a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let unido: String = linea
+                    .iter()
+                    .map(|f| f.texto.as_str())
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect();
+                let esperado: String = texto.split_whitespace().collect();
+                if linea.is_empty() || unido != esperado {
+                    if debug {
+                        eprintln!("[diagrama] rótulo sin fragmentos que casen: {texto:?}");
+                    }
+                    continue;
+                }
+                linea
+            }
+        };
+        let x0 = frags.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
+        let x1 = frags
+            .iter()
+            .map(|f| f.x + f.ancho)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let y0 = frags
+            .iter()
+            .map(|f| f.y - f.tamano)
+            .fold(f32::INFINITY, f32::min);
+        let tam_max = frags.iter().map(|f| f.tamano).fold(0.0f32, f32::max);
+        if !x0.is_finite() || x1 <= x0 || tam_max <= 0.0 {
+            continue;
+        }
+        if debug {
+            eprintln!("[diagrama] rótulo anclado: {texto:?} en {x0:.0},{y0:.0}");
+        }
+        bloques[j].0 = Bloque::CuadroTexto {
+            x_pt: (x0 - 2.0).max(0.0),
+            y_pt: y0.max(0.0),
+            ancho_pt: (x1 - x0) + 4.0,
+            alto_pt: tam_max * 1.4,
+            parrafos: vec![ParrafoTexto {
+                corridas,
+                estilo,
+                lista: None,
+                centrado,
+            }],
+            borde: None,
+            relleno: None,
+            sobre_foto: false,
+            rotacion_grados: 0.0,
+            ancla_parrafo: false,
+            anclado: true,
+            espacio_antes_pt: 0.0,
+        };
+        anclados += 1;
+    }
+    anclados
 }
 
 /// (v0.62, R23) Etiquetas de una figura vectorial agrupada: un dibujo
@@ -2138,6 +2517,8 @@ pub(crate) fn recoger_etiquetas_en_dibujos(
                         nota_pie: None,
                         campo_formulario: None,
                         lang: None,
+                    
+                        espaciado_letra_pt: 0.0,
                     });
                     prev = Some(f);
                 }
@@ -2420,15 +2801,66 @@ pub(crate) fn anclar_a_parrafo(
             }
             None => false,
         };
-        if abre_pagina && sin_fotos && sin_fondos_con_texto && reservaria_hueco && !pagina_diagrama {
+        // (v0.77, R88) Figura alta en banda propia: qué pasa —
+        // una racha de formas que ocupa su banda (el bloque
+        // siguiente va debajo de su pie) anclada a párrafo flota
+        // desde un portador que puede quedar al final de la
+        // página anterior al repaginar, y la forma cae fuera de
+        // la hoja o cortada (demo: elipse y línea fuera); por qué
+        // importa — en línea la forma reserva su sitio en el
+        // flujo y pagina con el texto, como una imagen. Guarda:
+        // sin fotos, sin fondos con texto encima, el flujo ya
+        // reservaría su altura y la racha mide ≥60 pt de alto
+        // (una figura, no un adorno suelto).
+        // Un fondo (detras) sin texto encima también es figura:
+        // sin_fondos_con_texto ya garantiza que nada fluye sobre él.
+        // Guarda medida en el pesado: sin ella, figuras de
+        // artículo en banda propia pasaban a línea y el documento
+        // crecía 43→46 pp. Solo figuras ANCHAS (≥80 pt cada una:
+        // la figura ocupa la banda, no es un adorno de columna).
+        let figura_alta = pie_racha.map(|pie| pie - y_racha >= 60.0).unwrap_or(false)
+            && !(i..j).any(|k| matches!(bloques[k].0, Bloque::Dibujo { .. }))
+            && (i..j).all(|k| match &bloques[k].0 {
+                Bloque::Forma { ancho_pt, .. } | Bloque::CuadroTexto { ancho_pt, .. } => {
+                    *ancho_pt >= 80.0
+                }
+                _ => false,
+            });
+        if (abre_pagina || figura_alta)
+            && sin_fotos
+            && sin_fondos_con_texto
+            && reservaria_hueco
+            && !pagina_diagrama
+        {
+            let mut pie_previo: Option<f32> = None;
             for k in i..j {
+                let y_k = bloques[k].1;
+                let hueco = pie_previo.map(|pie| (y_k - pie).max(0.0)).unwrap_or(0.0);
                 match &mut bloques[k].0 {
-                    Bloque::Forma { anclado, .. }
-                    | Bloque::Dibujo { anclado, .. }
-                    | Bloque::CuadroTexto { anclado, .. } => {
+                    Bloque::Forma {
+                        anclado,
+                        espacio_antes_pt,
+                        ..
+                    }
+                    | Bloque::Dibujo {
+                        anclado,
+                        espacio_antes_pt,
+                        ..
+                    }
+                    | Bloque::CuadroTexto {
+                        anclado,
+                        espacio_antes_pt,
+                        ..
+                    } => {
                         *anclado = false;
+                        if hueco > 0.5 && *espacio_antes_pt < hueco {
+                            *espacio_antes_pt = hueco;
+                        }
                     }
                     _ => {}
+                }
+                if let Some(pie) = pie_foto(&bloques[k].0) {
+                    pie_previo = Some(pie_previo.map_or(pie, |p: f32| p.max(pie)));
                 }
                 convertidas += 1;
             }
@@ -4800,6 +5232,7 @@ mod pruebas_fondos_pie_w4 {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -4822,7 +5255,7 @@ mod pruebas_fondos_pie_w4 {
                 linea_exacta_panel: false,
                 fin: (fin_y, tam),
                 paso_linea_pt: paso,
-                borde_inferior: false,
+                borde_inferior: None,
             },
             y,
         )
@@ -5046,6 +5479,7 @@ mod pruebas_texto_en_formas {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -5072,7 +5506,7 @@ mod pruebas_texto_en_formas {
                 linea_exacta_panel: false,
                 fin: (y, tam),
                 paso_linea_pt: 0.0,
-                borde_inferior: false,
+                borde_inferior: None,
             },
             y,
         )
@@ -5438,6 +5872,7 @@ mod pruebas_etiquetas_en_dibujos {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -5464,7 +5899,7 @@ mod pruebas_etiquetas_en_dibujos {
                 linea_exacta_panel: false,
                 fin: (fin_y, tam),
                 paso_linea_pt: paso,
-                borde_inferior: false,
+                borde_inferior: None,
             },
             y,
         )

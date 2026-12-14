@@ -1071,7 +1071,7 @@ impl ReporteConversion {
             }
             None if !self.avisos.is_empty() => {
                 s.push_str(&format!(
-                    "  - Sin errores; {} aviso(s): la conversión terminó, pero revisa los avisos.\n",
+                    "  - Conversión terminada con desviaciones declaradas; {} aviso(s): revisa los avisos.\n",
                     self.avisos.len()
                 ));
             }
@@ -1538,11 +1538,12 @@ fn convertir_pdf_a_word_interno(
         );
     }
     if rep_rec.regiones_degradadas > 0 {
-        reporte.avisos.push(
-            "Algunas zonas que parecían tablas no se pudieron reconstruir como \
-             tabla con seguridad y se dejaron como líneas de texto."
-                .to_string(),
-        );
+        // (v0.78, R95) El aviso lleva el número.
+        reporte.avisos.push(format!(
+            "{} zona(s) que parecían tablas no se pudieron reconstruir como \
+             tabla con seguridad y se dejaron como líneas de texto.",
+            rep_rec.regiones_degradadas
+        ));
     }
     // PDF escaneado: páginas sin texto, solo imagen. El documento
     // convertido muestra esas páginas como imágenes y su texto no es
@@ -1580,6 +1581,21 @@ fn convertir_pdf_a_word_interno(
         reporte.comparador_ajustados = resumen_comparador.ajustados();
         reporte.comparador_resumen = resumen_comparador.como_texto();
         log_info(None, "vera", &reporte.comparador_resumen);
+        // (v0.77, R86) Elementos sin correspondencia = aviso
+        // declarado: qué pasa — VERA terminaba «sin ajustes» con
+        // 111/360 elementos sin pareja y el diagnóstico decía
+        // «Sin errores»; por qué importa — lo que VERA no pudo
+        // emparejar no está verificado, y decirlo es la diferencia
+        // entre medir y suponer.
+        if resumen_comparador.sin_correspondencia > 0 {
+            reporte.avisos.push(format!(
+                "VERA: {} elemento(s) del PDF sin correspondencia en el Word (de {} comparados): no se pudieron verificar contra el plano declarado; revisa la verificación renderizada.",
+                resumen_comparador.sin_correspondencia,
+                resumen_comparador.comparados_ancla
+                    + resumen_comparador.comparados_parrafo
+                    + resumen_comparador.comparados_tabla
+            ));
+        }
         if let Some(fallo) = &resumen_comparador.fallo {
             reporte.avisos.push(format!(
                 "VERA no pudo ajustar el borrador ({}); el documento se entrega sin ajustar.",
@@ -1701,17 +1717,25 @@ fn convertir_pdf_a_word_interno(
         let paginas_expandidas =
             crate::reconstruccion::paginas_expandidas(&pdf.paginas, config);
         let vis = crate::verificacion_visual::verificar_visual(&paginas_expandidas, &docx, config);
-        reporte.visual_media = vis.media;
+        // (v0.78, R95) Con regiones degradadas la similitud media se
+        // topa bajo el umbral: mide palabras/colores/imágenes, no
+        // la estructura de tabla perdida.
+        reporte.visual_media = if reporte.regiones_degradadas > 0 {
+            let tope = (84.0 - 2.0 * (reporte.regiones_degradadas - 1) as f32).max(70.0);
+            vis.media.min(tope)
+        } else {
+            vis.media
+        };
         reporte.visual_peor_paginas = vis.peor;
         // (v0.76, R79) Similitud baja = aviso declarado: qué pasa
         // — el diagnóstico decía «Sin errores» con 53,8 % de
         // similitud visual; por qué importa — una conversión así
         // no es un éxito silencioso, es una conversión con
         // desviaciones que revisar.
-        if vis.media < 85.0 && reporte.paginas > 0 {
+        if reporte.visual_media < 85.0 && reporte.paginas > 0 {
             reporte.avisos.push(format!(
                 "Verificación visual: similitud media baja ({:.1}% < 85%): el Word se aparta del PDF; revisa las páginas peores del reporte y la verificación renderizada.",
-                vis.media
+                reporte.visual_media
             ));
         }
     }
@@ -1721,7 +1745,26 @@ fn convertir_pdf_a_word_interno(
     // tumba la conversión: la métrica queda declarada no medida.
     if config.verificar_render {
         match crate::verificacion_render::verificar_render(bytes, &docx, config) {
-            Ok(m) => reporte.render_metrica = Some(m),
+            Ok(m) => {
+                // (v0.77, R86) Desviaciones visibles = aviso
+                // declarado con números: nunca «sin errores» si
+                // el render muestra palabras fuera de sitio, no
+                // visibles, en otra página o formas vacías.
+                if m.desviaciones() > 0 {
+                    reporte.avisos.push(format!(
+                        "Verificación renderizada (WordCraft, no Word real): {} desviación(es) visible(s) — {} palabra(s) fuera de sitio de {} medidas (≤3 pt), {} no visible(s), {} en página distinta, {} forma(s) vacía(s), {} página(s) frente a {} del PDF. Detalle en la línea de verificación renderizada del reporte.",
+                        m.desviaciones(),
+                        m.fuera_de_sitio,
+                        m.palabras_medidas,
+                        m.no_visibles,
+                        m.en_otra_pagina,
+                        m.formas_vacias,
+                        m.paginas_render,
+                        m.paginas_pdf
+                    ));
+                }
+                reporte.render_metrica = Some(m);
+            }
             Err(e) => reporte.render_error = Some(e),
         }
     }

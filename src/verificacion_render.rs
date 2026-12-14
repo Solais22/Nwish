@@ -68,6 +68,13 @@ pub struct MetricaRender {
     pub formas_vacias: usize,
     /// Tablas que trae el Word renderizado.
     pub tablas_docx: usize,
+    /// (v0.77, R86) Palabras medidas en posición (misma página,
+    /// asignadas por cercanía) y de ellas las fuera de sitio:
+    /// centro a más de 3 pt del original en X o en Y. Es lo que
+    /// VERA no veía: el plano declarado puede estar bien y el
+    /// render desplazar la palabra.
+    pub palabras_medidas: usize,
+    pub fuera_de_sitio: usize,
     /// Ejemplos (tope 20): «palabra» no visible / en otra página /
     /// forma vacía, para juzgar si es defecto o artefacto.
     pub detalle: Vec<String>,
@@ -75,21 +82,23 @@ pub struct MetricaRender {
 
 impl MetricaRender {
     /// Total de desviaciones visibles contadas: diferencia de
-    /// páginas + no visibles + otra página + formas vacías. Las
-    /// tablas no suman (una tabla de datos legítima no es
-    /// desviación; la rejilla la cuenta la semántica R65).
+    /// páginas + no visibles + otra página + formas vacías +
+    /// fuera de sitio (R86). Las tablas no suman (una tabla de
+    /// datos legítima no es desviación; la rejilla la cuenta la
+    /// semántica R65).
     pub fn desviaciones(&self) -> usize {
         self.paginas_pdf.abs_diff(self.paginas_render)
             + self.no_visibles
             + self.en_otra_pagina
             + self.formas_vacias
+            + self.fuera_de_sitio
     }
 
     /// Línea de reporte, con el renderizador declarado como de
     /// prueba (nunca se presenta como Word real).
     pub fn como_texto(&self) -> String {
         format!(
-            "Verificación renderizada (render de prueba WordCraft, no Word real): {} página(s) renderizadas frente a {} del PDF; {} palabras en el render frente a {} en el PDF; desviaciones visibles: {} ({} palabra(s) no visible(s), {} en página distinta, {} forma(s) con texto que salen vacía(s) de {} con texto; {} tabla(s) en el Word)",
+            "Verificación renderizada (render de prueba WordCraft, no Word real): {} página(s) renderizadas frente a {} del PDF; {} palabras en el render frente a {} en el PDF; desviaciones visibles: {} ({} palabra(s) no visible(s), {} en página distinta, {} forma(s) con texto que salen vacía(s) de {} con texto; {} tabla(s) en el Word); palabras en su sitio (≤3 pt): {}/{}",
             self.paginas_render,
             self.paginas_pdf,
             self.palabras_render,
@@ -99,7 +108,9 @@ impl MetricaRender {
             self.en_otra_pagina,
             self.formas_vacias,
             self.formas_con_texto,
-            self.tablas_docx
+            self.tablas_docx,
+            self.palabras_medidas.saturating_sub(self.fuera_de_sitio),
+            self.palabras_medidas
         )
     }
 }
@@ -250,6 +261,127 @@ fn palabras_por_pagina(bytes: &[u8], config: &Config) -> Result<Vec<Vec<String>>
         .collect())
 }
 
+/// Palabras con centro por página (v0.77, R86), desde los
+/// fragmentos de nuestro lector: un fragmento de varias palabras
+/// reparte su ancho por caracteres (aproximación declarada; el
+/// criterio de sitio es el mismo de la vara externa: misma
+/// página y centro a ≤3 pt en X e Y). Solo palabras con al
+/// menos dos caracteres alfanuméricos.
+fn palabras_posicion_por_pagina(
+    bytes: &[u8],
+    config: &Config,
+) -> Result<Vec<Vec<(String, f32, f32)>>, String> {
+    let pdf = crate::pdf_entrada::leer_pdf_con_contrasena(bytes, None, config)
+        .map_err(|e| format!("no se pudo leer el PDF para la métrica: {}", e))?;
+    Ok(pdf
+        .paginas
+        .iter()
+        .map(|p| {
+            // (R86) El original puede traer cada letra como
+            // fragmento (tracking): se unen fragmentos sin
+            // espacios de la misma línea y hueco corto en una
+            // palabra con su caja, o la métrica mediría 41
+            // palabras de 302 y diría «todas en su sitio».
+            let mut frags: Vec<&crate::pdf_entrada::Fragmento> = p
+                .fragmentos
+                .iter()
+                .filter(|f| f.angulo == 0.0 && !f.vertical && !f.texto.trim().is_empty())
+                .collect();
+            frags.sort_by(|a, b| {
+                a.y.partial_cmp(&b.y)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            let mut tokens: Vec<(String, f32, f32, f32, f32)> = Vec::new();
+            for f in frags {
+                let sin_espacios = !f.texto.contains(char::is_whitespace);
+                if sin_espacios {
+                    if let Some(prev) = tokens.last_mut() {
+                        let hueco = f.x - (prev.1 + prev.2);
+                        if !prev.0.contains(char::is_whitespace)
+                            && (f.y - prev.3).abs() <= 1.0
+                            && hueco >= -1.0
+                            && hueco <= 0.6 * f.tamano.max(prev.4)
+                        {
+                            prev.0.push_str(&f.texto);
+                            prev.2 = f.x + f.ancho - prev.1;
+                            continue;
+                        }
+                    }
+                }
+                tokens.push((f.texto.clone(), f.x, f.ancho, f.y, f.tamano));
+            }
+            let mut out = Vec::new();
+            for (texto, fx, fancho, fy, ftamano) in &tokens {
+                let total = texto.chars().count().max(1) as f32;
+                let mut desplazamiento = 0usize;
+                for palabra in texto.split_whitespace() {
+                    let inicio = texto[desplazamiento..]
+                        .find(palabra)
+                        .map(|i| desplazamiento + i)
+                        .unwrap_or(desplazamiento);
+                    let x0 = fx + fancho * (inicio as f32 / total);
+                    let ancho_p = fancho * (palabra.chars().count() as f32 / total);
+                    desplazamiento = inicio + palabra.len();
+                    let norm = normalizar(palabra);
+                    if norm.chars().count() >= 2 {
+                        out.push((norm, x0 + ancho_p / 2.0, fy - ftamano / 2.0));
+                    }
+                }
+            }
+            out
+        })
+        .collect())
+}
+
+/// (v0.77, R86) Cuenta palabras fuera de sitio en el render:
+/// cada palabra del original se asigna a la misma palabra más
+/// cercana de la misma página del render (sin reusar); si el
+/// centro se aparta más de 3 pt en X o en Y, cuenta como fuera
+/// de sitio con detalle (página, palabra, dx, dy). Las que no
+/// tienen pareja en la página ya las cuentan no_visibles /
+/// en_otra_pagina y no se duplican aquí.
+pub fn contar_fuera_de_sitio(
+    original: &[Vec<(String, f32, f32)>],
+    render: &[Vec<(String, f32, f32)>],
+    m: &mut MetricaRender,
+) {
+    for (i, pagina) in original.iter().enumerate() {
+        let Some(rend) = render.get(i) else { continue };
+        let mut usados = vec![false; rend.len()];
+        for (w, x, y) in pagina {
+            let mut mejor: Option<(usize, f32, f32, f32)> = None;
+            for (j, (rw, rx, ry)) in rend.iter().enumerate() {
+                if usados[j] || rw != w {
+                    continue;
+                }
+                let dx = rx - x;
+                let dy = ry - y;
+                let d = dx * dx + dy * dy;
+                if mejor.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
+                    mejor = Some((j, dx, dy, d));
+                }
+            }
+            if let Some((j, dx, dy, _)) = mejor {
+                usados[j] = true;
+                m.palabras_medidas += 1;
+                if dx.abs() > 3.0 || dy.abs() > 3.0 {
+                    m.fuera_de_sitio += 1;
+                    if m.detalle.len() < 20 {
+                        m.detalle.push(format!(
+                            "«{}» fuera de sitio en la pág. {} (dx {:+.1} pt, dy {:+.1} pt)",
+                            w,
+                            i + 1,
+                            dx,
+                            dy
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Textos de forma (txbxContent) y número de tablas del .docx,
 /// releídos de su document.xml.
 fn formas_y_tablas_docx(docx: &[u8]) -> (Vec<String>, usize) {
@@ -378,7 +510,13 @@ pub fn verificar_render(
         let original = palabras_por_pagina(pdf_original, config)?;
         let render = palabras_por_pagina(&render_bytes, config)?;
         let (textos_forma, tablas) = formas_y_tablas_docx(docx);
-        Ok(comparar_render(&original, &render, &textos_forma, tablas))
+        let mut m = comparar_render(&original, &render, &textos_forma, tablas);
+        // (v0.77, R86) Posición intra-página: lo que se ve, no
+        // solo lo que el plano declara.
+        let orig_pos = palabras_posicion_por_pagina(pdf_original, config)?;
+        let rend_pos = palabras_posicion_por_pagina(&render_bytes, config)?;
+        contar_fuera_de_sitio(&orig_pos, &rend_pos, &mut m);
+        Ok(m)
     })();
     let _ = std::fs::remove_dir_all(&dir);
     resultado
@@ -468,6 +606,28 @@ mod pruebas {
         let (textos, tablas) = formas_y_tablas_docx(&buf);
         assert_eq!(textos, vec!["Abrahán".to_string()]);
         assert_eq!(tablas, 1);
+    }
+
+    #[test]
+    fn r86_fuera_de_sitio_cuenta_con_detalle() {
+        let orig = vec![vec![
+            ("hola".to_string(), 100.0, 100.0),
+            ("mundo".to_string(), 200.0, 100.0),
+            ("repetida".to_string(), 100.0, 200.0),
+            ("repetida".to_string(), 300.0, 200.0),
+        ]];
+        let rend = vec![vec![
+            ("hola".to_string(), 101.0, 102.0),
+            ("mundo".to_string(), 220.0, 100.0),
+            ("repetida".to_string(), 300.0, 200.0),
+            ("repetida".to_string(), 100.0, 200.0),
+        ]];
+        let mut m = MetricaRender::default();
+        contar_fuera_de_sitio(&orig, &rend, &mut m);
+        assert_eq!(m.palabras_medidas, 4);
+        assert_eq!(m.fuera_de_sitio, 1);
+        assert!(m.detalle[0].contains("mundo"));
+        assert_eq!(m.desviaciones(), 1);
     }
 
     #[test]

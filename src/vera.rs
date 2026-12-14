@@ -5144,6 +5144,7 @@ mod pruebas {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -5164,7 +5165,7 @@ mod pruebas {
             titulo_por_rol: false,
             fin: (0.0, 0.0),
             paso_linea_pt: 0.0,
-            borde_inferior: false,
+            borde_inferior: None,
             linea_exacta_panel: false,
         }
     }

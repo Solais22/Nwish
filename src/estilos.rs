@@ -50,6 +50,7 @@ pub struct FormatoCorrida {
     pub color: Option<String>,
     /// Superíndice (w:vertAlign w:val="superscript").
     pub superindice: Option<bool>,
+
 }
 
 impl FormatoParrafo {

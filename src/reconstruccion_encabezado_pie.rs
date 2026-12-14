@@ -534,6 +534,8 @@ fn push_texto(partes: &mut Vec<ParteRepetida>, f: &Fragmento, texto: &str) {
         nota_pie: None,
         campo_formulario: None,
         lang: f.lang.clone(),
+    
+        espaciado_letra_pt: 0.0,
     };
     if let Some(ParteRepetida::Texto(ultima)) = partes.last_mut() {
         if ultima.negrita == f.negrita

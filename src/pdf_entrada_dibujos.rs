@@ -1758,6 +1758,30 @@ pub(crate) fn dibujo_consumido(
             && (b1 - y1).abs() <= 1.5
     };
     let es_rectangulo = matches!(d.forma, Some(FormaNativa::Rectangulo));
+    // (v0.77, R84) Una punteada de rectángulos pequeños (divisoria
+    // o borde punteado de recuadro) comparte caja con el relleno
+    // del panel que bordea, pero no es ese relleno: es el borde.
+    // Consumirla dejaba el recuadro rosa sin borde. El escritor
+    // la emite como punteado verdadero.
+    if d.polilineas.len() >= 8
+        && d.polilineas.iter().all(|p| {
+            if p.len() < 4 || p.len() > 6 {
+                return false;
+            }
+            let (mut x0, mut y0, mut x1, mut y1) =
+                (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for q in p {
+                x0 = x0.min(q.0);
+                y0 = y0.min(q.1);
+                x1 = x1.max(q.0);
+                y1 = y1.max(q.1);
+            }
+            let (w, h) = (x1 - x0, y1 - y0);
+            w > 0.0 && h > 0.0 && w <= 14.0 && h <= 14.0 && (w <= 4.5 || h <= 4.5)
+        })
+    {
+        return false;
+    }
     if !es_rectangulo {
         if rellenos
             .iter()

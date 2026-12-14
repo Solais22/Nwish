@@ -20,7 +20,7 @@ use crate::documento_logico::{
     ReporteReconstruccion, VMerge,
 };
 use crate::config::{Config, ModoSalida};
-use crate::reconstruccion_figuras::{anclar_a_parrafo, buscar_pie_anclada, cajas_fondos_anclados, es_pie_figura, fondos_detras, quitar_fondos_duplicados_de_tabla, recoger_etiquetas_en_dibujos, recoger_figuras_en_columna, recoger_nombres_en_cajas, recoger_texto_en_formas, unir_figura_con_pie, unir_pie_partido};
+use crate::reconstruccion_figuras::{anclar_a_parrafo, buscar_pie_anclada, cajas_fondos_anclados, es_pie_figura, fondos_detras, quitar_fondos_duplicados_de_tabla, anclar_rotulos_diagrama, recoger_etiquetas_en_dibujos, recoger_figuras_en_columna, recoger_nombres_en_cajas, recoger_texto_en_formas, unir_figura_con_pie, unir_pie_partido};
 pub(crate) use crate::reconstruccion_parrafos::guion_final_partido;
 use crate::reconstruccion_parrafos::{
     fusionar_fragmentos, lineas_a_parrafos, oscurecer_texto_claro_sin_fondo,
@@ -2130,23 +2130,15 @@ fn descontar_antes_siguiente(bloques: &mut [(Bloque, f32)], es_panel: bool) {
         return;
     }
     for i in 1..bloques.len() {
+        // (v0.77, R80) Solo se descuenta el antes EXPLÍCITO: el
+        // escritor ya emite w:before explícito en todo párrafo de
+        // flujo (0 si no se midió), así que el antes del estilo
+        // de título ya no se suma en el render y descontarlo
+        // acortaba el hueco medido 12/10/8 pt.
         let antes_sig = match &bloques[i].0 {
             Bloque::Parrafo {
-                espacio_antes_pt,
-                estilo,
-                ..
-            } => {
-                if *espacio_antes_pt > 0.0 {
-                    *espacio_antes_pt
-                } else {
-                    match estilo {
-                        Estilo::Titulo1 => 12.0,
-                        Estilo::Titulo2 => 10.0,
-                        Estilo::Titulo3 => 8.0,
-                        Estilo::Normal | Estilo::Referencia => 0.0,
-                    }
-                }
-            }
+                espacio_antes_pt, ..
+            } => *espacio_antes_pt,
             _ => continue,
         };
         if antes_sig <= 0.0 {
@@ -2894,8 +2886,8 @@ fn marcar_bordes_titulo(
                     borde_inferior, ..
                 } = &mut bloques[k].0
                 {
-                    if !*borde_inferior {
-                        *borde_inferior = true;
+                    if borde_inferior.is_none() {
+                        *borde_inferior = Some(((0, 0, 0), 0.75));
                         marcados += 1;
                     }
                 }
@@ -2923,7 +2915,7 @@ fn quitar_linea_dibujada_titulo(bloques: &mut Vec<(Bloque, f32)>) -> usize {
             Bloque::Parrafo {
                 estilo,
                 fin,
-                borde_inferior: true,
+                borde_inferior: Some(_),
                 ..
             } if *estilo != Estilo::Normal && fin.1 > 0.0 => (fin.0, fin.1),
             _ => continue,
@@ -2937,11 +2929,24 @@ fn quitar_linea_dibujada_titulo(bloques: &mut Vec<(Bloque, f32)>) -> usize {
                 y_pt,
                 ancho_pt,
                 alto_pt,
+                grosor_pt,
+                color_trazo,
+                color_relleno,
+                con_trazo,
                 texto_dentro,
                 de_racimo,
                 ..
             } = &bloques[j].0
             {
+                // (v0.77, R83) Color/grosor medidos de la línea que
+                // se retira: relleno si la línea es un rectángulo
+                // relleno (la dorada de la lámina, 2,2 pt de alto),
+                // si no el trazo con su grosor.
+                let borde_medido = match color_relleno {
+                    Some(c) => (*c, *alto_pt),
+                    None if *con_trazo => (*color_trazo, *grosor_pt),
+                    None => ((0, 0, 0), 0.75),
+                };
                 let hueco = *y_pt - fin_y;
                 if *alto_pt <= 4.0
                     && *ancho_pt >= 200.0
@@ -2954,9 +2959,11 @@ fn quitar_linea_dibujada_titulo(bloques: &mut Vec<(Bloque, f32)>) -> usize {
                     quitar.push(j);
                     if let Bloque::Parrafo {
                         espacio_despues_pt,
+                        borde_inferior,
                         ..
                     } = &mut bloques[k].0
                     {
+                        *borde_inferior = Some(borde_medido);
                         if *espacio_despues_pt > hueco {
                             *espacio_despues_pt = hueco;
                         }
@@ -3152,6 +3159,170 @@ fn cuadro_duplica_celda(cuadro: &Bloque, bloques: &[(Bloque, f32)]) -> bool {
     }
 }
 
+/// (v0.78, R89) ¿La línea `j` continúa la rejilla de la región?
+/// Qué pasa: una tabla con relleno de celda generoso (tablas HTML o
+/// de Word con padding vertical) separa sus filas 31-33 pt con
+/// fuente de 10,5 pt, y el límite absoluto de hueco de la región
+/// (30 pt) cortaba la región fila a fila: cada fila quedaba suelta
+/// y la tabla se degradaba a líneas centradas. Por qué la guarda es
+/// general: lo que identifica una fila más de la misma tabla no es
+/// el hueco, es que sus segmentos caen en las mismas columnas que
+/// la fila ancla anterior (inicios o bordes derechos coincidentes
+/// en al menos la mitad de los segmentos, mínimo dos) con el mismo
+/// tamaño de fuente. El hueco se acota a 4× el tamaño (una fila con
+/// padding no se separa más; un bloque nuevo tras un hueco mayor
+/// sigue cortando) y el corte por «borde superior de marco» tampoco
+/// se aplica: en tablas con borde por celda (Chromium pinta el
+/// borde de cada celda) los lados verticales empiezan en cada
+/// separador de fila, y eso no es una tabla nueva si la fila de
+/// abajo continúa las columnas de la de arriba. (v0.78, guarda) La
+/// alineación sola no basta: en un diagrama los nombres de cada
+/// nivel también caen en columnas alineadas y la región tragaba
+/// niveles enteros como tabla. Se exige además evidencia de rejilla
+/// pintada: una banda de relleno de celda (alto entre 1,2× y 5×
+/// el tamaño) que cubra la fila anterior o la nueva en al menos el
+/// 40% de su vano. Las tablas con padding y relleno/borde por celda
+/// la tienen (cabecera o filas alternas); un diagrama de cápsulas
+/// dibujadas, no.
+fn fila_continua_rejilla(
+    lineas: &[Linea],
+    es_ancla: &[bool],
+    i: usize,
+    j: usize,
+    rellenos: &[crate::pdf_entrada::Relleno],
+    config: &Config,
+) -> bool {
+    if !es_ancla[j] {
+        return false;
+    }
+    let hueco = lineas[j].y - lineas[j - 1].y;
+    if hueco > 4.0 * lineas[j].tamano.max(6.0) {
+        return false;
+    }
+    let segs_j = segmentos_de_linea(&lineas[j], config.hueco_segmento_min_pt);
+    if segs_j.len() < 2 {
+        return false;
+    }
+    let borde = |frags: &[crate::pdf_entrada::Fragmento]| {
+        frags.iter().map(|f| f.x + f.ancho).fold(0.0f32, f32::max)
+    };
+    let Some(prev) = (i..j).rev().find(|k| es_ancla[*k]) else {
+        return false;
+    };
+    if (lineas[j].tamano - lineas[prev].tamano).abs() > 1.5 {
+        return false;
+    }
+    let segs_p = segmentos_de_linea(&lineas[prev], config.hueco_segmento_min_pt);
+    if segs_p.len() < 2 {
+        return false;
+    }
+    let coinciden = segs_j
+        .iter()
+        .filter(|(x, frags)| {
+            segs_p.iter().any(|(xp, frags_p)| {
+                (*x - *xp).abs() <= 6.0 || (borde(frags) - borde(frags_p)).abs() <= 6.0
+            })
+        })
+        .count();
+    if coinciden < 2 || coinciden * 2 < segs_j.len().min(segs_p.len()) {
+        return false;
+    }
+    // Evidencia de rejilla pintada (ver guarda en el doc).
+    let tam = lineas[j].tamano.max(6.0);
+    [prev, j].iter().any(|&k| {
+        let (x0, x1) = (
+            lineas[k].fragmentos.iter().map(|f| f.x).fold(f32::INFINITY, f32::min),
+            lineas[k]
+                .fragmentos
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max),
+        );
+        let vano = (x1 - x0).max(1.0);
+        // El relleno va por celda: se suma el solape de todas las
+        // bandas que cubren la base (una sola celda no llega al 40%
+        // del vano de la fila).
+        let cubierto: f32 = rellenos
+            .iter()
+            .filter(|r| {
+                let alto = r.y1 - r.y0;
+                alto >= 1.2 * tam
+                    && alto <= 5.0 * tam
+                    && r.y0 < lineas[k].y
+                    && lineas[k].y < r.y1 + 2.0
+            })
+            .map(|r| (r.x1.min(x1) - r.x0.max(x0)).max(0.0))
+            .sum();
+        cubierto >= 0.4 * vano
+    })
+}
+
+/// (v0.78, R94) ¿La región es flujo de texto a dos columnas?
+/// Qué pasa: en una página a dos columnas los renglones de ambas
+/// columnas se entrelazan por y, y el hueco de párrafo de una
+/// columna (paso + espacio) supera el corte de «línea de un solo
+/// segmento tras hueco» pensado para tablas: la región se partía
+/// en cada párrafo y el resto salía a todo lo ancho, ganando
+/// páginas. Por qué la guarda es general: el flujo a dos columnas
+/// se reconoce porque los inicios de línea se agrupan en dos x
+/// fijas (el margen de cada columna, desfasadas media línea entre
+/// sí) con renglones de ancho de columna; una tabla empieza sus
+/// filas en un solo borde izquierdo y no cumple la guarda.
+fn es_flujo_dos_columnas(
+    lineas: &[Linea],
+    _es_ancla: &[bool],
+    i: usize,
+    j: usize,
+    ancho_pagina: f32,
+    _config: &Config,
+) -> bool {
+    // Las columnas de texto van desfasadas media línea entre sí:
+    // cada renglón es de una sola columna y los inicios de línea se
+    // agrupan en dos x fijas (el margen de cada columna), con
+    // renglones de ancho de columna (<= 45% de la página). Una
+    // tabla, en cambio, empieza sus filas en un solo borde
+    // izquierdo; una fila de tarjetas tiene pocos renglones.
+    if j - i < 8 {
+        return false;
+    }
+    let inicios: Vec<f32> = (i..j)
+        .map(|k| {
+            lineas[k]
+                .fragmentos
+                .iter()
+                .map(|f| f.x)
+                .fold(f32::INFINITY, f32::min)
+        })
+        .collect();
+    let racimos_x = racimos(inicios.clone(), 6.0);
+    if racimos_x.len() != 2 {
+        return false;
+    }
+    let mut conteo = [0usize; 2];
+    let mut anchos_ok = 0usize;
+    for (n, k) in (i..j).enumerate() {
+        let x0 = inicios[n];
+        let x1 = lineas[k]
+            .fragmentos
+            .iter()
+            .map(|f| f.x + f.ancho)
+            .fold(0.0f32, f32::max);
+        if x1 - x0 <= 0.45 * ancho_pagina {
+            anchos_ok += 1;
+        }
+        for (c, centro) in racimos_x.iter().enumerate() {
+            if (x0 - *centro).abs() <= 6.0 {
+                conteo[c] += 1;
+            }
+        }
+    }
+    conteo[0] >= 3
+        && conteo[1] >= 3
+        && (conteo[0] + conteo[1]) * 10 >= (j - i) * 8
+        && anchos_ok * 10 >= (j - i) * 8
+        && racimos_x[1] - racimos_x[0] >= 0.25 * ancho_pagina
+}
+
 fn reconstruir_pagina(
     lineas: &[Linea],
     ancho_pagina: f32,
@@ -3179,6 +3350,14 @@ fn reconstruir_pagina(
     // celdas estrechas que no cabían en la página).
     sin_tablas: bool,
     config: &Config,
+    // (v0.78, R91) Cajas de fondo oscuro dibujado de la página
+    // (paneles y píldoras con relleno, en coordenadas del PDF):
+    // el texto claro que cae sobre ellas conserva su color en el
+    // post-pase de texto claro, porque el dibujo es su fondo y se
+    // emite detrás del texto. Sin esto, el primer post-pase (que
+    // corre antes de que las formas existan como bloques)
+    // oscurecía el título blanco sobre su panel azul.
+    cajas_fondo: &[(f32, f32, f32, f32)],
 ) -> (Vec<(Bloque, f32)>, ReporteReconstruccion) {
     let mut reporte = ReporteReconstruccion::default();
     // Orden de líneas para la maquinaria geométrica (v0.14): las líneas
@@ -3721,6 +3900,11 @@ fn reconstruir_pagina(
                         }
                         break;
                     }
+                    // (v0.78, R89) La fila continúa la rejilla: ni el
+                    // hueco con padding de celda ni el borde por
+                    // celda cortan la región (ver fila_continua_rejilla).
+                    let fila_continua =
+                        fila_continua_rejilla(lineas, &es_ancla, i, j, rellenos, config);
                     // (v0.47, WD) Divisoria interna de una tabla:
                     // un nivel ancho entre las dos bases cuya
                     // rejilla vertical continúa por debajo de él
@@ -3916,7 +4100,7 @@ fn reconstruir_pagina(
                             });
                             abre && !cierra && !cruza_hueco
                         });
-                        if abre_marco {
+                        if abre_marco && !fila_continua {
                             if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
                                 eprintln!(
                                     "[region] corte en L{} (region L{}..L{}): borde superior marco niveles={:?}",
@@ -4098,7 +4282,19 @@ fn reconstruir_pagina(
                                 && ancla_en_region
                                 && paso_sig <= 30.0
                         };
-                    if hueco_y > limite_hueco && !divisoria_interna && !sigue_tabla {
+                    if hueco_y > limite_hueco
+                        && !divisoria_interna
+                        && !sigue_tabla
+                        && !fila_continua
+                        && !es_flujo_dos_columnas(
+                            lineas,
+                            &es_ancla,
+                            i,
+                            j,
+                            ancho_pagina,
+                            config,
+                        )
+                    {
                         // Excepción: bloque de dos columnas (firmas),
                         // donde la última línea se separa con un hueco
                         // grande por el espacio de la firma.
@@ -4206,6 +4402,14 @@ fn reconstruir_pagina(
                                 && (ancho_j <= 80.0 || en_columna_region)
                                 && !divisoria_interna
                                 && !sigue_tabla
+                                && !es_flujo_dos_columnas(
+                                    lineas,
+                                    &es_ancla,
+                                    i,
+                                    j,
+                                    ancho_pagina,
+                                    config,
+                                )
                             {
                                 if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
                                     eprintln!(
@@ -4711,6 +4915,9 @@ fn reconstruir_pagina(
             cajas_tarjeta.push((rx0, ry0, rx1, ry1));
         }
     }
+    // (v0.78, R91) Fondos oscuros dibujados (panel/píldora): su
+    // texto claro conserva el color (ver el parámetro cajas_fondo).
+    cajas_tarjeta.extend_from_slice(cajas_fondo);
     reporte.texto_claro_oscurecido +=
         oscurecer_texto_claro_sin_fondo(&mut bloques, &cajas_tarjeta);
     // Reglas bajo títulos (v0.37, Planetas): la regla larga justo
@@ -5598,6 +5805,125 @@ pub fn reconstruir(
         // Dibujos de vectores ya emitidos en esta página (v0.9).
         let mut dibujos_usados: std::collections::HashSet<usize> =
             std::collections::HashSet::new();
+        // (v0.78, R92) Viñetas dibujadas: qué pasa — algunos
+        // exportadores (Chromium/Skia) pintan el marcador de lista
+        // como un círculo relleno de ~4 pt, sin glifo de texto; sin
+        // marcador, los ítems se fundían en un solo párrafo y los
+        // círculos salían como formas sueltas. Por qué la guarda es
+        // general: un marcador es una forma pequeña rellena, del
+        // color del texto, a la izquierda del inicio de un renglón
+        // y a la altura de su base, repetida en la misma x con el
+        // texto empezando en la misma x en al menos dos renglones
+        // (una lista); un punto decorativo suelto no se repite así.
+        // Se inyecta un fragmento «•» en la posición del dibujo y
+        // el dibujo se marca usado: el camino de listas de siempre
+        // hace el resto (ítems separados con numPr de viñeta).
+        {
+            // Candidatos: (índice dibujo, x marcador, x texto, y base, tamaño, color texto)
+            let mut candidatos: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
+            for (idx, d) in pagina.dibujos.iter().enumerate() {
+                if !d.con_relleno
+                    || !(2.0..=7.0).contains(&d.ancho_pt)
+                    || !(2.0..=7.0).contains(&d.alto_pt)
+                    || d.ancho_pt / d.alto_pt < 0.6
+                    || d.ancho_pt / d.alto_pt > 1.6
+                {
+                    continue;
+                }
+                let centro_y = d.y + d.alto_pt / 2.0;
+                // Renglón cuyo inicio cae a la derecha del marcador.
+                let mut mejor: Option<&crate::pdf_entrada::Fragmento> = None;
+                for f in cuerpo.iter() {
+                    let hueco = f.x - (d.x + d.ancho_pt);
+                    if !(2.0..=30.0).contains(&hueco) {
+                        continue;
+                    }
+                    let dy = f.y - centro_y;
+                    if dy < 0.05 * f.tamano || dy > 0.65 * f.tamano {
+                        continue;
+                    }
+                    // Es el inicio de su renglón: nada a su izquierda
+                    // en la misma base.
+                    let hay_izquierda = cuerpo.iter().any(|o| {
+                        (o.y - f.y).abs() <= 2.0 && o.x < f.x - 2.0 && o.x > d.x - 2.0
+                    });
+                    if hay_izquierda {
+                        continue;
+                    }
+                    // Color del marcador cercano al del texto.
+                    if let (Some(cr), Some(ct)) = (d.color_relleno, f.color) {
+                        let dist = (cr.0 as i32 - ct.0 as i32).abs()
+                            + (cr.1 as i32 - ct.1 as i32).abs()
+                            + (cr.2 as i32 - ct.2 as i32).abs();
+                        if dist > 90 {
+                            continue;
+                        }
+                    }
+                    if mejor.map_or(true, |m| f.x < m.x) {
+                        mejor = Some(f);
+                    }
+                }
+                if let Some(f) = mejor {
+                    candidatos.push((idx, d.x, f.x, f.y, f.tamano));
+                }
+            }
+            // Solo grupos repetidos: misma x de marcador y de texto.
+            let mut inyectar: Vec<(usize, f32, f32, f32)> = Vec::new();
+            for c in &candidatos {
+                let grupo = candidatos
+                    .iter()
+                    .filter(|o| (o.1 - c.1).abs() <= 2.0 && (o.2 - c.2).abs() <= 3.0)
+                    .count();
+                if grupo >= 2 {
+                    inyectar.push((c.0, c.1, c.3, c.4));
+                }
+            }
+            for (idx, x_marcador, y_base, tamano) in inyectar {
+                let d = &pagina.dibujos[idx];
+                let mut frag = cuerpo
+                    .iter()
+                    .find(|f| (f.y - y_base).abs() <= 0.5 && f.x > x_marcador)
+                    .cloned()
+                    .unwrap_or_else(|| crate::pdf_entrada::Fragmento {
+                        texto: String::new(),
+                        x: x_marcador,
+                        y: y_base,
+                        ancho: d.ancho_pt,
+                        tamano,
+                        negrita: false,
+                        cursiva: false,
+                        fuente: String::new(),
+                        color: d.color_relleno,
+                        enlace: None,
+                        enlace_interno: None,
+                        nota_pie: None,
+                        campo_formulario: None,
+                        lang: None,
+                        orden_estructura: None,
+                        rol_estructura: None,
+                        desplazamiento: 0.0,
+                        subrayado: false,
+                        tachado: false,
+                        resaltado: None,
+                        de_ocr: false,
+                        angulo: 0.0,
+                        vertical: false,
+                        orden: 0,
+                        mcid: None,
+                    });
+                frag.texto = "•".to_string();
+                frag.x = x_marcador;
+                frag.y = y_base;
+                frag.ancho = d.ancho_pt;
+                frag.tamano = tamano;
+                frag.enlace = None;
+                frag.enlace_interno = None;
+                frag.nota_pie = None;
+                cuerpo.push(frag);
+                dibujos_usados.insert(idx);
+                reporte.vinetas_dibujadas += 1;
+            }
+        }
         let mut cuadros_texto = detectar_cuadros_texto(
             &mut cuerpo,
             pagina,
@@ -5685,13 +6011,39 @@ pub fn reconstruir(
             .filter(|img| img.ancho_pt < 0.9 * ancho_pag)
             .map(|img| (img.x, img.x + img.ancho_pt, img.y, img.y + img.alto_pt))
             .collect();
+        // (v0.78, R91) Cajas de fondo oscuro dibujado: dibujos con
+        // relleno oscuro (luminancia < 0,65) de tamaño de panel o
+        // píldora y rellenos oscuros equivalentes. El texto claro
+        // sobre ellos conserva su color (ver reconstruir_pagina).
+        let es_oscuro = |c: (u8, u8, u8)| {
+            (0.299 * c.0 as f32 + 0.587 * c.1 as f32 + 0.114 * c.2 as f32) < 0.65 * 255.0
+        };
+        let mut cajas_fondo: Vec<(f32, f32, f32, f32)> = pagina
+            .dibujos
+            .iter()
+            .filter(|d| {
+                d.con_relleno
+                    && d.color_relleno.map_or(false, es_oscuro)
+                    && d.ancho_pt >= 20.0
+                    && d.alto_pt >= 12.0
+                    && d.forma != Some(crate::pdf_entrada::FormaNativa::Linea)
+            })
+            .map(|d| (d.x, d.y, d.x + d.ancho_pt, d.y + d.alto_pt))
+            .collect();
+        cajas_fondo.extend(
+            pagina
+                .rellenos
+                .iter()
+                .filter(|r| es_oscuro(r.color))
+                .map(|r| crate::reconstruccion_tablas::rect_pintado_relleno(r)),
+        );
         for grupo in &grupos {
             let lineas = agrupar_lineas(&grupo.fragmentos, pagina.alto_efectivo());
             if lineas.is_empty() {
                 continue;
             }
             let (bloques, rep_pagina) =
-                reconstruir_pagina(&lineas, pagina.ancho_efectivo(), pagina.alto_efectivo(), &pagina.reglas_horizontales, &pagina.reglas_verticales, &pagina.rellenos, &pagina.degradados, &bordes_imagen, doc.margenes, &mut estado_listas, &mut muestras_interlineado, &mut muestras_paso, &mut muestras_despues, &mut muestras_despues_lista, &mut primera_info, diapositiva, config);
+                reconstruir_pagina(&lineas, pagina.ancho_efectivo(), pagina.alto_efectivo(), &pagina.reglas_horizontales, &pagina.reglas_verticales, &pagina.rellenos, &pagina.degradados, &bordes_imagen, doc.margenes, &mut estado_listas, &mut muestras_interlineado, &mut muestras_paso, &mut muestras_despues, &mut muestras_despues_lista, &mut primera_info, diapositiva, config, &cajas_fondo);
             reporte.tablas += rep_pagina.tablas;
             reporte.filas_tabla += rep_pagina.filas_tabla;
             reporte.regiones_degradadas += rep_pagina.regiones_degradadas;
@@ -6230,6 +6582,8 @@ pub fn reconstruir(
                         nota_pie: None,
                         campo_formulario: None,
                         lang: None,
+                    
+                        espaciado_letra_pt: 0.0,
                     }],
                     estilo: Estilo::Normal,
                     lista: None,
@@ -6332,6 +6686,15 @@ pub fn reconstruir(
             // va en la forma, no en la celda/párrafo suelto que
             // Word separa de ella al repaginar.
             recoger_nombres_en_cajas(&mut bloques_pagina, &pagina.fragmentos);
+            // (v0.77, R81) Rótulos de la lámina anclados en su
+            // coordenada (flechas, etiquetas sueltas, línea de
+            // fuentes), no párrafos de flujo que repaginan.
+            let es_diagrama = es_pagina_diagrama_bloques(&bloques_pagina);
+            reporte.cuadros_texto += anclar_rotulos_diagrama(
+                &mut bloques_pagina,
+                &pagina.fragmentos,
+                es_diagrama,
+            );
             // (v0.62, R23) Etiquetas de figuras vectoriales agrupadas:
             // los rótulos de letra pequeña dentro de la caja de un
             // dibujo rasterizado se emiten como cuadros de texto
@@ -6341,6 +6704,13 @@ pub fn reconstruir(
                 &pagina.fragmentos,
                 config,
             );
+            // (v0.77, R82) Segunda pasada de nombres en cajas:
+            // los cuadros creados por los pases anteriores
+            // (etiquetas de dibujo, rótulos anclados) pueden caer
+            // dentro de una cápsula vacía que se emite después y
+            // la tapaba (Secanías: nombre bajo su cápsula). El
+            // texto pasa a la forma superior que lo contiene.
+            recoger_nombres_en_cajas(&mut bloques_pagina, &pagina.fragmentos);
         }
         // (v0.39) Pies partidos por etiquetas o por un cambio de
         // sección: se unen en un solo párrafo antes de que
@@ -6729,6 +7099,14 @@ pub fn reconstruir(
                 doc.margenes.2,
                 fondo_repetido,
             );
+        if std::env::var_os("NWISH_DEBUG_CAJAS").is_some() {
+            for (b, _) in &bloques_pagina {
+                if let Bloque::CuadroTexto { x_pt, y_pt, parrafos, ancla_parrafo, .. } = b {
+                    let t: String = parrafos.iter().flat_map(|p| p.corridas.iter().map(|c| c.texto.as_str())).collect();
+                    eprintln!("[cajas] cuadro final p{}: {t:?} en {x_pt:.0},{y_pt:.0} ancla_parrafo={ancla_parrafo}", pagina.numero);
+                }
+            }
+        }
         doc.bloques
             .extend(bloques_pagina.into_iter().map(|(b, _)| b));
         // Comentarios de texto (v0.11): se anclan al párrafo de la
@@ -7179,16 +7557,51 @@ pub fn reconstruir(
     // .docx, 72 pt, + antes + ascendente ~ el tamaño). En LibreOffice el
     // "antes" se aplica al inicio del documento pero se ignora tras un
     // salto de página o de sección, así que solo se escribe aquí.
+    if std::env::var_os("NWISH_DEBUG_PRIMERA").is_some() {
+        eprintln!(
+            "[primera] portada={} info={:?} margen_top={:.1} bloques={:?}",
+            es_portada,
+            primera_info,
+            doc.margenes.0,
+            doc.bloques
+                .iter()
+                .take(6)
+                .map(|b| std::mem::discriminant(b))
+                .collect::<Vec<_>>()
+        );
+    }
     if !es_portada {
+        // El primer párrafo con texto puede no ser el primer bloque
+        // (marcadores de destino delante: demo trae cinco). Se
+        // busca entre los primeros bloques, sin cruzar un salto de
+        // página ni un espaciador ya medido que coloque el texto.
+        let mut objetivo: Option<usize> = None;
+        for (i, b) in doc.bloques.iter().take(12).enumerate() {
+            match b {
+                Bloque::Marcador { .. } => continue,
+                Bloque::Parrafo { corridas, .. } if !corridas.is_empty() => {
+                    objetivo = Some(i);
+                    break;
+                }
+                _ => break,
+            }
+        }
         if let Some(Bloque::Parrafo {
-            estilo,
-            espacio_antes_pt,
-            ..
-        }) = doc.bloques.first_mut()
+            espacio_antes_pt, ..
+        }) = objetivo.and_then(|i| doc.bloques.get_mut(i))
         {
-            if *estilo != Estilo::Normal {
-                if let Some((y, tam)) = primera_info {
-                    *espacio_antes_pt = (y - 72.0 - tam).clamp(0.0, 48.0);
+            if let Some((y, tam)) = primera_info {
+                // (v0.77, R80) Contra el margen superior MEDIDO,
+                // no contra 72 pt fijos: con margen de 51 pt el
+                // título inicial del demo quedaba 12 pt arriba y
+                // todo el flujo de la página con él (en sitio
+                // 13/685; con el antes medido, 232/685). La base
+                // cae a ~0,9×tamaño bajo la parte superior del
+                // párrafo. Tope amplio: una portada de título
+                // puede bajar 60+ pt del margen (pesado).
+                let antes = (y - 0.9 * tam - doc.margenes.0).clamp(0.0, 160.0);
+                if antes > *espacio_antes_pt {
+                    *espacio_antes_pt = antes;
                 }
             }
         }
@@ -7215,7 +7628,7 @@ pub fn reconstruir(
             titulo_por_rol: false,
             fin: (0.0, 0.0),
             paso_linea_pt: 0.0,
-            borde_inferior: false,
+            borde_inferior: None,
             linea_exacta_panel: false,
         });
     }
@@ -7563,7 +7976,7 @@ fn normalizar_modo_limpio(
                         titulo_por_rol: false,
                         fin: (0.0, 0.0),
                         paso_linea_pt: 0.0,
-                        borde_inferior: false,
+                        borde_inferior: None,
                         linea_exacta_panel: false,
                     });
                 }
@@ -7751,7 +8164,7 @@ mod pruebas_pagina_capitulo {
             titulo_por_rol: false,
             fin,
             paso_linea_pt: 0.0,
-            borde_inferior: false,
+            borde_inferior: None,
             linea_exacta_panel: false,
         }
     }
@@ -7949,7 +8362,7 @@ mod pruebas_pagina_capitulo {
                 titulo_por_rol: false,
                 fin: (85.0, 12.5),
                 paso_linea_pt: 15.45,
-                borde_inferior: false,
+                borde_inferior: None,
                 linea_exacta_panel: false,
             },
             85.0,
@@ -8063,7 +8476,7 @@ mod pruebas_pagina_capitulo {
                 titulo_por_rol: false,
                 fin: (91.8, 12.5),
                 paso_linea_pt: 14.9,
-                borde_inferior: false,
+                borde_inferior: None,
                 linea_exacta_panel: false,
             },
             76.9,
@@ -9213,6 +9626,8 @@ mod pruebas_marco_imagen {
                 nota_pie: None,
                 campo_formulario: None,
                 lang: None,
+            
+                espaciado_letra_pt: 0.0,
             }]];
             c.es_pie = es_pie;
             c
@@ -9747,7 +10162,7 @@ mod pruebas_marco_imagen {
             titulo_por_rol: false,
             fin: (565.5, 11.0),
             paso_linea_pt: 15.5,
-            borde_inferior: false,
+            borde_inferior: None,
             linea_exacta_panel: false,
         }
     }
@@ -9952,12 +10367,17 @@ mod pruebas_marco_imagen {
 
     #[test]
     fn despues_descuenta_el_antes_del_encabezado_siguiente() {
-        // Párrafo con después 7 seguido de Heading2 (antes de
-        // estilo 10): el después queda en 0 y el hueco lo pone el
-        // antes del encabezado (7 + 10 = 17 era contar dos veces).
+        // (v0.77, R80) Párrafo con después 7 seguido de título
+        // con antes EXPLÍCITO 10: el después queda en 0. El antes
+        // de estilo ya no se descuenta: el escritor emite before
+        // explícito en títulos y no se hereda.
+        let mut titulo = parrafo_estilo(0.0, Estilo::Titulo2);
+        if let Bloque::Parrafo { espacio_antes_pt, .. } = &mut titulo {
+            *espacio_antes_pt = 10.0;
+        }
         let mut bloques = vec![
             (parrafo_estilo(7.0, Estilo::Normal), 100.0),
-            (parrafo_estilo(0.0, Estilo::Titulo2), 200.0),
+            (titulo, 200.0),
         ];
         descontar_antes_siguiente(&mut bloques, false);
         match &bloques[0].0 {
@@ -9973,9 +10393,13 @@ mod pruebas_marco_imagen {
 
     #[test]
     fn despues_descuenta_solo_lo_que_sobra() {
+        let mut titulo = parrafo_estilo(0.0, Estilo::Titulo2);
+        if let Bloque::Parrafo { espacio_antes_pt, .. } = &mut titulo {
+            *espacio_antes_pt = 10.0;
+        }
         let mut bloques = vec![
             (parrafo_estilo(15.0, Estilo::Normal), 100.0),
-            (parrafo_estilo(0.0, Estilo::Titulo2), 200.0),
+            (titulo, 200.0),
         ];
         descontar_antes_siguiente(&mut bloques, false);
         match &bloques[0].0 {
@@ -10283,6 +10707,7 @@ mod pruebas_tarjeta_degradado {
             &mut None,
             true,
             &Config::default(),
+        &[],
         );
         assert_eq!(bloques.len(), 1, "bloques={:?}", bloques);
         match &bloques[0].0 {
@@ -10314,6 +10739,7 @@ mod pruebas_tarjeta_degradado {
             &mut None,
             false,
             &Config::default(),
+        &[],
         );
         match &bloques[0].0 {
             Bloque::Parrafo { sombreado, .. } => {
@@ -10490,6 +10916,7 @@ mod pruebas_tarjeta_degradado {
             &mut None,
             true,
             &Config::default(),
+        &[],
         );
         assert_eq!(bloques.len(), 2, "bloques={:?}", bloques);
         let n_sangria = ajustar_pagina_panel(&mut bloques, &pagina, 1.25, 12.0);
@@ -10600,6 +11027,7 @@ mod pruebas_tarjeta_degradado {
             &mut None,
             true,
             &Config::default(),
+        &[],
         );
         let n_sangria = ajustar_pagina_panel(&mut bloques, &pagina, 1.25, 12.0);
         assert_eq!(n_sangria, 0);
@@ -10644,6 +11072,7 @@ mod pruebas_tarjeta_degradado {
             &mut None,
             true,
             &Config::default(),
+        &[],
         );
         let n_sangria = ajustar_pagina_panel(&mut bloques, &pagina, 1.25, 12.0);
         assert_eq!(n_sangria, 0, "bloques={:?}", bloques);
@@ -10666,6 +11095,7 @@ mod pruebas_tarjeta_degradado {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -10707,7 +11137,7 @@ mod pruebas_tarjeta_degradado {
                 titulo_por_rol: false,
                 fin: (139.4, 3.5),
                 paso_linea_pt: 0.0,
-                borde_inferior: false,
+                borde_inferior: None,
                 linea_exacta_panel: false,
             },
             127.5,
@@ -10802,7 +11232,7 @@ mod pruebas_tarjeta_degradado {
                 titulo_por_rol: false,
                 fin: (94.4, 4.1),
                 paso_linea_pt: 0.0,
-                borde_inferior: false,
+                borde_inferior: None,
                 linea_exacta_panel: false,
             },
             83.3,
@@ -10865,6 +11295,7 @@ mod pruebas_tarjeta_degradado {
             &mut None,
             true,
             &Config::default(),
+        &[],
         );
         assert_eq!(bloques.len(), 1, "bloques={:?}", bloques);
         match &bloques[0].0 {
@@ -10896,6 +11327,7 @@ mod pruebas_tarjeta_degradado {
             &mut None,
             false,
             &Config::default(),
+        &[],
         );
         match &bloques[0].0 {
             Bloque::Parrafo { sombreado, .. } => {
@@ -10946,6 +11378,7 @@ mod pruebas_tarjeta_degradado {
             &mut None,
             true,
             &Config::default(),
+        &[],
         );
         assert_eq!(bloques.len(), 1, "bloques={:?}", bloques);
         match &bloques[0].0 {
@@ -11011,6 +11444,7 @@ mod pruebas_tarjeta_degradado {
             &mut None,
             true,
             &Config::default(),
+        &[],
         );
         assert_eq!(bloques.len(), 1, "bloques={:?}", bloques);
         match &bloques[0].0 {
@@ -11165,6 +11599,7 @@ mod pruebas_borde_titulo {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -11185,7 +11620,7 @@ mod pruebas_borde_titulo {
             titulo_por_rol: false,
             fin,
             paso_linea_pt: 0.0,
-            borde_inferior: false,
+            borde_inferior: None,
             linea_exacta_panel: false,
         }
     }
@@ -11235,7 +11670,7 @@ mod pruebas_borde_titulo {
     }
 
     fn con_borde(b: &Bloque) -> bool {
-        matches!(b, Bloque::Parrafo { borde_inferior: true, .. })
+        matches!(b, Bloque::Parrafo { borde_inferior: Some(_), .. })
     }
 
     #[test]
@@ -11520,6 +11955,7 @@ mod pruebas_w4_duplicado_y_palido {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -11782,6 +12218,7 @@ mod pruebas_unir_figura_pie {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -11821,7 +12258,7 @@ mod pruebas_unir_figura_pie {
                 titulo_por_rol: false,
                 fin: (y, 10.0),
                 paso_linea_pt: 0.0,
-                borde_inferior: false,
+                borde_inferior: None,
                 linea_exacta_panel: false,
             },
             y,
@@ -11945,7 +12382,7 @@ mod pruebas_columnas_n {
         let (bloques, reporte) = reconstruir_pagina(
             &lineas, 612.0, 792.0, &[], &[], &[], &[], &[], (53.0, 51.0, 53.0, 53.0),
             &mut estado, &mut m_inter, &mut m_paso, &mut m_desp, &mut m_desp_lista,
-            &mut primera, false, &config,
+            &mut primera, false, &config, &[],
         );
         assert_eq!(reporte.columnas_texto, 1, "la región debe contarse como columnas");
         // El primer bloque abre la sección a 3 columnas; el último
@@ -12308,7 +12745,7 @@ mod pruebas_columnas_n {
         let (bloques, reporte) = reconstruir_pagina(
             &lineas, 612.0, 792.0, &[], &[], &[], &[], &[], (53.0, 51.0, 53.0, 53.0),
             &mut estado, &mut m_inter, &mut m_paso, &mut m_desp, &mut m_desp_lista,
-            &mut primera, false, &config,
+            &mut primera, false, &config, &[],
         );
         assert_eq!(
             reporte.regiones_degradadas, 0,
@@ -12346,7 +12783,7 @@ mod pruebas_columnas_n {
         let (bloques, reporte) = reconstruir_pagina(
             &lineas, 612.0, 792.0, &[], &[], &[], &[], &[], (53.0, 51.0, 53.0, 53.0),
             &mut estado, &mut m_inter, &mut m_paso, &mut m_desp, &mut m_desp_lista,
-            &mut primera, false, &config,
+            &mut primera, false, &config, &[],
         );
         assert_eq!(reporte.columnas_texto, 1, "la región debe contarse como columnas");
         // (v0.59, R6) El último renglón del cuerpo de arriba
@@ -12486,7 +12923,7 @@ mod pruebas_columnas_n {
         let (bloques, reporte) = reconstruir_pagina(
             &lineas, 612.0, 792.0, &[], &[], &[], &[], &[], (53.0, 51.0, 53.0, 53.0),
             &mut estado, &mut m_inter, &mut m_paso, &mut m_desp, &mut m_desp_lista,
-            &mut primera, false, &config,
+            &mut primera, false, &config, &[],
         );
         assert_eq!(reporte.columnas_texto, 1, "la región debe contarse como columnas");
         assert_eq!(bloques.len(), 5, "abrir, 2 párrafos de cuerpo, cerrar, pie: {:?}", bloques.iter().map(|(b, _)| b).collect::<Vec<_>>());
@@ -12600,7 +13037,7 @@ mod pruebas_columnas_n {
         let (bloques, _reporte) = reconstruir_pagina(
             &lineas, 612.0, 792.0, &[], &[], &[], &[], &[], (53.0, 51.0, 53.0, 53.0),
             &mut estado, &mut m_inter, &mut m_paso, &mut m_desp, &mut m_desp_lista,
-            &mut primera, false, &config,
+            &mut primera, false, &config, &[],
         );
         assert!(
             !bloques.iter().any(|(b, _)| matches!(
@@ -12788,6 +13225,7 @@ mod pruebas_unir_pie_partido {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -12809,7 +13247,7 @@ mod pruebas_unir_pie_partido {
                 titulo_por_rol: false,
                 fin: (y, 7.2),
                 paso_linea_pt: 0.0,
-                borde_inferior: false,
+                borde_inferior: None,
                 linea_exacta_panel: false,
             },
             y,
@@ -13038,7 +13476,7 @@ mod pruebas_columnas_flujo {
         let (bloques, _) = reconstruir_pagina(
             &lineas, 612.0, 792.0, &[], &[], &[], &[], &[], (53.0, 51.0, 53.0, 53.0),
             &mut estado, &mut m_inter, &mut m_paso, &mut m_desp, &mut m_desp_lista,
-            &mut primera, false, &config,
+            &mut primera, false, &config, &[],
         );
         let hay_tres = bloques.iter().any(|(b, _)| {
             matches!(b, Bloque::CambioColumnas { num: 3, .. })
@@ -13511,6 +13949,7 @@ mod pruebas_pie_columna {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -13533,7 +13972,7 @@ mod pruebas_pie_columna {
             titulo_por_rol: false,
             fin: (0.0, 0.0),
             paso_linea_pt: 0.0,
-            borde_inferior: false,
+            borde_inferior: None,
             linea_exacta_panel: false,
         }
     }
@@ -13704,6 +14143,7 @@ mod pruebas_anclas {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -13881,7 +14321,7 @@ mod pruebas_anclas {
                 titulo_por_rol: false,
                 fin: (fin_y, tam),
                 paso_linea_pt: paso,
-                borde_inferior: false,
+                borde_inferior: None,
                 linea_exacta_panel: false,
             },
             y,
@@ -14467,7 +14907,7 @@ mod pruebas_anclas {
                 titulo_por_rol: false,
                 fin: (fin_y, 7.2),
                 paso_linea_pt: 10.0,
-                borde_inferior: false,
+                borde_inferior: None,
                 linea_exacta_panel: false,
             },
             y,
@@ -15641,6 +16081,7 @@ mod pruebas_region_wd {
             &mut None,
             false,
             &Config::default(),
+        &[],
         );
         bloques
     }

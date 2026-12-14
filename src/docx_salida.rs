@@ -225,14 +225,26 @@ fn twips(puntos: f32) -> i32 {
 /// abajo y el panel se derramaba a otra página (Cosmos p2 en blanco:
 /// el código de barras caía a la página 2). Con márgenes normales
 /// (≥36 pt) el 720 no cambia.
-fn xml_pg_mar(margenes: (f32, f32, f32, f32)) -> String {
+fn xml_pg_mar(margenes: (f32, f32, f32, f32), header_solo_fondo: bool) -> String {
     let (arriba, derecha, abajo, izquierda) = margenes;
     let (arriba, derecha, abajo, izquierda) = if margenes == (0.0, 0.0, 0.0, 0.0) {
         (72.0, 72.0, 72.0, 72.0)
     } else {
         (arriba, derecha, abajo, izquierda)
     };
-    let header = twips(arriba).min(720);
+    // (v0.77, R80) Header solo con fondo anclado: su párrafo
+    // portador mide 1 pt (xml_header) y la distancia se pone 1 pt
+    // por encima del margen superior, para que el portador no
+    // empuje el cuerpo (con header=top el cuerpo empezaba 1 pt
+    // tarde; con el portador sin pPr heredaba ~19 pt y empujaba
+    // cabecera y título 18/27 pt en el árbol). Con texto repetido
+    // en el header la distancia manda sobre su posición y no se
+    // toca.
+    let header = if header_solo_fondo {
+        twips((arriba - 1.0).max(0.0))
+    } else {
+        twips(arriba).min(720)
+    };
     let footer = twips(abajo).min(720);
     format!(
         "<w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:header=\"{}\" w:footer=\"{}\" w:gutter=\"0\"/>",
@@ -1278,7 +1290,7 @@ fn xml_texto_dentro(parrafos: &[ParrafoTexto], ctx: &Ctx) -> String {
             false,
             &[],
             &[],
-            false,
+            None,
             true,
         ));
     }
@@ -1635,6 +1647,157 @@ fn contorno_anillo(
     Some((pts, medio))
 }
 
+/// (v0.77, R84) Punteada hecha de rectángulos pequeños: qué pasa
+/// — una divisoria punteada o el borde punteado de un recuadro
+/// llegan como decenas de rectángulos rellenos agrupados en una
+/// forma libre; por qué importa — emitida como custGeom de
+/// muchos subcaminos no se veía en el render (medido: 0 píxeles
+/// en WordCraft y LibreOffice), mientras que como línea/rect
+/// con prstDash se ve y sigue editable. Reconoce: fila o
+/// columna de rectángulos alineados con huecos regulares, o
+/// perímetro de un recuadro. Devuelve (es_rect, trazo, hueco,
+/// grosor) medidos de los rectángulos.
+fn punteada_de_rectangulos(
+    polilineas: &[Vec<(f32, f32)>],
+    ancho: f32,
+    alto: f32,
+) -> Option<(bool, f32, f32, f32)> {
+    if polilineas.len() < 8 {
+        return None;
+    }
+    let mut rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for p in polilineas {
+        if p.len() < 4 || p.len() > 6 {
+            return None;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) =
+            (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for q in p {
+            x0 = x0.min(q.0);
+            y0 = y0.min(q.1);
+            x1 = x1.max(q.0);
+            y1 = y1.max(q.1);
+        }
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w <= 0.0 || h <= 0.0 || w > 14.0 || h > 14.0 || (w > 4.5 && h > 4.5) {
+            return None;
+        }
+        rects.push((x0, y0, w, h));
+    }
+    let mediana = |mut v: Vec<f32>| -> f32 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v[v.len() / 2]
+    };
+    // Fila horizontal.
+    if alto <= 4.5 && ancho >= 40.0 {
+        let mut r = rects.clone();
+        r.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        if r.iter().all(|q| (q.1 - r[0].1).abs() <= 0.6 && (q.3 - alto).abs() <= 0.6) {
+            let huecos: Vec<f32> = r
+                .windows(2)
+                .map(|w| w[1].0 - (w[0].0 + w[0].2))
+                .filter(|h| *h > 0.0)
+                .collect();
+            if huecos.len() >= 7 {
+                return Some((
+                    false,
+                    mediana(r.iter().map(|q| q.2).collect()),
+                    mediana(huecos),
+                    alto,
+                ));
+            }
+        }
+    }
+    // Columna vertical.
+    if ancho <= 4.5 && alto >= 40.0 {
+        let mut r = rects.clone();
+        r.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        if r.iter().all(|q| (q.0 - r[0].0).abs() <= 0.6 && (q.2 - ancho).abs() <= 0.6) {
+            let huecos: Vec<f32> = r
+                .windows(2)
+                .map(|w| w[1].1 - (w[0].1 + w[0].3))
+                .filter(|h| *h > 0.0)
+                .collect();
+            if huecos.len() >= 7 {
+                return Some((
+                    false,
+                    mediana(r.iter().map(|q| q.3).collect()),
+                    mediana(huecos),
+                    ancho,
+                ));
+            }
+        }
+    }
+    // Perímetro de un recuadro.
+    if ancho >= 40.0 && alto >= 40.0 {
+        let mut lados = [0usize; 4];
+        for q in &rects {
+            let (cx, cy) = (q.0 + q.2 / 2.0, q.1 + q.3 / 2.0);
+            if cy <= 4.5 {
+                lados[0] += 1;
+            } else if cy >= alto - 4.5 {
+                lados[1] += 1;
+            } else if cx <= 4.5 {
+                lados[2] += 1;
+            } else if cx >= ancho - 4.5 {
+                lados[3] += 1;
+            } else {
+                return None;
+            }
+        }
+        if lados.iter().filter(|n| **n >= 3).count() >= 3 {
+            let trazo = mediana(rects.iter().map(|q| q.2.max(q.3)).collect());
+            let grosor = mediana(rects.iter().map(|q| q.2.min(q.3)).collect());
+            let mut arriba: Vec<(f32, f32, f32, f32)> = rects
+                .iter()
+                .copied()
+                .filter(|q| q.1 + q.3 / 2.0 <= 4.5)
+                .collect();
+            arriba.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let huecos: Vec<f32> = arriba
+                .windows(2)
+                .map(|w| w[1].0 - (w[0].0 + w[0].2))
+                .filter(|h| *h > 0.0)
+                .collect();
+            let hueco = if huecos.is_empty() { trazo } else { mediana(huecos) };
+            return Some((true, trazo, hueco, grosor));
+        }
+    }
+    None
+}
+
+/// (v0.77, R84) Emite la punteada reconocida como forma preset
+/// con trazo punteado verdadero (ver punteada_de_rectangulos).
+#[allow(clippy::too_many_arguments)]
+fn xml_forma_grafico_punteada(
+    prst: &str,
+    ext_ancho_pt: f32,
+    ext_alto_pt: f32,
+    grosor_pt: f32,
+    color: (u8, u8, u8),
+    punteado: (f32, f32),
+    id_dibujo: u32,
+    de_racimo: bool,
+) -> String {
+    let (trazo, hueco) = punteado;
+    let dash = if trazo <= hueco && trazo <= 2.0 * grosor_pt.max(0.25) {
+        "sysDot"
+    } else if trazo >= 3.0 * hueco.max(0.1) {
+        "lgDash"
+    } else {
+        "dash"
+    };
+    format!(
+        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="{nombre} {id}"/><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="{prst}"><a:avLst/></a:prstGeom><a:noFill/><a:ln w="{w}"><a:solidFill><a:srgbClr val="{color:02X}"/></a:solidFill><a:prstDash val="{dash}"/></a:ln></wps:spPr><wps:style><a:lnRef idx="0"><a:schemeClr val="tx1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></wps:style><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>"##,
+        id = id_dibujo,
+        nombre = if de_racimo { "Racimo" } else { "Forma" },
+        cx = emu(ext_ancho_pt.max(grosor_pt)).max(1),
+        cy = emu(ext_alto_pt.max(grosor_pt)).max(1),
+        w = emu(grosor_pt).max(1),
+        color = ((color.0 as u32) << 16) | ((color.1 as u32) << 8) | color.2 as u32,
+    )
+}
+
 fn xml_forma_grafico(
     forma: crate::pdf_entrada::FormaNativa,
     ext_ancho_pt: f32,
@@ -1791,6 +1954,25 @@ fn xml_forma_grafico(
         FormaNativa::Libre => {
             let ancho = caja_ancho_pt.max(0.01);
             let alto = caja_alto_pt.max(0.01);
+            // (v0.77, R84) Punteada de rectángulos pequeños sin
+            // trazo propio: línea o rect con prstDash verdadero.
+            if !con_trazo && color_relleno.is_some() && contenido.is_empty() {
+                if let Some((es_rect, trazo, hueco, grosor)) =
+                    punteada_de_rectangulos(polilineas, ancho, alto)
+                {
+                    let prst = if es_rect { "rect" } else { "line" };
+                    return xml_forma_grafico_punteada(
+                        prst,
+                        ext_ancho_pt,
+                        ext_alto_pt,
+                        grosor,
+                        color_relleno.unwrap(),
+                        (trazo, hueco),
+                        id_dibujo,
+                        de_racimo,
+                    );
+                }
+            }
             // (v0.73, R59) Pastilla: un solo contorno cerrado que
             // es un rectángulo redondeado sale como 4 lados + 4
             // arcos, no como polígono de cientos de puntos.
@@ -2332,6 +2514,15 @@ fn xml_corrida(c: &Corrida, idioma_doc: &str, ctx: &Ctx, tamano_estilo_pt: f32) 
         if let Some((r, g, b)) = c.color {
             s.push_str(&format!("<w:color w:val=\"{:02X}{:02X}{:02X}\"/>", r, g, b));
         }
+        // (v0.77, R83) Espaciado entre letras medido: w:spacing en
+        // vigésimas de punto, en su sitio de CT_RPr (tras color,
+        // antes de sz).
+        if c.espaciado_letra_pt > 0.05 && !ctx.limpio {
+            s.push_str(&format!(
+                "<w:spacing w:val=\"{}\"/>",
+                (c.espaciado_letra_pt * 20.0).round() as i32
+            ));
+        }
         // Tamaño de la corrida, en medios puntos. En modo limpio se
         // omite cuando está a ±0.5 pt del tamaño del estilo del
         // párrafo: la corrida hereda ese tamaño y el usuario puede
@@ -2470,8 +2661,12 @@ fn xml_corridas_parrafo(corridas: &[Corrida], ctx: &Ctx, tamano_estilo_pt: f32) 
 /// Un párrafo con sus corridas y un estilo opcional.
 /// Gráfico DrawingML de un cuadro de texto (v0.11): un
 /// WordProcessingShape rectángulo con w:txbxContent dentro, con su
-/// borde y su relleno. Lleva <wps:bodyPr/> (Word lo exige: sin él
-/// rechaza el archivo, como pasó con las formas de la v0.10).
+/// borde y su relleno. Lleva wps:bodyPr (Word lo exige: sin él
+/// rechaza el archivo, como pasó con las formas de la v0.10) con
+/// márgenes internos cero (v0.77, R81): la caja del cuadro ya es
+/// la medida del texto en el PDF; los insets por defecto de Word
+/// (7,2/3,6 pt) desplazaban el rótulo y en cuadros estrechos lo
+/// partían o lo hacían desaparecer.
 /// ¿Es este cuadro negro un fondo mal leído? (v0.61, R14) true si
 /// lleva texto oscuro no vacío y ningún renglón claro: el negro es
 /// el color por defecto del PDF (el intérprete lo registra cuando el
@@ -2570,7 +2765,7 @@ fn xml_cuadro_texto_grafico(
                 false,
                 &[],
                 &[],
-                false,
+                None,
                 true,
             ));
         }
@@ -2584,7 +2779,7 @@ fn xml_cuadro_texto_grafico(
         String::new()
     };
     format!(
-        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Cuadro de texto {id}"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm{rot}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{relleno}{linea}</wps:spPr><wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>"##,
+        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Cuadro de texto {id}"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm{rot}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{relleno}{linea}</wps:spPr><wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx><wps:bodyPr lIns="0" rIns="0" tIns="0" bIns="0"/></wps:wsp></a:graphicData></a:graphic>"##,
         id = id_dibujo,
         rot = rot_xml,
         cx = cx,
@@ -2722,7 +2917,7 @@ fn xml_parrafo(
     marcadores: &[(u32, String)],
     // Borde inferior (v0.37): true si el PDF trae una regla larga
     // justo debajo de este título (w:pBdr).
-    borde_inferior: bool,
+    borde_inferior: Option<((u8, u8, u8), f32)>,
     // (v0.76, R74) Párrafo dentro de una forma/cuadro (txbxContent):
     // espaciado cero explícito, sin heredar el after=120 del estilo
     // Normal que descentraba el nombre en su cápsula.
@@ -2790,11 +2985,16 @@ fn xml_parrafo(
         );
     }
     // (v0.37) Borde inferior del título (regla larga del PDF justo
-    // debajo): línea sencilla de 0,75 pt.
-    if borde_inferior {
+    // debajo). (v0.77, R83) Con el color y el grosor medidos de
+    // la línea dibujada: w:sz en octavos de punto.
+    if let Some(((r, g, b), grosor)) = borde_inferior {
+        let sz = (grosor.clamp(0.25, 6.0) * 8.0).round() as i32;
         ppr = ppr.con(
             "w:pBdr",
-            "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"1\" w:color=\"auto\"/></w:pBdr>",
+            format!(
+                "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"{}\" w:space=\"1\" w:color=\"{:02X}{:02X}{:02X}\"/></w:pBdr>",
+                sz, r, g, b
+            ),
         );
     }
     // Sombreado por degradado (v0.6): el fondo del párrafo, aproximado
@@ -2931,22 +3131,19 @@ fn xml_parrafo(
                 // siempre como 0: anula el antes del estilo (Normal no
                 // trae, pero el título sí: 12 pt en Heading1) y la
                 // recurrencia ya cuenta el hueco completo.
-                if antes_pt > 0.0 || linea_exacta_panel {
-                    let antes = if linea_exacta_panel {
-                        0
-                    } else {
-                        (antes_pt * 20.0).round() as i32
-                    };
-                    spacing_xml = Some(format!(
-                        "<w:spacing w:before=\"{}\" w:after=\"{}\" w:line=\"{}\" w:lineRule=\"{}\"/>",
-                        antes, despues, linea, regla
-                    ));
+                // (v0.77, R80) Antes explícito siempre (0 si no se
+                // midió): ningún párrafo de flujo hereda el antes
+                // de su estilo (Heading1 12 pt, Heading2 10 pt),
+                // que no es un hueco medido del PDF.
+                let antes = if linea_exacta_panel {
+                    0
                 } else {
-                    spacing_xml = Some(format!(
-                        "<w:spacing w:after=\"{}\" w:line=\"{}\" w:lineRule=\"{}\"/>",
-                        despues, linea, regla
-                    ));
-                }
+                    (antes_pt.max(0.0) * 20.0).round() as i32
+                };
+                spacing_xml = Some(format!(
+                    "<w:spacing w:before=\"{}\" w:after=\"{}\" w:line=\"{}\" w:lineRule=\"{}\"/>",
+                    antes, despues, linea, regla
+                ));
             } else if despues_parrafo_pt >= 0.0 {
                 // Sin paso de cuerpo medido (p. ej. documento con un
                 // solo párrafo por bloque): interlineado sencillo del
@@ -2956,18 +3153,11 @@ fn xml_parrafo(
                 // El antes medido (párrafo tras una tabla) también se
                 // escribe aquí, en el mismo elemento spacing.
                 let despues = (despues_parrafo_pt * 20.0).round() as i32;
-                if antes_pt > 0.0 {
-                    let antes = (antes_pt * 20.0).round() as i32;
-                    spacing_xml = Some(format!(
-                        "<w:spacing w:before=\"{}\" w:after=\"{}\" w:line=\"240\" w:lineRule=\"auto\"/>",
-                        antes, despues
-                    ));
-                } else {
-                    spacing_xml = Some(format!(
-                        "<w:spacing w:after=\"{}\" w:line=\"240\" w:lineRule=\"auto\"/>",
-                        despues
-                    ));
-                }
+                let antes = (antes_pt.max(0.0) * 20.0).round() as i32;
+                spacing_xml = Some(format!(
+                    "<w:spacing w:before=\"{}\" w:after=\"{}\" w:line=\"240\" w:lineRule=\"auto\"/>",
+                    antes, despues
+                ));
             } else if antes_pt > 0.0 {
                 // Solo antes medido (sin después): se escribe solo.
                 let antes = (antes_pt * 20.0).round() as i32;
@@ -2981,23 +3171,51 @@ fn xml_parrafo(
             // recurrencia: se escribe la línea exacta y w:before="0"
             // para anular el antes del estilo (12 pt en Heading1),
             // que rompería la recurrencia.
+            // (v0.77, R80) Antes/después explícitos siempre: el
+            // antes del estilo de título (12/10/8 pt) no es un
+            // hueco medido y desplazaba cada título de diagrama
+            // 12 pt (la etiqueta de la pág. 8, clasificada
+            // Heading2, 10 pt más). El hueco real ya va en el
+            // después medido del párrafo anterior o en el antes
+            // medido de este; sin medir, 0.
             let mut partes: Vec<String> = Vec::new();
             if linea_exacta_panel {
                 partes.push("w:before=\"0\"".to_string());
-            } else if antes_pt > 0.0 {
-                partes.push(format!("w:before=\"{}\"", (antes_pt * 20.0).round() as i32));
-            }
-            if despues_parrafo_pt >= 0.0 {
+            } else {
                 partes.push(format!(
-                    "w:after=\"{}\"",
-                    (despues_parrafo_pt * 20.0).round() as i32
+                    "w:before=\"{}\"",
+                    (antes_pt.max(0.0) * 20.0).round() as i32
                 ));
             }
+            partes.push(format!(
+                "w:after=\"{}\"",
+                (despues_parrafo_pt.max(0.0) * 20.0).round() as i32
+            ));
             if linea_exacta_panel && paso_linea_pt > 0.0 {
                 partes.push(format!(
                     "w:line=\"{}\" w:lineRule=\"exact\"",
                     (paso_linea_pt * 20.0).round() as i32
                 ));
+            } else if borde_inferior.is_some() {
+                // (v0.77, R80) Título de lámina con línea dibujada
+                // bajo él, de una línea en el PDF (sin
+                // paso medido entre baselines): caja de línea
+                // exacta de 1,08× su tamaño. Con sencillo de Word
+                // la caja crece ~1,2× y el glifo cae ~3 pt bajo
+                // su sitio medido (título de lámina dy +3,3 en
+                // WordCraft; con 1,08×, en sitio en ambos
+                // renderizadores). Un título de varias líneas
+                // trae paso medido y no pasa por aquí.
+                let tam_max = corridas
+                    .iter()
+                    .map(|c| c.tamano)
+                    .fold(0.0f32, f32::max);
+                if tam_max > 0.0 {
+                    partes.push(format!(
+                        "w:line=\"{}\" w:lineRule=\"exact\"",
+                        (1.08 * tam_max * 20.0).round() as i32
+                    ));
+                }
             }
             if !partes.is_empty() {
                 spacing_xml = Some(format!("<w:spacing {}/>", partes.join(" ")));
@@ -4023,14 +4241,23 @@ fn xml_numbering(ctx: &Ctx) -> String {
         // el startOverride: el formato del número vive en el
         // abstractNum del título (v0.37, ver arriba) y un nivel
         // completo en el override lo taparía para LibreOffice.
-        let overrides: Vec<(u32, u32)> = inicios
+        // (v0.77, R85) El startOverride va SIEMPRE con el inicio
+        // medido, incluido el 1: sin él, un numId nuevo que
+        // comparte abstractNum continúa la numeración del anterior
+        // en el render (demo: la segunda lista salía 5-6-7 en vez
+        // de reiniciar 1-2-3; con startOverride=1 reinicia,
+        // medido en WordCraft). None en el nivel 0 = empieza en 1.
+        let mut overrides: Vec<(u32, u32)> = inicios
             .iter()
             .enumerate()
             .filter_map(|(n, v)| match v {
-                Some(v) if *v != 1 && *num_id != 1 => Some((n as u32, *v)),
+                Some(v) if *num_id != 1 => Some((n as u32, *v)),
                 _ => None,
             })
             .collect();
+        if *num_id != 1 && !overrides.iter().any(|(n, _)| *n == 0) {
+            overrides.insert(0, (0, 1));
+        }
         if !overrides.is_empty() {
             let mut inner = String::new();
             for (ilvl, v) in &overrides {
@@ -4103,7 +4330,12 @@ fn xml_header(fondos: &[&Fondo], texto: &str) -> String {
     );
     s.push_str(texto);
     if !fondos.is_empty() {
-        s.push_str("<w:p>");
+        // (v0.77, R80) Portador mínimo de 1 pt: sin pPr heredaba el
+        // after=120 del Normal y una línea de ~13 pt; como la
+        // distancia del header igualaba el margen superior, ese
+        // párrafo empujaba todo el cuerpo ~19 pt hacia abajo
+        // (cabecera +18 pt, título +27 pt con el antes del estilo).
+        s.push_str("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/><w:rPr><w:sz w:val=\"2\"/></w:rPr></w:pPr>");
         let mut id_dibujo = 1u32;
         for (i, fondo) in fondos.iter().enumerate() {
             let rel = format!("rId{}", i + 1);
@@ -4153,7 +4385,7 @@ fn xml_header_rels(fondos: &[&Fondo], doc: &DocumentoSalida) -> String {
 fn xml_header_vacio() -> String {
     String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:hdr>"#,
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p></w:hdr>"#,
     )
 }
 
@@ -4271,7 +4503,10 @@ fn espaciado_repetido(tamano_max_pt: f32) -> String {
             linea.max(24)
         )
     } else {
-        "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>".to_string()
+        // (v0.77, R80) Párrafo vacío de header/footer de primera
+        // página: 1 pt exacto, no una línea sencilla que recorta
+        // el cuerpo.
+        "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>".to_string()
     }
 }
 
@@ -4571,7 +4806,7 @@ fn sect_columnas(
     sect.push_str(&ref_footer_primera(ctx, primera));
     sect.push_str("<w:type w:val=\"continuous\"/>");
     sect.push_str(&xml_pg_sz(ancho_pt, alto_pt));
-    sect.push_str(&xml_pg_mar(margenes));
+    sect.push_str(&xml_pg_mar(margenes, ctx.hay_fondo && !ctx.hay_encabezado_texto));
     // (v0.42) El pgNumType va aquí (antes de cols, su sitio en el
     // esquema): sin él las secciones de columnas — casi todo el
     // cuerpo — nunca renumeraban, ni por /PageLabels ni por folios.
@@ -4986,6 +5221,13 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
         tam_actual = (612.0, 792.0);
     }
     let mut ultimo_cierre = s.len();
+    // (v0.78, R94) ¿El último cierre fue de columnas? Si el
+    // documento termina justo tras cerrar una región multicolumna,
+    // la sección final vacía debe ser continua: con el nextPage por
+    // defecto los renderizadores no equilibran las columnas (el
+    // texto llena la primera columna a toda la página y derrama a
+    // una página extra casi en blanco).
+    let mut cierre_columnas_final = false;
     while let Some(bloque) = bloques.next() {
         let inicio_bloque = s.len();
         // (v0.39, ítem 4) Racha de dibujos anclados: varios bloques
@@ -5910,6 +6152,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 // (v0.45, WC).
                 sect.push_str(&xml_pg_mar(
                     margenes.unwrap_or_else(|| margenes_seccion(doc, seccion)),
+                    ctx.hay_fondo && !ctx.hay_encabezado_texto,
                 ));
                 // (v0.42) El pgNumType de esta sección es, en general,
                 // el del folio medido o el desfase modal. Pero el
@@ -5962,6 +6205,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 // (v0.36) La sección que empieza aquí está vacía:
                 // un CambioColumnas inmediato no debe cerrarla.
                 ultimo_cierre = s.len();
+                cierre_columnas_final = false;
             }
             Bloque::CambioColumnas {
                 num,
@@ -6026,6 +6270,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 espacio_actual = *espacio_pt;
                 tam_actual = (*ancho_pt, *alto_pt);
                 ultimo_cierre = s.len();
+                cierre_columnas_final = true;
             }
         }
         span_anterior = Some((inicio_bloque, s.len()));
@@ -6045,6 +6290,9 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
     } else {
         (612.0, 792.0)
     };
+    // (v0.78, R94) Se captura antes de escribir el sectPr final:
+    // después s ya creció y la comparación no valdría.
+    let final_continua = cierre_columnas_final && s.len() == ultimo_cierre;
     s.push_str("<w:sectPr>");
     if let Some(r) = ctx.rel_headers.get(seccion) {
         s.push_str(&format!(
@@ -6055,6 +6303,12 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
     s.push_str(&ref_header_primera(ctx, primera_sectpr));
     s.push_str(&xml_footer_refs(ctx));
     s.push_str(&ref_footer_primera(ctx, primera_sectpr));
+    // (v0.78, R94) Ver cierre_columnas_final: sin contenido tras el
+    // cierre de columnas, la sección final es continua para que las
+    // columnas se equilibren en la última página.
+    if final_continua {
+        s.push_str("<w:type w:val=\"continuous\"/>");
+    }
     s.push_str(&xml_pg_sz(ancho_fin, alto_fin));
     // (v0.33) Si la última sección es de paneles impuestos, sus
     // márgenes mínimos; si no, los globales del documento con el
@@ -6062,6 +6316,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
     s.push_str(&xml_pg_mar(
         doc.margenes_ultima_seccion
             .unwrap_or_else(|| margenes_seccion(doc, seccion)),
+        ctx.hay_fondo && !ctx.hay_encabezado_texto,
     ));
     s.push_str(&xml_pg_num_type(
         &doc.etiquetas_pagina,
@@ -6534,6 +6789,7 @@ mod pruebas {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -6802,7 +7058,7 @@ mod pruebas {
                 titulo_por_rol: false,
                 fin: (0.0, 0.0),
                 paso_linea_pt: 0.0,
-                borde_inferior: false,
+                borde_inferior: None,
                 linea_exacta_panel: false,
             }
         }
@@ -7196,6 +7452,35 @@ mod pruebas {
     }
 
     #[test]
+    fn r84_punteada_de_rectangulos_fila_y_perimetro() {
+        use super::punteada_de_rectangulos;
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+        };
+        // Fila: 20 rectángulos 3×1,5 con hueco 4.
+        let fila: Vec<_> = (0..20).map(|i| rect(i as f32 * 7.0, 0.0, 3.0, 1.5)).collect();
+        let (es_rect, trazo, hueco, grosor) =
+            punteada_de_rectangulos(&fila, 140.0, 1.5).expect("fila punteada");
+        assert!(!es_rect && (trazo - 3.0).abs() < 0.01 && (hueco - 4.0).abs() < 0.01 && (grosor - 1.5).abs() < 0.01);
+        // Perímetro de recuadro 100×60.
+        let mut per = Vec::new();
+        for i in 0..12 {
+            per.push(rect(i as f32 * 8.0, 0.0, 4.0, 2.0));
+            per.push(rect(i as f32 * 8.0, 58.0, 4.0, 2.0));
+        }
+        for i in 1..7 {
+            per.push(rect(0.0, i as f32 * 8.0, 2.0, 4.0));
+            per.push(rect(98.0, i as f32 * 8.0, 2.0, 4.0));
+        }
+        let (es_rect, ..) = punteada_de_rectangulos(&per, 100.0, 60.0).expect("perímetro");
+        assert!(es_rect);
+        // Pocos rectángulos o grandes: no es punteada.
+        assert!(punteada_de_rectangulos(&fila[..5], 35.0, 1.5).is_none());
+        let grandes: Vec<_> = (0..10).map(|i| rect(i as f32 * 20.0, 0.0, 15.0, 15.0)).collect();
+        assert!(punteada_de_rectangulos(&grandes, 200.0, 15.0).is_none());
+    }
+
+    #[test]
     fn espaciado_repetido_sin_herencia_del_normal() {
         // (v0.56) El pie de primaria (5 pt) lleva línea exacta de
         // 6 pt (120 twips) y antes/después 0: sin el espaciado
@@ -7209,9 +7494,11 @@ mod pruebas {
         assert!(e.contains("w:lineRule=\"exact\""), "{e}");
         let e11 = espaciado_repetido(11.0);
         assert!(e11.contains("w:line=\"264\""), "{e11}");
+        // (v0.77, R80) Sin tamaño: portador mínimo de 1 pt, no
+        // hereda la línea del Normal ni empuja el cuerpo.
         let e0 = espaciado_repetido(0.0);
-        assert!(e0.contains("w:line=\"240\""), "{e0}");
-        assert!(e0.contains("w:lineRule=\"auto\""), "{e0}");
+        assert!(e0.contains("w:line=\"20\""), "{e0}");
+        assert!(e0.contains("w:lineRule=\"exact\""), "{e0}");
         assert!(e0.contains("w:after=\"0\""), "{e0}");
     }
 
@@ -7329,7 +7616,7 @@ mod pruebas_portadores {
             titulo_por_rol: false,
             fin: (0.0, 0.0),
             paso_linea_pt: 0.0,
-            borde_inferior: false,
+            borde_inferior: None,
             linea_exacta_panel: false,
         }
     }
@@ -7543,6 +7830,8 @@ mod pruebas_portadores {
                 nota_pie: None,
                 campo_formulario: None,
                 lang: None,
+            
+                espaciado_letra_pt: 0.0,
             }];
         }
         p
@@ -7768,6 +8057,8 @@ mod pruebas_portadores {
                 nota_pie: None,
                 campo_formulario: None,
                 lang: None,
+            
+                espaciado_letra_pt: 0.0,
             }],
             estilo: Estilo::Titulo1,
             lista: Some(crate::documento_logico::Lista {
@@ -7787,7 +8078,7 @@ mod pruebas_portadores {
             titulo_por_rol: false,
             fin: (0.0, 0.0),
             paso_linea_pt: 12.0,
-            borde_inferior: true,
+            borde_inferior: Some(((0, 0, 0), 0.75)),
             linea_exacta_panel: false,
         }
     }
@@ -7868,6 +8159,8 @@ mod pruebas_portadores {
                 nota_pie: None,
                 campo_formulario: None,
                 lang: None,
+            
+                espaciado_letra_pt: 0.0,
             }],
             estilo,
             lista: None,
@@ -7883,7 +8176,7 @@ mod pruebas_portadores {
             titulo_por_rol: false,
             fin: (0.0, 0.0),
             paso_linea_pt: paso,
-            borde_inferior: false,
+            borde_inferior: None,
             linea_exacta_panel: marca,
         }
     }
@@ -7917,8 +8210,10 @@ mod pruebas_portadores {
             "título con marca lleva línea exacta: {}",
             xml
         );
+        // (v0.77, R80) El título sin marca lleva before/after
+        // explícitos (no hereda el antes del estilo) y sin línea.
         assert!(
-            xml.contains("<w:spacing w:after=\"0\"/>"),
+            xml.contains("<w:spacing w:before=\"0\" w:after=\"0\"/>"),
             "título sin marca no lleva línea: {}",
             xml
         );

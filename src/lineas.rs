@@ -52,6 +52,11 @@ pub struct Corrida {
     /// ya normalizado para Word. None = el del documento. El escritor
     /// pone w:lang solo cuando difiere del idioma del documento.
     pub lang: Option<String>,
+    /// Espaciado entre letras medido (v0.77, R83): hueco uniforme
+    /// extra entre caracteres de la corrida, en pt (operador Tc o
+    /// tracking tipográfico de una etiqueta). 0 = normal. El
+    /// escritor lo emite como w:spacing en el rPr.
+    pub espaciado_letra_pt: f32,
 }
 
 /// Una línea de texto: fragmentos ordenados por x, misma línea base.
@@ -149,12 +154,80 @@ pub(crate) fn colapsar_espacios(texto: &str) -> String {
     salida
 }
 
+/// Tracking medido por fragmento (v0.77, R83): una racha de
+/// fragmentos de un carácter, mismo formato, con huecos uniformes
+/// entre ellos (mediana 0,08–0,35× el tamaño, dispersión baja,
+/// ≥4 huecos) es texto con espaciado entre letras — la etiqueta
+/// de lámina «ABRAHÁN» caía 10 pt corta porque el tracking se
+/// perdía. Devuelve el espaciado extra por fragmento (0 si no).
+/// Guardas: prosa justificada no trae fragmentos de un carácter
+/// con huecos uniformes; un hueco de TJ entre trozos de palabra
+/// es de décimas, bajo el mínimo.
+pub(crate) fn tracking_fragmentos(fragmentos: &[Fragmento]) -> Vec<f32> {
+    let mut out = vec![0.0f32; fragmentos.len()];
+    let mut i = 0;
+    while i < fragmentos.len() {
+        let f = &fragmentos[i];
+        let es_letra = f.texto.chars().count() == 1 && !f.texto.trim().is_empty();
+        if !es_letra {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < fragmentos.len() {
+            let g = &fragmentos[j];
+            if g.texto.chars().count() != 1
+                || g.texto.trim().is_empty()
+                || (g.tamano - f.tamano).abs() > 0.5
+                || g.fuente != f.fuente
+                || g.negrita != f.negrita
+                || g.color != f.color
+            {
+                break;
+            }
+            j += 1;
+        }
+        // Segmentos por hueco de palabra: la etiqueta «3 · JUDÁ»
+        // puede ser una racha con huecos de espacio antes de la
+        // palabra con tracking; cada segmento se mide aparte.
+        let mut seg_ini = i;
+        for k in i + 1..=j {
+            let corte = k == j
+                || hueco_entre(&fragmentos[k - 1], &fragmentos[k]) > 0.4 * f.tamano;
+            if !corte {
+                continue;
+            }
+            if k - seg_ini >= 4 {
+                let mut huecos: Vec<f32> = (seg_ini + 1..k)
+                    .map(|m| hueco_entre(&fragmentos[m - 1], &fragmentos[m]))
+                    .collect();
+                huecos
+                    .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let mediana = huecos[huecos.len() / 2];
+                let dispersion = huecos[huecos.len() - 1] - huecos[0];
+                if mediana >= 0.08 * f.tamano
+                    && mediana <= 0.35 * f.tamano
+                    && dispersion <= 0.35 * mediana + 0.2
+                {
+                    for v in out.iter_mut().take(k).skip(seg_ini) {
+                        *v = mediana;
+                    }
+                }
+            }
+            seg_ini = k;
+        }
+        i = j.max(i + 1);
+    }
+    out
+}
+
 impl Linea {
     /// Texto completo de la línea (fragmentos unidos con espacios por huecos).
     pub(crate) fn corridas(&self, config: &Config) -> Vec<Corrida> {
         // (v0.52, W1) El tracking de la línea se resta del hueco
         // antes de decidir si es un espacio (ver seguimiento_linea).
         let seguimiento = seguimiento_linea(&self.fragmentos);
+        let tracking = tracking_fragmentos(&self.fragmentos);
         let mut corridas: Vec<Corrida> = Vec::new();
         for (k, frag) in self.fragmentos.iter().enumerate() {
             // Referencia a nota al pie: no emite texto, solo el marcador.
@@ -175,6 +248,8 @@ impl Linea {
                     nota_pie: Some(id),
                     campo_formulario: None,
                     lang: frag.lang.clone(),
+                
+                    espaciado_letra_pt: tracking[k],
                 });
                 continue;
             }
@@ -241,6 +316,7 @@ impl Linea {
                         && c.enlace_interno == enlace_interno_seg
                         && c.campo_formulario == frag.campo_formulario
                         && c.lang == frag.lang
+                        && (c.espaciado_letra_pt - tracking[k]).abs() < 0.05
                         && c.nota_pie.is_none()
                 });
                 // No duplica un espacio que ya trae el texto anterior.
@@ -309,6 +385,8 @@ impl Linea {
                             nota_pie: None,
                             campo_formulario: frag.campo_formulario.clone(),
                             lang: frag.lang.clone(),
+                        
+                            espaciado_letra_pt: tracking[k],
                         });
                     }
                     (_, false) => {
@@ -328,6 +406,8 @@ impl Linea {
                             nota_pie: None,
                             campo_formulario: frag.campo_formulario.clone(),
                             lang: frag.lang.clone(),
+                        
+                            espaciado_letra_pt: tracking[k],
                         });
                     }
                 }
@@ -343,6 +423,19 @@ impl Linea {
             if prim.nota_pie.is_none() {
                 let recortado = prim.texto.trim_start().to_string();
                 prim.texto = recortado;
+            }
+        }
+        // (v0.77, R83) El tracking de la etiqueta también separa
+        // su prefijo corto («1 · » antes de «ABRAHÁN»): sin él la
+        // palabra con tracking empezaba ~6 pt a la izquierda.
+        for k in 1..corridas.len() {
+            let t = corridas[k].espaciado_letra_pt;
+            if t > 0.0
+                && corridas[k - 1].espaciado_letra_pt == 0.0
+                && corridas[k - 1].texto.chars().count() <= 5
+                && corridas[k - 1].texto.ends_with(' ')
+            {
+                corridas[k - 1].espaciado_letra_pt = t;
             }
         }
         corridas
@@ -1118,6 +1211,42 @@ fn mover_desplazados_entre_lineas(lineas: &mut Vec<Linea>) {
     if movimientos.is_empty() {
         return;
     }
+    // (v0.78, R93) Cadena: los glifos pegados a un fragmento que
+    // se mueve, con su mismo tamaño y base, son el resto del mismo
+    // afijo (subíndice de palabra entera glifo a glifo) y se mueven
+    // con él; sin esto solo viajaba el primer glifo y el resto
+    // quedaba como renglón suelto.
+    loop {
+        let mut extra: Vec<(usize, usize, usize, f32)> = Vec::new();
+        for i in 0..lineas.len() {
+            for k in 0..lineas[i].fragmentos.len() {
+                if movimientos.iter().any(|(oi, ok, _, _)| *oi == i && *ok == k) {
+                    continue;
+                }
+                let f = &lineas[i].fragmentos[k];
+                if f.desplazamiento != 0.0 || f.texto.trim().chars().count() > 4 {
+                    continue;
+                }
+                for (oi, ok, destino, despl) in &movimientos {
+                    if *oi != i {
+                        continue;
+                    }
+                    let g = &lineas[i].fragmentos[*ok];
+                    if (f.tamano - g.tamano).abs() <= 0.6
+                        && (f.y - g.y).abs() <= 0.75
+                        && pegado_a_palabra(f, g)
+                    {
+                        extra.push((i, k, *destino, *despl));
+                        break;
+                    }
+                }
+            }
+        }
+        if extra.is_empty() {
+            break;
+        }
+        movimientos.extend(extra);
+    }
     // Se retira primero (línea de origen descendente y, dentro de
     // ella, índice descendente: los índices recogidos siguen
     // valiendo) y se inserta después; las líneas que quedan vacías
@@ -1250,6 +1379,42 @@ fn marcar_desplazados_en_linea(linea: &mut Linea) {
     }
     for (k, despl) in marcas {
         linea.fragmentos[k].desplazamiento = despl;
+    }
+    // (v0.78, R93) Cadena de glifos desplazados: qué pasa — un
+    // superíndice de varios glifos («−3» en kg·m−3) o un subíndice
+    // de palabra entera («perdido» en q_perdido) llega glifo a
+    // glifo; solo el primer glifo va pegado a la palabra base y se
+    // marcaba, el resto quedaba a tamaño pequeño sobre la base sin
+    // vertAlign o se perdía en otro renglón. Por qué la guarda es
+    // general: un glifo corto, del mismo tamaño y la misma base
+    // que un vecino ya marcado y pegado a él es parte del mismo
+    // afijo desplazado, no texto nuevo; se propaga en cadena.
+    loop {
+        let mut nuevas: Vec<(usize, f32)> = Vec::new();
+        for k in 0..linea.fragmentos.len() {
+            let f = &linea.fragmentos[k];
+            if f.desplazamiento != 0.0 || f.texto.trim().chars().count() > 4 {
+                continue;
+            }
+            for (j, g) in linea.fragmentos.iter().enumerate() {
+                if j == k || g.desplazamiento == 0.0 {
+                    continue;
+                }
+                if (f.tamano - g.tamano).abs() <= 0.6
+                    && (f.y - g.y).abs() <= 0.75
+                    && pegado_a_palabra(f, g)
+                {
+                    nuevas.push((k, g.desplazamiento));
+                    break;
+                }
+            }
+        }
+        if nuevas.is_empty() {
+            break;
+        }
+        for (k, despl) in nuevas {
+            linea.fragmentos[k].desplazamiento = despl;
+        }
     }
 }
 
@@ -1654,6 +1819,33 @@ mod pruebas_lineas {
             campo_formulario: None,
             de_ocr: false,
         }
+    }
+
+    #[test]
+    fn r83_tracking_etiqueta_letra_a_letra() {
+        // Etiqueta con tracking: letras sueltas con hueco regular
+        // de 1,5 pt a 10 pt; la corrida lleva el espaciado medido.
+        // Una palabra normal letra a letra sin hueco no lo lleva.
+        let letras = ["A", "B", "R", "A", "H", "Á", "N"];
+        let mut frags = Vec::new();
+        let mut x = 54.0;
+        for l in letras {
+            frags.push(fragmento(l, x, 50.0, 10.0, 6.0));
+            x += 7.5;
+        }
+        let linea = Linea { fragmentos: frags, x: 54.0, y: 50.0, tamano: 10.0, capitular: None };
+        let corridas = linea.corridas(&Config::default());
+        assert_eq!(corridas.len(), 1);
+        assert!((corridas[0].espaciado_letra_pt - 1.5).abs() < 0.01, "{:?}", corridas[0].espaciado_letra_pt);
+        let mut frags = Vec::new();
+        let mut x = 54.0;
+        for l in letras {
+            frags.push(fragmento(l, x, 50.0, 10.0, 6.0));
+            x += 6.1;
+        }
+        let linea = Linea { fragmentos: frags, x: 54.0, y: 50.0, tamano: 10.0, capitular: None };
+        let corridas = linea.corridas(&Config::default());
+        assert!(corridas.iter().all(|c| c.espaciado_letra_pt == 0.0));
     }
 
     #[test]

@@ -3891,8 +3891,44 @@ pub(crate) fn detectar_cuadros_texto(
     for (idx, d) in pagina.dibujos.iter().enumerate() {
         let (x0, y0, x1, y1) = rect_pintado_dibujo(d);
         let (d_ancho, d_alto) = (x1 - x0, y1 - y0);
+        // (v0.78, R96) Fila de tarjetas: qué pasa — las tarjetas de
+        // indicadores (valor grande + etiqueta) son rectángulos con
+        // relleno claro y SIN trazo, en fila de tres o más con la
+        // misma banda y huecos entre ellas; al exigir trazo no eran
+        // cuadros y su texto salía entrelazado en un párrafo
+        // centrado. Por qué la guarda es general: tres o más
+        // rectángulos rellenos de tamaño parecido (ancho ≥60, alto
+        // ≥40) en la misma banda, separados por hueco (si
+        // compartieran borde serían celdas de rejilla, R90), cada
+        // uno es una tarjeta y su texto va dentro como cuadro.
+        // Comparten base entre tarjetas (el valor de todas va a la
+        // misma altura), así que comparte_base_fuera no las veta.
+        let es_tarjeta_fila = d.color_relleno.is_some()
+            && d_ancho >= 60.0
+            && d_alto >= 40.0
+            && {
+                let banda: Vec<(f32, f32)> = pagina
+                    .dibujos
+                    .iter()
+                    .filter(|o| {
+                        o.forma == Some(crate::pdf_entrada::FormaNativa::Rectangulo)
+                            && o.color_relleno.is_some()
+                    })
+                    .map(|o| rect_pintado_dibujo(o))
+                    .filter(|(ox0, oy0, ox1, oy1)| {
+                        (oy0 - y0).abs() <= 2.0
+                            && (oy1 - y1).abs() <= 2.0
+                            && ((ox1 - ox0) - d_ancho).abs() <= 0.25 * d_ancho
+                    })
+                    .map(|(ox0, _, ox1, _)| (ox0, ox1))
+                    .collect();
+                banda.len() >= 3
+                    && banda.iter().all(|(ox0, ox1)| {
+                        (ox0 - x0).abs() <= 2.0 || *ox1 < x0 - 2.0 || *ox0 > x1 + 2.0
+                    })
+            };
         if d.forma != Some(crate::pdf_entrada::FormaNativa::Rectangulo)
-            || !d.con_trazo
+            || (!d.con_trazo && !es_tarjeta_fila)
             || dibujos_usados.contains(&idx)
             || d_ancho < 10.0
             || d_alto < 10.0
@@ -3903,7 +3939,26 @@ pub(crate) fn detectar_cuadros_texto(
         if dibujo_dentro(x0, y0, x1, y1, Some(idx)) || imagen_dentro(x0, y0, x1, y1) {
             continue;
         }
-        let dentro = lineas_dentro_rect(&lineas, x0, y0, x1, y1, 2.0);
+        let mut dentro = lineas_dentro_rect(&lineas, x0, y0, x1, y1, 2.0);
+        if es_tarjeta_fila && dentro.is_empty() {
+            // (v0.78, R96) El valor y la etiqueta de las tarjetas
+            // comparten base entre tarjetas: agrupar_lineas los une
+            // en un renglón que cruza toda la fila y ninguna línea
+            // cabe entera en una tarjeta. Se recogen los fragmentos
+            // cuyo centro cae dentro de esta tarjeta y se reagrupan.
+            let frags: Vec<Fragmento> = lineas
+                .iter()
+                .flat_map(|l| l.fragmentos.iter())
+                .filter(|f| {
+                    let cx = f.x + f.ancho / 2.0;
+                    cx > x0 && cx < x1 && f.y - f.tamano >= y0 && f.y <= y1
+                })
+                .cloned()
+                .collect();
+            if !frags.is_empty() {
+                dentro = agrupar_lineas(&frags, pagina.alto_efectivo());
+            }
+        }
         // (v0.47, WD, temporal) Nº de reglas interiores (rejilla):
         // horizontales y verticales que cruzan el rectángulo sin ser
         // su borde, para decidir si es una tabla y no un cuadro.
@@ -3953,7 +4008,9 @@ pub(crate) fn detectar_cuadros_texto(
             }
             continue;
         }
-        if dentro.is_empty() || comparte_base_fuera(&lineas, &dentro, x0, x1, 2.0) {
+        if dentro.is_empty()
+            || (!es_tarjeta_fila && comparte_base_fuera(&lineas, &dentro, x0, x1, 2.0))
+        {
             continue;
         }
         // (v0.43, Trabajador B) Solo un pie: es el fondo de la
@@ -3998,6 +4055,32 @@ pub(crate) fn detectar_cuadros_texto(
     for r in &pagina.rellenos {
         let (x0, y0, x1, y1) = rect_pintado_relleno(r);
         let (ancho, alto) = (x1 - x0, y1 - y0);
+        // (v0.78, R90) Celda de rejilla, no cuadro: qué pasa — en
+        // una tabla con relleno por celda, cada celda es un relleno
+        // y las celdas de una banda comparten bordes exactos; la
+        // celda cuyo texto va centrado en vertical (su base no
+        // coincide con la de las demás celdas de la fila) se
+        // detectaba como cuadro de texto y robaba su texto a la
+        // tabla, que salía con la celda vacía. Por qué la guarda es
+        // general: una banda de tres o más rellenos con la misma
+        // y0/y1 y bordes x compartidos es una fila de celdas, no
+        // tres cuadros pegados sin hueco; su texto sigue en el
+        // cuerpo y la región lo reconstruye como tabla.
+        let banda: Vec<(f32, f32)> = pagina
+            .rellenos
+            .iter()
+            .map(|o| rect_pintado_relleno(o))
+            .filter(|(_, oy0, _, oy1)| (oy0 - y0).abs() <= 1.0 && (oy1 - y1).abs() <= 1.0)
+            .map(|(ox0, _, ox1, _)| (ox0, ox1))
+            .collect();
+        let es_celda_rejilla = banda.len() >= 3
+            && banda.iter().any(|(ox0, ox1)| {
+                ((ox1 - x0).abs() <= 1.5 || (ox0 - x1).abs() <= 1.5)
+                    && (ox0 - x0).abs() > 1.5
+            });
+        if es_celda_rejilla {
+            continue;
+        }
         if ancho < 10.0
             || alto < 10.0
             || ancho * alto >= 0.8 * area_pagina

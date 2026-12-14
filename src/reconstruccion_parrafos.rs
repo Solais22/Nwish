@@ -294,7 +294,7 @@ pub(crate) fn partir_capitular(b: Bloque, y_inicio: f32) -> Vec<Bloque> {
             // Solo su primera línea: el marco ocupa esa zona.
             fin: (y_inicio, tam_cuerpo),
             paso_linea_pt,
-            borde_inferior: false,
+            borde_inferior: None,
             linea_exacta_panel,
         },
         Bloque::Parrafo {
@@ -3253,7 +3253,7 @@ pub(crate) fn parrafo_de_lineas(
         },
         // Borde inferior (v0.37): false aquí; lo marca el post-pase
         // marcar_bordes_titulo al final de reconstruir_pagina.
-        borde_inferior: false,
+        borde_inferior: None,
         // (v0.49, W3) Línea exacta de panel: false aquí; solo la
         // fija ajustar_pagina_panel por recurrencia.
         linea_exacta_panel: false,
@@ -3627,6 +3627,7 @@ mod tests {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
@@ -3650,7 +3651,7 @@ mod tests {
             titulo_por_rol: false,
             fin: (500.0, 10.5),
             paso_linea_pt: 12.6,
-            borde_inferior: false,
+            borde_inferior: None,
             linea_exacta_panel: false,
         }
     }
@@ -3673,7 +3674,7 @@ mod tests {
                 titulo_por_rol: false,
                 fin: (y, tamano),
                 paso_linea_pt: 0.0,
-                borde_inferior: false,
+                borde_inferior: None,
                 linea_exacta_panel: false,
             },
             y,

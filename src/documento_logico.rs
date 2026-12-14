@@ -326,12 +326,14 @@ pub enum Bloque {
         /// (12 pt en Heading1, que rompería la recurrencia). false =
         /// comportamiento normal. Solo paneles impuestos, modo fiel.
         linea_exacta_panel: bool,
-        /// Borde inferior (w:pBdr, v0.37): true si el PDF trae una
-        /// regla horizontal larga justo debajo de este título (ver
-        /// `marcar_bordes_titulo` en reconstruccion.rs). El escritor
-        /// la dibuja como borde inferior del párrafo. false = sin
-        /// regla (el título no lleva borde).
-        borde_inferior: bool,
+        /// Borde inferior (w:pBdr, v0.37): Some((color, grosor_pt))
+        /// si el PDF trae una regla horizontal larga justo debajo
+        /// de este título (ver `marcar_bordes_titulo` en
+        /// reconstruccion.rs). (v0.77, R83) El color y el grosor
+        /// son los medidos de la línea dibujada que se retira
+        /// (antes salía negra fina siempre: la dorada de 2,2 pt
+        /// de la lámina se perdía). None = sin regla.
+        borde_inferior: Option<((u8, u8, u8), f32)>,
     },
     Tabla {
         /// Anchos de columna en puntos.
@@ -888,6 +890,9 @@ pub struct ReporteReconstruccion {
     pub tablas: usize,
     pub filas_tabla: usize,
     pub regiones_degradadas: usize,
+    /// (v0.78, R92) Viñetas dibujadas como forma (círculo relleno
+    /// sin glifo de texto) reconocidas como marcador de lista.
+    pub vinetas_dibujadas: usize,
     /// Regiones de texto corrido a dos columnas emitidas como párrafos
     /// en vez de como tabla (v0.20).
     pub columnas_texto: usize,
@@ -1092,6 +1097,7 @@ mod pruebas_documento_logico {
             nota_pie: None,
             campo_formulario: None,
             lang: None,
+            espaciado_letra_pt: 0.0,
         }
     }
 
