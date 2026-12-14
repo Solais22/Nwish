@@ -6,13 +6,14 @@ de `.docx`, reconstrucción de líneas, párrafos, columnas y tablas, diseño
 y paginación, escritura de PDF y de `.docx`— está escrito en Rust en este
 repositorio, con reglas propias medidas documento a documento.
 
-**Estado:** la release publicada más reciente es la **v0.76.0** (ver
-[Releases](../../releases)): desde la v0.75.0 corrige el orden XML de
-las formas con texto (con validador automático), el espaciado dentro
-de las formas, las capas por orden de dibujo y el anclaje de diagrama
-a la página; un racimo denso de cápsulas sale como una forma editable
-por cápsula, la línea bajo el título ya no se duplica, el punteado del
-PDF se conserva y la verificación renderizada corre por defecto. Licencia:
+**Estado:** la release publicada más reciente es la **v0.78.0** (ver
+[Releases](../../releases)): desde la v0.76.0 pone la cabecera y el
+título en su sitio, ancla los rótulos de diagrama en su coordenada,
+conserva las líneas punteadas hechas de segmentos y reinicia las
+listas numeradas cuando el PDF reinicia; las tablas con filas altas y
+relleno de celda ya no se cortan fila a fila, el texto claro sobre
+panel conserva su color, las cadenas de sub/superíndices salen enteras
+y el texto a dos columnas ya no se parte en cada párrafo. Licencia:
 **Apache License 2.0** (ver `LICENSE`).
 
 ![Diagrama del proceso de Nwish con las 3 rondas de VERA](demo/proceso/diagrama-proceso.svg)
@@ -23,7 +24,7 @@ La serie usa una hoja cargada de contenido —la página 6 de un artículo
 científico público de 32 páginas a dos columnas (OmniDocBench,
 arXiv:2412.07626), con cuatro tablas de resultados y texto a dos
 columnas— convertida con el binario v0.72 en modo fiel (la serie ilustra el
-proceso; las cifras vigentes de la v0.76 están en «Lo nuevo»). Los renders del
+proceso; las cifras vigentes de la v0.78 están en «Lo nuevo»). Los renders del
 Word son de **WordCraft** (renderizador de prueba); el documento final se
 comprueba en Microsoft Word real, que puede paginar distinto.
 
@@ -82,7 +83,7 @@ hace todavía».
 
 ![Original contra Word convertido](demo/proceso/paso7-lado-a-lado.svg)
 
-## Lo nuevo en la v0.76 (desde la v0.75)
+## Lo nuevo en la v0.78 (desde la v0.76)
 
 - **v0.73**: arcos verdaderos en las cápsulas redondeadas (el documento
   de diagrama de prueba bajó de 754 a 131 KB con el mismo contenido),
@@ -109,12 +110,33 @@ hace todavía».
   194 → 230, trazos nativos 217 → 257 con 0 imágenes, todo el texto
   real y editable.
 
+- **v0.77**: cabecera y título en su sitio (el portador del fondo ya
+  no empuja el cuerpo), rótulos y flechas de diagrama anclados en su
+  coordenada dentro del modelo, nombre a la forma superior que lo
+  contiene, línea de título dorada y gruesa con el color medido del
+  PDF, líneas punteadas hechas de rectángulos pequeños emitidas como
+  punteado de Word, lista numerada que reinicia en 1 cuando el PDF
+  reinicia, y VERA contando palabras fuera de sitio en el render. En
+  el documento de diagrama: palabras en su sitio 259 → 300 de 302
+  (99,3 %, vara LibreOffice).
+- **v0.78**: tablas con filas altas y relleno de celda que ya no se
+  cortan fila a fila (con guarda de rejilla pintada), celda con
+  relleno que no se roba como cuadro, texto claro sobre panel con su
+  color, viñeta dibujada como marcador de lista, cadena entera de
+  sub/superíndices glifo a glifo, dos columnas sin partir en cada
+  párrafo con sección final que equilibra, tarjetas de indicadores
+  como cuadros con valor y etiqueta, y autodiagnóstico honesto: si
+  algo se degrada, la similitud reportada se topa y se avisa. Tres
+  documentos generales de prueba (informe, catálogo y artículo)
+  quedan en las páginas exactas del original, con sus tablas
+  recuperadas.
+
 Medido en el documento científico de prueba (32 páginas, dos
-columnas): 13.623 de 13.799 palabras en el Word, 45 tablas reales,
-562 trazos como forma nativa editable frente a 18 rasterizados,
-índice de marcadores heredado con sus 24 entradas. **Límite declarado:** la paginación
-sigue en 43 páginas en el render de prueba frente a 32 del PDF;
-forzar un interlineado menor la bajaría falseando el PDF y se rechazó.
+columnas): 13.623 de 13.799 palabras en el Word, 44 tablas reales,
+superíndices 52 → 60, índice de marcadores heredado con sus 24
+entradas. **Límite declarado:** la paginación sigue en 43 páginas en
+el render de prueba frente a 32 del PDF; forzar un interlineado menor
+la bajaría falseando el PDF y se rechazó.
 
 ## Qué hace
 
@@ -192,13 +214,13 @@ forzar un interlineado menor la bajaría falseando el PDF y se rechazó.
 
 ## Ejemplo visual (demo de 3 páginas)
 
-![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.76](demo/antes-despues.svg)
+![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.78](demo/antes-despues.svg)
 
 El demo de 3 páginas sobre el propio motor (encabezados, tabla, figura,
 formas vectoriales, fotos y listas) se regenera con cada versión y se
 puede ver página por página en [EJEMPLO.html](EJEMPLO.html). La imagen
-de arriba es el render de la v0.76 (re-renderizado con el binario
-v0.76, no reetiquetado): las tablas y las formas nativas
+de arriba es el render de la v0.78 (re-renderizado con el binario
+v0.78, no reetiquetado): las tablas y las formas nativas
 salen en su sitio, y el límite de paginación se ve tal cual — pagina
 en 4 páginas frente a 3 del original, declarado sin maquillar.
 
@@ -281,7 +303,7 @@ Los permisos del documento (`/Perms`) se leen pero no se imponen.
 cargo test --release
 ```
 
-La suite tiene **747 pruebas de biblioteca + 12 + 2 + 11 del binario** (v0.76,
+La suite tiene **751 pruebas de biblioteca + 12 + 2 + 11 del binario** (v0.78,
 suite pública en frío desde el zip del release,
 0 fallos). La mayoría son pruebas unitarias autocontenidas; unas pocas
 necesitan archivos de prueba que **no forman parte de este repositorio**
@@ -333,7 +355,7 @@ credenciales de ningún servicio.
 
 ## Documentación
 
-- `TESTS.md` — resultados de pruebas anonimizados (v0.76): suite,
+- `TESTS.md` — resultados de pruebas anonimizados (v0.78): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas,
 algoritmos, VERA, color, cifrado, límites).

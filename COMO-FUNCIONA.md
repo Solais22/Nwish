@@ -1,4 +1,4 @@
-# COMO-FUNCIONA.md — Cómo funciona Nwish (v0.76)
+# COMO-FUNCIONA.md — Cómo funciona Nwish (v0.78)
 
 Nwish es el motor de conversión de Amaranto. Este documento explica qué es,
 cómo funciona por dentro, por qué se hizo así y qué lo hace distinto. Está
@@ -6,13 +6,13 @@ escrito para quien abre el repositorio y quiere entender el motor sin leer
 73.109 líneas de código: cada afirmación se puede comprobar en el árbol
 (`src/`, `Cargo.toml`) y los números de pruebas están en `TESTS.md`.
 
-> **Versión del documento:** actualizada a la v0.76 (2026-12-14; la release
-> publicada más reciente es la v0.76.0). Desde la v0.75: orden XML de
-> las formas con texto corregido según el esquema de Word con
-> validador automático, espaciado cero en formas, capas por orden de
-> dibujo, anclaje de diagrama a la página, racimo denso de cápsulas
-> como una forma editable por cápsula, línea de título única, punteado
-> verdadero y verificación renderizada por defecto. Las secciones de arquitectura y
+> **Versión del documento:** actualizada a la v0.78 (2026-12-14; la release
+> publicada más reciente es la v0.78.0). Desde la v0.76: cabecera y
+> título en su sitio, rótulos de diagrama anclados en su coordenada,
+> punteadas hechas de segmentos como punteado de Word, listas que
+> reinician, tablas con filas altas y relleno de celda sin cortarse
+> fila a fila, texto claro sobre panel con su color, cadenas de
+> sub/superíndices enteras y dos columnas sin partir en cada párrafo. Las secciones de arquitectura y
 > librerías describen el motor tal como nació y siguen vigentes; el paso de
 > VERA y los límites están al día. Cuando el motor cambia, este documento
 > se actualiza con él.
