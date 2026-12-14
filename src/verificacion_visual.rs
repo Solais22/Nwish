@@ -828,6 +828,7 @@ mod pruebas_verificacion_visual {
             rect_original: None,
             grupo_multicolor: None,
             de_racimo: false,
+        punteado: None,
         }
     }
 

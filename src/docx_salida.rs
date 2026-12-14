@@ -1173,7 +1173,7 @@ fn xml_dibujo_anclado_cuerpo(
         ("page", "page")
     };
     format!(
-        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="0" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rel_h}"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{rel_v}"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Dibujo {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
+        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{id}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rel_h}"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{rel_v}"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Dibujo {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
         ox = ox,
         oy = oy,
         cx = cx,
@@ -1217,7 +1217,7 @@ fn xml_imagen_anclada(
         ("page", "page")
     };
     format!(
-        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="0" behindDoc="{detras_xml}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rel_h}"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{rel_v}"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Imagen {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
+        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{id}" behindDoc="{detras_xml}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rel_h}"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{rel_v}"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Imagen {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
         ox = ox,
         oy = oy,
         cx = cx,
@@ -1279,6 +1279,7 @@ fn xml_texto_dentro(parrafos: &[ParrafoTexto], ctx: &Ctx) -> String {
             &[],
             &[],
             false,
+            true,
         ));
     }
     contenido
@@ -1300,7 +1301,10 @@ fn xml_texto_dentro(parrafos: &[ParrafoTexto], ctx: &Ctx) -> String {
 /// extension_linea), no con 1 EMU.
 /// `contenido` (v0.60, R12) es el texto dentro de la forma, ya
 /// renderizado (ver xml_texto_dentro): si no está vacío, la forma
-/// lleva txBox="1" y un wps:txbx con ese contenido tras bodyPr.
+/// lleva txBox="1" y un wps:txbx con ese contenido ANTES de
+/// bodyPr (v0.76, R73: el esquema CT_WordprocessingShape exige
+/// cNvPr, cNvSpPr, spPr, style, txbx, bodyPr; hasta v0.75 salía
+/// bodyPr antes de txbx y Word real podía dejar la forma vacía).
 /// (v0.66, R46) Rotación de un rectángulo o elipse girados:
 /// (lado_a_pt, lado_b_pt, grados) con los lados reales de la forma
 /// sin girar, o None si va alineada a los ejes (emisión de siempre).
@@ -1468,6 +1472,11 @@ fn geom_pastilla(radio_pt: f32, ancho_pt: f32, alto_pt: f32) -> String {
     let adj = ((radio_pt / ancho_pt.min(alto_pt)) * 100000.0)
         .round()
         .clamp(0.0, 50000.0) as i64;
+    // (v0.76, R77) Extremos totalmente redondos: un radio a
+    // menos del 2 % del estadio (adj 49910 medido) es el estadio
+    // con el aplanado de curvas del PDF, no un radio menor
+    // deliberado: se emite adj=50000 exacto.
+    let adj = if adj >= 49000 { 50000 } else { adj };
     format!(
         "<a:prstGeom prst=\"roundRect\"><a:avLst><a:gd name=\"adj\" fmla=\"val {adj}\"/></a:avLst></a:prstGeom>"
     )
@@ -1640,6 +1649,7 @@ fn xml_forma_grafico(
     id_dibujo: u32,
     contenido: &str,
     de_racimo: bool,
+    punteado: Option<(f32, f32)>,
 ) -> String {
     use crate::pdf_entrada::FormaNativa;
     // (v0.73) es_pastilla (R59/R61) y anillo (R62): ver abajo.
@@ -1931,9 +1941,25 @@ fn xml_forma_grafico(
         None => "<a:noFill/>".to_string(),
     };
     let (tr, tg, tb) = color_trazo;
+    // (v0.76, R78) Punteado verdadero: el patrón del operador
+    // d del PDF sale como a:prstDash (dash si el trazo es largo,
+    // sysDot si es punto: trazo <= hueco y <= 2x el grosor).
+    let dash_xml = match punteado {
+        Some((trazo, hueco)) if con_trazo => {
+            let val = if trazo <= hueco && trazo <= 2.0 * grosor_pt.max(0.25) {
+                "sysDot"
+            } else if trazo >= 3.0 * hueco.max(0.1) {
+                "lgDash"
+            } else {
+                "dash"
+            };
+            format!("<a:prstDash val=\"{val}\"/>")
+        }
+        _ => String::new(),
+    };
     let linea = if con_trazo {
         format!(
-            "<a:ln w=\"{}\"><a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill></a:ln>",
+            "<a:ln w=\"{}\"><a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill>{dash_xml}</a:ln>",
             emu(grosor_pt).max(1),
             tr,
             tg,
@@ -1992,7 +2018,7 @@ fn xml_forma_grafico(
         )
     };
     format!(
-        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="{nombre} {id}"/>{cnv_sp_pr}<wps:spPr><a:xfrm{flip}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>{geom}{relleno}{linea}</wps:spPr><wps:style><a:lnRef idx="0"><a:schemeClr val="tx1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></wps:style>{body_pr}{txbx}</wps:wsp></a:graphicData></a:graphic>"##,
+        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="{nombre} {id}"/>{cnv_sp_pr}<wps:spPr><a:xfrm{flip}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>{geom}{relleno}{linea}</wps:spPr><wps:style><a:lnRef idx="0"><a:schemeClr val="tx1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></wps:style>{txbx}{body_pr}</wps:wsp></a:graphicData></a:graphic>"##,
         id = id_dibujo,
         nombre = if de_racimo { "Racimo" } else { "Forma" },
         cx = cx,
@@ -2042,6 +2068,7 @@ fn xml_forma_anclada(
     id_dibujo: u32,
     contenido: &str,
     de_racimo: bool,
+    punteado: Option<(f32, f32)>,
 ) -> String {
     let (y_pt, alto_pt) = if y_pt < 0.0 && !ancla_parrafo {
         (0.0, (alto_pt + y_pt).max(1.0))
@@ -2084,6 +2111,7 @@ fn xml_forma_anclada(
         id_dibujo,
         contenido,
         de_racimo,
+        punteado,
     );
     let detras_xml = if detras { "1" } else { "0" };
     // (v0.46, WF) REGLA 4: un rectángulo de color detrás del texto
@@ -2096,13 +2124,14 @@ fn xml_forma_anclada(
     // que ambos respetan (verificado en LibreOffice con dos
     // rectángulos solapados: relativeHeight 5 pinta encima aunque
     // vaya después en el documento).
-    let rel_height = if detras
-        && matches!(forma, crate::pdf_entrada::FormaNativa::Rectangulo)
-    {
-        "1"
-    } else {
-        "0"
-    };
+    // (v0.76, R75) Capas crecientes: qué pasa — 270 de 273 objetos
+    // del árbol salían con relativeHeight="0" y el orden z quedaba
+    // a criterio de cada lector; por qué importa — una cápsula
+    // vacía emitida después puede tapar el nombre de la anterior.
+    // El id de dibujo crece en orden de emisión (orden de dibujo
+    // reconstruido), así que es la capa: lo emitido después pinta
+    // encima, como en el PDF. behindDoc sigue separando fondos.
+    let rel_height = id_dibujo;
     let (rel_h, rel_v) = if ancla_parrafo {
         ("margin", "paragraph")
     } else {
@@ -2204,6 +2233,7 @@ fn xml_forma_en_linea(
     id_dibujo: u32,
     contenido: &str,
     de_racimo: bool,
+    punteado: Option<(f32, f32)>,
 ) -> String {
     // Misma regla que en el ancla: para una línea, el lado nulo de
     // la extensión va con el grosor (ver extension_linea).
@@ -2248,6 +2278,7 @@ fn xml_forma_en_linea(
         id_dibujo,
         contenido,
         de_racimo,
+        punteado,
     );
     format!(
         r#"<w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="{nombre} {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:inline></w:drawing>"#,
@@ -2540,6 +2571,7 @@ fn xml_cuadro_texto_grafico(
                 &[],
                 &[],
                 false,
+                true,
             ));
         }
     }
@@ -2552,7 +2584,7 @@ fn xml_cuadro_texto_grafico(
         String::new()
     };
     format!(
-        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Cuadro de texto {id}"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm{rot}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{relleno}{linea}</wps:spPr><wps:bodyPr/><wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic>"##,
+        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Cuadro de texto {id}"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm{rot}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{relleno}{linea}</wps:spPr><wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>"##,
         id = id_dibujo,
         rot = rot_xml,
         cx = cx,
@@ -2610,7 +2642,7 @@ fn xml_cuadro_texto_anclado(
         ("page", "page")
     };
     format!(
-        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="0" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rel_h}"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{rel_v}"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Cuadro de texto {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
+        r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{id}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rel_h}"><wp:posOffset>{ox}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{rel_v}"><wp:posOffset>{oy}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Cuadro de texto {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:anchor></w:drawing>"#,
         rel_h = rel_h,
         rel_v = rel_v,
         ox = ox,
@@ -2691,6 +2723,10 @@ fn xml_parrafo(
     // Borde inferior (v0.37): true si el PDF trae una regla larga
     // justo debajo de este título (w:pBdr).
     borde_inferior: bool,
+    // (v0.76, R74) Párrafo dentro de una forma/cuadro (txbxContent):
+    // espaciado cero explícito, sin heredar el after=120 del estilo
+    // Normal que descentraba el nombre en su cápsula.
+    en_forma: bool,
 ) -> String {
     // (v0.43) Tamaño del estilo de este párrafo, en puntos: la
     // referencia para omitir el w:sz de las corridas en modo limpio.
@@ -2968,9 +3004,21 @@ fn xml_parrafo(
             }
         }
     }
-    // (v0.43) En modo limpio el espaciado medido se omite entero:
-    // el párrafo hereda el espaciado del estilo Normal o del título.
-    if ctx.limpio {
+    // (v0.76, R74) Dentro de una forma el espaciado es cero
+    // explícito (before/after 0, sencillo): qué pasa — sin
+    // w:spacing el párrafo heredaba after="120" (6 pt) del estilo
+    // Normal; por qué importa — con anchor="ctr" ese hueco
+    // descentra el nombre dentro de su cápsula y en cajas bajas
+    // lo empuja contra el borde. El constructor PPr lo ordena
+    // pStyle < spacing < jc según el esquema.
+    if en_forma {
+        spacing_xml = Some(
+            "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>"
+                .to_string(),
+        );
+    } else if ctx.limpio {
+        // (v0.43) En modo limpio el espaciado medido se omite entero:
+        // el párrafo hereda el espaciado del estilo Normal o del título.
         spacing_xml = None;
     }
     if let Some(spacing) = spacing_xml {
@@ -4665,6 +4713,7 @@ fn xml_dibujo_portador(
             polilineas,
             texto_dentro,
             de_racimo,
+            punteado,
             ..
         } => {
             let d = xml_forma_anclada(
@@ -4683,6 +4732,7 @@ fn xml_dibujo_portador(
                 *id_dibujo,
                 &xml_texto_dentro(texto_dentro, ctx),
                 *de_racimo,
+                *punteado,
             );
             *id_dibujo += 1;
             Some(d)
@@ -5100,6 +5150,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                     &ids_comentarios,
                     &marcadores_pendientes,
                     *borde_inferior,
+                    false,
                 ));
                 marcadores_pendientes.clear();
                 salto_pendiente = false;
@@ -5446,6 +5497,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                             color_relleno,
                             con_trazo,
                             polilineas,
+                            punteado,
                             ..
                         } => {
                             // Forma en línea dentro de la fila (v0.22):
@@ -5474,6 +5526,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                                 id_dibujo,
                                 "",
                                 false,
+                                *punteado,
                             ));
                             id_dibujo += 1;
                             s.push_str("</w:r>");
@@ -5564,6 +5617,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 espacio_antes_pt,
                 texto_dentro,
                 de_racimo,
+                punteado,
                 ..
             } => {
                 // (v0.60, R12) Texto dentro de la forma, ya
@@ -5605,6 +5659,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         id_dibujo,
                         &contenido,
                         *de_racimo,
+                        *punteado,
                     ));
                     id_dibujo += 1;
                     s.push_str("</w:r></w:p>");
@@ -5643,6 +5698,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         id_dibujo,
                         &contenido,
                         *de_racimo,
+                        *punteado,
                     ));
                     id_dibujo += 1;
                     s.push_str("</w:r></w:p>");
@@ -6569,13 +6625,32 @@ mod pruebas {
             FormaNativa::Libre, 90.0, 18.0, 90.0, 18.0, 1.0,
             (0, 0, 0), Some((227, 236, 255)), true, &[pts], 7,
             "<w:p><w:r><w:t>Nombre Muy Largo De Ejemplo</w:t></w:r></w:p>",
-            false,
+            false, None,
         );
         assert!(xml.contains("<a:prstGeom prst=\"roundRect\">"), "{xml}");
         assert!(xml.contains("name=\"adj\" fmla=\"val 50000\""), "{xml}");
         assert!(!xml.contains("<a:custGeom>"), "{xml}");
         assert!(xml.contains("wrap=\"none\""), "{xml}");
         assert!(xml.contains("Nombre Muy Largo De Ejemplo"), "{xml}");
+    }
+
+    #[test]
+    fn trazo_punteado_emite_prst_dash() {
+        // (v0.76, R78) El patrón del operador d del PDF sale
+        // como prstDash en la línea de la forma; sin patrón, no.
+        use super::xml_forma_grafico;
+        use crate::pdf_entrada::FormaNativa;
+        let pts = vec![vec![(0.0, 0.0), (80.0, 0.0)]];
+        let con = xml_forma_grafico(
+            FormaNativa::Libre, 80.0, 2.0, 80.0, 2.0, 1.0,
+            (0, 0, 0), None, true, &pts, 11, "", false, Some((6.0, 3.0)),
+        );
+        assert!(con.contains("<a:prstDash val=\"dash\"/>"), "{con}");
+        let sin = xml_forma_grafico(
+            FormaNativa::Libre, 80.0, 2.0, 80.0, 2.0, 1.0,
+            (0, 0, 0), None, true, &pts, 12, "", false, None,
+        );
+        assert!(!sin.contains("prstDash"), "{sin}");
     }
 
     #[test]
@@ -6591,7 +6666,7 @@ mod pruebas {
         let xml = xml_forma_grafico(
             FormaNativa::Libre, 80.0, 20.0, 80.0, 20.0, 1.0,
             (0, 0, 0), Some((255, 255, 255)), true, &rombo, 8,
-            "<w:p><w:r><w:t>Rombo</w:t></w:r></w:p>", false,
+            "<w:p><w:r><w:t>Rombo</w:t></w:r></w:p>", false, None,
         );
         assert!(!xml.contains("wrap=\"none\""), "{xml}");
         // (v0.74, R69) El rombo exacto sale como preset diamond.
@@ -6638,7 +6713,7 @@ mod pruebas {
         let xml = xml_forma_grafico(
             FormaNativa::Libre, 84.0, 24.0, 84.0, 24.0, 0.5,
             (0, 0, 0), Some((200, 30, 30)), false,
-            &[fuera.clone(), dentro.clone()], 9, "", false,
+            &[fuera.clone(), dentro.clone()], 9, "", false, None,
         );
         assert_eq!(xml.matches("<a:path ").count(), 1, "{xml}");
         assert!(xml.contains("<a:noFill/>"), "{xml}");
@@ -6646,7 +6721,7 @@ mod pruebas {
         let con_trazo = xml_forma_grafico(
             FormaNativa::Libre, 84.0, 24.0, 84.0, 24.0, 0.5,
             (0, 0, 0), Some((200, 30, 30)), true,
-            &[fuera, dentro], 10, "", false,
+            &[fuera, dentro], 10, "", false, None,
         );
         assert_eq!(con_trazo.matches("<a:path ").count(), 2, "{con_trazo}");
     }
@@ -7220,6 +7295,7 @@ mod pruebas_portadores {
             espacio_antes_pt: 0.0,
             texto_dentro: Vec::new(),
             de_racimo: false,
+        punteado: None,
         }
     }
 
@@ -7419,18 +7495,18 @@ mod pruebas_portadores {
     }
 
     #[test]
-    fn rectangulo_detras_lleva_relative_height_1() {
-        // (v0.46, WF) REGLA 4: un rectángulo de color detrás del
-        // texto (tarjeta o banda) sale con relativeHeight 1, por
-        // encima de las imágenes de fondo (relativeHeight 0): la
-        // caja gris de la portada quedaba tapada por el grabado.
-        // Una forma delante sigue con relativeHeight 0.
+    fn capas_crecientes_en_orden_de_emision() {
+        // (v0.76, R75) Cada objeto anclado lleva relativeHeight
+        // creciente en orden de emisión (su id de dibujo): lo
+        // emitido después pinta encima, como en el PDF. Antes
+        // casi todo salía con 0 y el orden z era del lector.
         let mut doc = DocumentoSalida::default();
         doc.bloques = vec![forma_anclada_detras(10.0), forma_anclada(30.0)];
         let ctx = construir_ctx(&doc);
         let xml = xml_documento(&doc, &ctx);
         assert_eq!(xml.matches("relativeHeight=\"1\"").count(), 1, "xml={}", xml);
-        assert_eq!(xml.matches("relativeHeight=\"0\"").count(), 1, "xml={}", xml);
+        assert_eq!(xml.matches("relativeHeight=\"2\"").count(), 1, "xml={}", xml);
+        assert_eq!(xml.matches("relativeHeight=\"0\"").count(), 0, "xml={}", xml);
     }
 
     #[test]
@@ -7875,7 +7951,7 @@ mod pruebas_portadores {
             &[],
             1,
             "<w:p><w:r><w:t>Texto dentro</w:t></w:r></w:p>",
-            false,
+            false, None,
         );
         assert!(con.contains("txBox=\"1\""), "con contenido lleva txBox: {}", con);
         assert!(con.contains("<wps:txbx>"), "con contenido lleva txbx: {}", con);
@@ -7900,7 +7976,7 @@ mod pruebas_portadores {
             &[],
             1,
             "",
-            false,
+            false, None,
         );
         assert!(!sin.contains("txBox"), "sin contenido no lleva txBox: {}", sin);
         assert!(!sin.contains("<wps:txbx>"), "sin contenido no lleva txbx: {}", sin);

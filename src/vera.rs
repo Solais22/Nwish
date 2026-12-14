@@ -3755,6 +3755,7 @@ fn medir_semantica(
                 detras: false,
                 texto_dentro,
                 de_racimo: false,
+                punteado: None,
                 polilineas,
                 ..
             } if texto_dentro.is_empty()
@@ -5635,6 +5636,7 @@ mod pruebas {
                 vec![]
             },
             de_racimo: false,
+        punteado: None,
         }
     }
 
@@ -6847,6 +6849,7 @@ mod pruebas {
             espacio_antes_pt: 0.0,
             texto_dentro: vec![],
             de_racimo: false,
+        punteado: None,
         }
     }
 

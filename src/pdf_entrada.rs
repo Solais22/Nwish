@@ -560,6 +560,10 @@ pub struct DibujoVectorial {
     /// altura entera del racimo y se apilarían. false = dibujo
     /// normal.
     pub de_racimo: bool,
+    /// (v0.76, R78) Patrón punteado del trazo (operador d):
+    /// (trazo, hueco) en pt; None = sólido. Se emite como
+    /// a:prstDash en la forma nativa.
+    pub punteado: Option<(f32, f32)>,
 }
 
 impl DibujoVectorial {
@@ -2533,7 +2537,7 @@ pub(crate) fn es_operador_conocido(op: &str) -> bool {
             | "f*" | "B" | "B*" | "b" | "b*" | "n" | "W" | "W*" | "BT" | "ET" | "Tc" | "Tw"
             | "Tz" | "TL" | "Tf" | "Tr" | "Ts" | "Td" | "TD" | "Tm" | "T*" | "Tj" | "TJ" | "'"
             | "\"" | "Do" | "sh" | "gs" | "cs" | "sc" | "scn" | "rg" | "RG" | "g" | "G" | "k"
-            | "K" | "w" | "BDC" | "BMC" | "EMC"
+            | "K" | "w" | "d" | "BDC" | "BMC" | "EMC"
     )
 }
 
@@ -2996,6 +3000,7 @@ mod pruebas_cropbox {
             rect_original: None,
             grupo_multicolor: None,
             de_racimo: false,
+        punteado: None,
         }
     }
 

@@ -251,6 +251,53 @@ fn pagina_de_diagrama(
         || (cajas_con_nombre >= 1 && tablas_total >= 1 && flechas >= 3)
 }
 
+/// Señal de lámina de diagrama sobre los bloques de una página
+/// (cuenta cajas con nombre, párrafos, formas, tablas y flechas y
+/// aplica `pagina_de_diagrama`). La usan el cierre con salto
+/// (R58/R67) y el anclaje a página del diagrama (v0.76, R76).
+fn es_pagina_diagrama_bloques(bloques_pagina: &[(Bloque, f32)]) -> bool {
+    let cajas_con_nombre = bloques_pagina
+        .iter()
+        .filter(|(b, _)| {
+            matches!(b, Bloque::Forma { texto_dentro, .. } if !texto_dentro.is_empty())
+        })
+        .count();
+    let parrafos_texto = bloques_pagina
+        .iter()
+        .filter(|(b, _)| match b {
+            Bloque::Parrafo { corridas, .. } => {
+                corridas.iter().any(|c| !c.texto.trim().is_empty())
+            }
+            _ => false,
+        })
+        .count();
+    let formas_total = bloques_pagina
+        .iter()
+        .filter(|(b, _)| matches!(b, Bloque::Forma { .. }))
+        .count();
+    let tablas_total = bloques_pagina
+        .iter()
+        .filter(|(b, _)| matches!(b, Bloque::Tabla { .. }))
+        .count();
+    let flechas = bloques_pagina
+        .iter()
+        .map(|(b, _)| match b {
+            Bloque::Parrafo { corridas, .. } => corridas
+                .iter()
+                .map(|c| c.texto.chars().filter(|ch| *ch == '→' || *ch == '↓').count())
+                .sum::<usize>(),
+            _ => 0,
+        })
+        .sum::<usize>();
+    pagina_de_diagrama(
+        cajas_con_nombre,
+        parrafos_texto,
+        formas_total,
+        tablas_total,
+        flechas,
+    )
+}
+
 fn salto_pagina_necesario(
     bloques_pagina: &[(Bloque, f32)],
     alto_pagina_pt: f32,
@@ -2605,6 +2652,7 @@ fn bloque_tarjeta(
             espacio_antes_pt: 0.0,
             texto_dentro: Vec::new(),
             de_racimo: false,
+        punteado: None,
         },
         y0,
     )
@@ -2856,6 +2904,75 @@ fn marcar_bordes_titulo(
         }
     }
     marcados
+}
+
+/// (v0.76, R78) Una sola línea bajo el título: qué pasa — el
+/// título con regla salía con el borde de párrafo (w:pBdr) Y con
+/// la línea dibujada del PDF como forma en línea (doble línea,
+/// 8 en el árbol); por qué importa — además el después medido
+/// del título (30 pt) era el hueco hasta el contenido pasando
+/// por la línea, no el hueco título→línea (12,8 pt), y el flujo
+/// empujaba el diagrama. Si bajo un título con borde hay una
+/// forma fina y ancha en la ventana de la regla, se retira la
+/// forma dibujada (queda el borde, una sola línea) y el después
+/// del título se topa al hueco medido título→regla.
+fn quitar_linea_dibujada_titulo(bloques: &mut Vec<(Bloque, f32)>) -> usize {
+    let mut quitar: Vec<usize> = Vec::new();
+    for k in 0..bloques.len() {
+        let (fin_y, fin_tam) = match &bloques[k].0 {
+            Bloque::Parrafo {
+                estilo,
+                fin,
+                borde_inferior: true,
+                ..
+            } if *estilo != Estilo::Normal && fin.1 > 0.0 => (fin.0, fin.1),
+            _ => continue,
+        };
+        for j in 0..bloques.len() {
+            if j == k {
+                continue;
+            }
+            if let Bloque::Forma {
+                x_pt,
+                y_pt,
+                ancho_pt,
+                alto_pt,
+                texto_dentro,
+                de_racimo,
+                ..
+            } = &bloques[j].0
+            {
+                let hueco = *y_pt - fin_y;
+                if *alto_pt <= 4.0
+                    && *ancho_pt >= 200.0
+                    && texto_dentro.is_empty()
+                    && !*de_racimo
+                    && hueco >= 2.0
+                    && hueco <= 1.5 * fin_tam.max(6.0)
+                    && *x_pt <= 80.0
+                {
+                    quitar.push(j);
+                    if let Bloque::Parrafo {
+                        espacio_despues_pt,
+                        ..
+                    } = &mut bloques[k].0
+                    {
+                        if *espacio_despues_pt > hueco {
+                            *espacio_despues_pt = hueco;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    quitar.sort_unstable();
+    quitar.dedup();
+    let n = quitar.len();
+    for j in quitar.into_iter().rev() {
+        bloques.remove(j);
+    }
+    n
 }
 
 /// (v0.47, WB-4) ¿La línea anterior al ancla de una región entra en
@@ -6329,6 +6446,12 @@ pub fn reconstruir(
         // es la del PDF). En diapositivas no se toca (la posición
         // absoluta manda). Va aquí, con los bloques ya definitivos,
         // antes de fondos_detras y del pase de anclaje.
+        // (v0.76, R78) Una sola línea bajo el título (ver
+        // quitar_linea_dibujada_titulo): va con los bloques ya
+        // definitivos, antes de anclar.
+        if config.modo == ModoSalida::Fiel {
+            quitar_linea_dibujada_titulo(&mut bloques_pagina);
+        }
         if !diapositiva {
             let x_margen = doc.margenes.3;
             for (b, _) in bloques_pagina.iter_mut() {
@@ -6397,11 +6520,22 @@ pub fn reconstruir(
                 .filter(|f| !f.texto.trim().is_empty() && f.angulo == 0.0 && !f.vertical)
                 .map(|f| (f.x, f.x + f.ancho, f.y - f.tamano, f.y + 0.3 * f.tamano))
                 .collect();
+            // (v0.76, R76) En una lámina de diagrama (modo fiel)
+            // los objetos del diagrama se anclan a la PÁGINA con
+            // sus coordenadas del PDF, no al párrafo portador:
+            // qué pasa — 51 objetos del árbol iban margin/paragraph
+            // y caían fuera de sitio al repaginar el flujo; por qué
+            // importa — la lámina ya cierra con salto (R58/R67), su
+            // geometría es la de la página y el ancla a párrafo
+            // solo añade el desplazamiento del portador. La prosa
+            // no entra: la señal exige pocos párrafos (≤12).
+            let diagrama = es_pagina_diagrama_bloques(&bloques_pagina);
             let (anclas, huecos, reanclados) = anclar_a_parrafo(
                 &mut bloques_pagina,
                 doc.margenes,
                 pagina.ancho_efectivo(),
                 Some(&cajas_texto),
+                diagrama,
             );
             reporte.anclas_a_parrafo += anclas;
             reporte.huecos_fotos += huecos;
@@ -6586,52 +6720,7 @@ pub fn reconstruir(
         // así que sin salto la sección siguiente se encimaba con
         // el diagrama al repaginar. Cada página del PDF cierra con
         // salto, como una diapositiva.
-        let cajas_con_nombre = bloques_pagina
-            .iter()
-            .filter(|(b, _)| {
-                matches!(b, Bloque::Forma { texto_dentro, .. } if !texto_dentro.is_empty())
-            })
-            .count();
-        let parrafos_texto = bloques_pagina
-            .iter()
-            .filter(|(b, _)| match b {
-                Bloque::Parrafo { corridas, .. } => {
-                    corridas.iter().any(|c| !c.texto.trim().is_empty())
-                }
-                _ => false,
-            })
-            .count();
-        // (v0.74, R67) La señal de diagrama se amplía: una lámina
-        // de cadenas (rótulos unidos por flechas, pocas cajas con
-        // nombre porque los nombres van en el flujo o en la
-        // rejilla) también es página de diagrama — sin salto, su
-        // contenido anclado se corría a la página anterior al
-        // repaginar (medido con la métrica renderizada R63).
-        let formas_total = bloques_pagina
-            .iter()
-            .filter(|(b, _)| matches!(b, Bloque::Forma { .. }))
-            .count();
-        let tablas_total = bloques_pagina
-            .iter()
-            .filter(|(b, _)| matches!(b, Bloque::Tabla { .. }))
-            .count();
-        let flechas = bloques_pagina
-            .iter()
-            .map(|(b, _)| match b {
-                Bloque::Parrafo { corridas, .. } => corridas
-                    .iter()
-                    .map(|c| c.texto.chars().filter(|ch| *ch == '→' || *ch == '↓').count())
-                    .sum::<usize>(),
-                _ => 0,
-            })
-            .sum::<usize>();
-        let pagina_diagrama = pagina_de_diagrama(
-            cajas_con_nombre,
-            parrafos_texto,
-            formas_total,
-            tablas_total,
-            flechas,
-        );
+        let pagina_diagrama = es_pagina_diagrama_bloques(&bloques_pagina);
         let salto_necesario = config.modo != ModoSalida::Fiel
             || pagina_diagrama
             || salto_pagina_necesario(
@@ -7732,6 +7821,7 @@ mod pruebas_pagina_capitulo {
                     espacio_antes_pt: 0.0,
                     texto_dentro: Vec::new(),
                     de_racimo: false,
+                punteado: None,
                 },
                 -5.2,
             ),
@@ -7833,6 +7923,7 @@ mod pruebas_pagina_capitulo {
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
                 de_racimo: false,
+            punteado: None,
             },
             -5.2,
         )
@@ -8335,6 +8426,7 @@ mod pruebas_pagina_capitulo {
             rect_original: pintado,
             grupo_multicolor: None,
             de_racimo: false,
+        punteado: None,
         }
     }
 
@@ -8957,6 +9049,7 @@ mod pruebas_marco_imagen {
             rect_original: None,
             grupo_multicolor: None,
             de_racimo: false,
+        punteado: None,
         }
     }
 
@@ -13472,6 +13565,7 @@ mod pruebas_pie_columna {
                     espacio_antes_pt: 0.0,
                     texto_dentro: Vec::new(),
                     de_racimo: false,
+                punteado: None,
                 },
                 73.6,
             ),
@@ -13544,6 +13638,7 @@ mod pruebas_pie_columna {
                     espacio_antes_pt: 0.0,
                     texto_dentro: Vec::new(),
                     de_racimo: false,
+                punteado: None,
                 },
                 180.0,
             ),
@@ -13727,6 +13822,7 @@ mod pruebas_anclas {
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
                 de_racimo: false,
+            punteado: None,
             },
             -5.2,
         )
@@ -14347,6 +14443,7 @@ mod pruebas_anclas {
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
                 de_racimo: false,
+            punteado: None,
             },
             y,
         )
@@ -14475,7 +14572,7 @@ mod pruebas_anclas {
             1
         );
         let (_, _, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(reanclados, 1);
         let rect = bloques
             .iter()
@@ -14509,7 +14606,7 @@ mod pruebas_anclas {
             1
         );
         let (_, _, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(reanclados, 1);
         let rect = bloques
             .iter()
@@ -14540,7 +14637,7 @@ mod pruebas_anclas {
             1
         );
         let (_, _, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(reanclados, 1, "se re-ancla a su pie, sin devolver el panel");
         let rect = bloques
             .iter()
@@ -14573,7 +14670,7 @@ mod pruebas_anclas {
             1
         );
         let (_, _, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(reanclados, 1, "se re-ancla a su pie, sin recortar arriba");
         let rect = bloques
             .iter()
@@ -14604,7 +14701,7 @@ mod pruebas_anclas {
             1
         );
         let (_, _, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(reanclados, 1, "se re-ancla a su pie, sin devolver el panel");
         let rect = bloques
             .iter()
@@ -14640,7 +14737,7 @@ mod pruebas_anclas {
             1
         );
         let (_, _, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(reanclados, 1, "se re-ancla a su pie, en barra");
         let rect = bloques
             .iter()
@@ -14698,6 +14795,7 @@ mod pruebas_anclas {
             (53.0, 51.0, 53.0, 53.0),
             612.0,
             Some(&cajas_fuera),
+            false,
         );
         assert_eq!(reanclados, 1);
         assert!(
@@ -14716,6 +14814,7 @@ mod pruebas_anclas {
             (53.0, 51.0, 53.0, 53.0),
             612.0,
             Some(&cajas_dentro),
+            false,
         );
         assert_eq!(reanclados, 1, "se re-ancla a su pie, sin devolver el panel");
         assert!(
@@ -14786,7 +14885,7 @@ mod pruebas_anclas {
             }
         }
         let (n, huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(n, 2);
         assert_eq!(huecos, 1);
         assert_eq!(reanclados, 0, "sin fondos, nada que re-anclar");
@@ -14830,7 +14929,7 @@ mod pruebas_anclas {
             }
         }
         let (n, huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(n, 1);
         assert_eq!(huecos, 0, "el texto lateral no reserva hueco");
         assert_eq!(reanclados, 0, "sin fondos, nada que re-anclar");
@@ -14874,6 +14973,7 @@ mod pruebas_anclas {
                     espacio_antes_pt: 0.0,
                     texto_dentro: Vec::new(),
                     de_racimo: false,
+                punteado: None,
                 },
                 100.0,
             ),
@@ -14902,7 +15002,7 @@ mod pruebas_anclas {
             parrafo("Las cuatro formas son vectores", 380.0, 392.0, 10.0, 12.0),
         ];
         let (n, huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (57.0, 57.0, 57.0, 57.0), 595.0, None);
+            anclar_a_parrafo(&mut bloques, (57.0, 57.0, 57.0, 57.0), 595.0, None, false);
         assert_eq!(n, 2, "forma + cuadro convertidos a en línea");
         assert_eq!(huecos, 0, "en línea no se reserva hueco");
         assert_eq!(reanclados, 0, "sin fondos, nada que re-anclar");
@@ -14959,6 +15059,7 @@ mod pruebas_anclas {
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
                 de_racimo: false,
+            punteado: None,
             },
             lista_y,
         )
@@ -14995,7 +15096,7 @@ mod pruebas_anclas {
             leyenda_sombreada("Figura 47.3. Mapa.", 300.0, 330.0),
         ];
         let (n, huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(n, 1);
         assert_eq!(huecos, 0);
         assert_eq!(reanclados, 1);
@@ -15033,7 +15134,7 @@ mod pruebas_anclas {
         // interior recortaría el fondo. La caja lo exonera.
         let cajas_titulo = [(407.0, 484.0, 190.0, 213.0)];
         let (_n, _huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, Some(&cajas_titulo));
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, Some(&cajas_titulo), false);
         assert_eq!(reanclados, 1);
         let pos_fondo = bloques.iter().position(|(b, _)| es_fondo(b)).unwrap();
         if let Bloque::Forma { x_pt, y_pt, .. } = &bloques[pos_fondo].0 {
@@ -15072,7 +15173,7 @@ mod pruebas_anclas {
         // caja medida lo exonera del chequeo de interior.
         let cajas_titulo = [(407.0, 484.0, 190.0, 213.0)];
         let (_n, _huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, Some(&cajas_titulo));
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, Some(&cajas_titulo), false);
         assert_eq!(reanclados, 1);
         let pos_fondo = bloques.iter().position(|(b, _)| es_fondo(b)).unwrap();
         if let Bloque::Forma { y_pt, .. } = &bloques[pos_fondo].0 {
@@ -15114,7 +15215,7 @@ mod pruebas_anclas {
         // caja medida lo exonera del chequeo de interior.
         let cajas_titulo = [(407.0, 484.0, 190.0, 213.0)];
         let (_n, _huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, Some(&cajas_titulo));
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, Some(&cajas_titulo), false);
         assert_eq!(reanclados, 1);
         let pos_fondo = bloques.iter().position(|(b, _)| es_fondo(b)).unwrap();
         if let Bloque::Forma { y_pt, .. } = &bloques[pos_fondo].0 {
@@ -15150,7 +15251,7 @@ mod pruebas_anclas {
             }
         }
         let (_n, huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(huecos, 1, "el hueco de la foto se reserva");
         assert_eq!(reanclados, 1);
         let pos_fondo = bloques.iter().position(|(b, _)| es_fondo(b)).unwrap();
@@ -15178,7 +15279,7 @@ mod pruebas_anclas {
             leyenda_sombreada("Figura 23.2. Segunda.", 400.0, 430.0),
         ];
         let (_n, _huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(reanclados, 0, "dos pies en el tramo: no se toca");
         assert!(es_fondo(&bloques[0].0), "el fondo sigue el primero");
         if let Bloque::Forma { y_pt, .. } = &bloques[0].0 {
@@ -15202,7 +15303,7 @@ mod pruebas_anclas {
             *sangria_izquierda_pt = Some(353.8);
         }
         let (_n, _huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(reanclados, 0, "el pie es de la otra columna");
         assert!(es_fondo(&bloques[0].0), "el fondo sigue el primero");
     }
@@ -15217,7 +15318,7 @@ mod pruebas_anclas {
             leyenda_sombreada("Figura 47.3. Mapa.", 300.0, 330.0),
         ];
         let (_n, _huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(reanclados, 0, "el fondo no termina en el pie");
         assert!(es_fondo(&bloques[0].0), "el fondo sigue el primero");
     }
@@ -15255,7 +15356,7 @@ mod pruebas_anclas {
             tabla_minima(80.0),
         ];
         let (n, huecos, reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(n, 1);
         assert_eq!(huecos, 0);
         assert_eq!(reanclados, 0, "el pie vive en la tabla, no es pie suelto");
@@ -15277,7 +15378,7 @@ mod pruebas_anclas {
             parrafo("Cuerpo tras la banda.", 90.0, 102.0, 10.0, 12.0),
         ];
         let (_n, _huecos, _reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         if let Bloque::Forma { y_pt, .. } = &bloques[0].0 {
             assert!((*y_pt - 7.6).abs() < 0.1, "dy={}", y_pt);
         } else {
@@ -15296,7 +15397,7 @@ mod pruebas_anclas {
             tabla_minima(80.0),
         ];
         let (_n, _huecos, _reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         if let Bloque::Forma { y_pt, .. } = &bloques[0].0 {
             assert!((*y_pt - 106.4).abs() < 0.1, "dy={}", y_pt);
         } else {
@@ -15334,7 +15435,7 @@ mod pruebas_anclas {
             parrafo("Texto siguiente.", 700.0, 712.0, 10.0, 12.0),
         ];
         let (n, huecos, _reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(n, 2, "las dos imágenes agrupadas se convierten");
         assert_eq!(huecos, 1, "un espaciador reserva la altura de la fila");
         if let Bloque::Dibujo { x_pt, y_pt, .. } = &bloques[1].0 {
@@ -15381,7 +15482,7 @@ mod pruebas_anclas {
             parrafo("Texto siguiente.", 700.0, 712.0, 10.0, 12.0),
         ];
         let (n, huecos, _reanclados) =
-            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None);
+            anclar_a_parrafo(&mut bloques, (53.0, 51.0, 53.0, 53.0), 612.0, None, false);
         assert_eq!(n, 0);
         assert_eq!(huecos, 0);
         if let Bloque::Dibujo { x_pt, y_pt, .. } = &bloques[1].0 {

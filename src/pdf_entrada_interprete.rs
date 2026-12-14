@@ -632,6 +632,11 @@ impl<'a> Interprete<'a> {
             rect_original: None,
             grupo_multicolor: None,
             de_racimo: false,
+            punteado: if con_trazo {
+                self.estado.patron_punteado
+            } else {
+                None
+            },
         })
     }
 
@@ -1120,6 +1125,27 @@ impl<'a> Interprete<'a> {
             "w" => {
                 if let Some(Token::Numero(v)) = pila.first() {
                     e.ancho_linea = v.max(0.0);
+                }
+            }
+            "d" => {
+                // Patrón punteado (v0.76, R78): [trazo hueco ...]
+                // fase d. Array vacío = sólido. Se guarda el
+                // primer par (el que define dash/dot en Word).
+                if let Some(Token::Array(items)) = pila.first() {
+                    let nums: Vec<f32> = items
+                        .iter()
+                        .filter_map(|t| match t {
+                            Token::Numero(v) => Some(*v),
+                            _ => None,
+                        })
+                        .collect();
+                    e.patron_punteado = if nums.len() >= 2 && nums[0] > 0.0 {
+                        Some((nums[0], nums[1].max(0.0)))
+                    } else if nums.len() == 1 && nums[0] > 0.0 {
+                        Some((nums[0], nums[0]))
+                    } else {
+                        None
+                    };
                 }
             }
             "g" => {

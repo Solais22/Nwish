@@ -1,7 +1,7 @@
 //! Herramienta de prueba de Nwish.
 //! Uso:
 //!   nwish entrada.docx salida.pdf [--fuentes DIR] [--log archivo.log]
-//!   nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos] [--verificar-render]
+//!   nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos] [--sin-verificar-render]
 //!   nwish verificar-render original.pdf convertido.docx
 //!
 //! Con `--verificar-render` (v0.74, R63), tras convertir, el
@@ -151,7 +151,7 @@ fn main() {
     }
     if args.len() < 3 {
         eprintln!("Uso: nwish entrada.docx salida.pdf [--fuentes DIR] [--log archivo.log]");
-        eprintln!("     nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos] [--verificar-render]");
+        eprintln!("     nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos] [--sin-verificar-render]");
         eprintln!("     nwish verificar-render original.pdf convertido.docx");
         exit(3);
     }
@@ -231,7 +231,7 @@ fn verificar_render_cli(args: &[String]) {
 
 fn pdf_a_word(args: &[String]) {
     if args.len() < 4 {
-        eprintln!("Uso: nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos] [--verificar-render]");
+        eprintln!("Uso: nwish pdf-a-word entrada.pdf salida.docx [--modo fiel|limpio] [--password <contraseña>] [--log archivo.log] [--vera-ojos] [--sin-verificar-render]");
         exit(3);
     }
     let entrada = PathBuf::from(&args[2]);
@@ -239,7 +239,13 @@ fn pdf_a_word(args: &[String]) {
     let mut contrasena: Option<String> = None;
     let mut modo = ModoSalida::Fiel;
     let mut vera_ojos = false;
-    let mut verificar_render = false;
+    // (v0.76, R79) La verificación renderizada corre POR DEFECTO
+    // en el CLI: qué pasa — decía «Sin errores» sin haber
+    // renderizado; por qué importa — los defectos de cápsula
+    // vacía solo se ven en el render. Sin renderizador, el
+    // reporte declara la métrica no medida (nunca inventada).
+    // --sin-verificar-render la apaga.
+    let mut verificar_render = true;
     let mut i = 4;
     while i < args.len() {
         if args[i] == "--password" && i + 1 < args.len() {
@@ -250,6 +256,9 @@ fn pdf_a_word(args: &[String]) {
             i += 1;
         } else if args[i] == "--verificar-render" {
             verificar_render = true;
+            i += 1;
+        } else if args[i] == "--sin-verificar-render" {
+            verificar_render = false;
             i += 1;
         } else if args[i] == "--modo" && i + 1 < args.len() {
             match parse_modo(&args[i + 1]) {

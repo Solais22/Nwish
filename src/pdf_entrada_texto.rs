@@ -1823,6 +1823,10 @@ pub(crate) struct EstadoTexto {
     pub(crate) color_trazo: (f32, f32, f32),
     /// Ancho de línea vigente (operador w), en puntos. 1.0 por defecto.
     pub(crate) ancho_linea: f32,
+    /// Patrón punteado vigente (operador d, v0.76 R78): (trazo,
+    /// hueco) en puntos del primer par del array; None = sólido
+    /// (array vacío). Sin esto todo trazo salía sólido.
+    pub(crate) patron_punteado: Option<(f32, f32)>,
     /// Modo de renderizado de texto vigente (operador Tr): 0 = relleno,
     /// 1 = trazo, 2 = relleno + trazo, 3 = invisible. Los modos 1 y 2
     /// engrosan el glifo: es la negrita sintética que usan algunos
@@ -1867,6 +1871,7 @@ impl EstadoTexto {
             color_texto: (0.0, 0.0, 0.0),
             color_trazo: (0.0, 0.0, 0.0),
             ancho_linea: 1.0,
+            patron_punteado: None,
             modo_renderizado: 0,
             elevacion: 0.0,
             espacio_color: EspacioColorResuelto::Rgb,

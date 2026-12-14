@@ -3367,6 +3367,7 @@ pub(crate) fn bloque_dibujo(
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
                 de_racimo: dib.de_racimo,
+                punteado: dib.punteado,
             })
         }
         None => {
@@ -4206,6 +4207,7 @@ mod pruebas_fondo_medido_v046 {
             rect_original: None,
             grupo_multicolor: None,
             de_racimo: false,
+        punteado: None,
         }
     }
 

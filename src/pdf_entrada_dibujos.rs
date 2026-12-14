@@ -282,7 +282,7 @@ pub fn agrupar_dibujos_densos(
     let salida = if config.modo == ModoSalida::Fiel {
         let mut expandida: Vec<DibujoVectorial> = Vec::with_capacity(salida.len());
         for d in &salida {
-            match descomponer_racimo(d) {
+            match descomponer_racimo(d, fragmentos) {
                 Some(formas) => expandida.extend(formas),
                 None => expandida.push(d.clone()),
             }
@@ -331,7 +331,10 @@ pub(crate) const MAX_FORMAS_RACIMO: usize = 128;
 /// subcamino solo no cabe en un custGeom (partirlo rompería su
 /// cierre y su relleno) o si un miembro es a su vez un racimo
 /// multicolor (no ocurre en las fases 2/3; ante la duda, imagen).
-fn descomponer_racimo(d: &DibujoVectorial) -> Option<Vec<DibujoVectorial>> {
+fn descomponer_racimo(
+    d: &DibujoVectorial,
+    fragmentos: &[Fragmento],
+) -> Option<Vec<DibujoVectorial>> {
     if d.forma.is_some() {
         return None;
     }
@@ -370,7 +373,7 @@ fn descomponer_racimo(d: &DibujoVectorial) -> Option<Vec<DibujoVectorial>> {
         /// el nombre que lleva dentro pueda emitirse en su
         /// txbxContent y viaje con ella. El resto de miembros se
         /// agrupa por rachas con la caja del racimo.
-        caja_propia: Option<&'a DibujoVectorial>,
+        caja_propia: Option<(f32, f32, f32, f32)>,
     }
     let mut rachas: Vec<Racha> = Vec::new();
     let mut puntos_total = 0usize;
@@ -382,9 +385,73 @@ fn descomponer_racimo(d: &DibujoVectorial) -> Option<Vec<DibujoVectorial>> {
                 return None;
             }
             puntos_total += poli.len();
-            if puntos_total > MAX_PUNTOS_RACIMO_DESCOMPUESTO {
+            // Tope duro: con cajas de diagrama propias se admite
+            // hasta 4x (cada cápsula es una forma; el escritor la
+            // reduce a roundRect). Sin cajas manda el tope R57,
+            // aplicado abajo con el conteo de cajas.
+            if puntos_total > 4 * MAX_PUNTOS_RACIMO_DESCOMPUESTO {
                 return None;
             }
+        }
+        // (v0.76, R77) Racimo monocromo de cápsulas: qué pasa —
+        // la fase 1 agrupa las cápsulas de una lámina (misma
+        // pintura, cercanas) en UN dibujo sin grupo_multicolor,
+        // con una polilínea cerrada por cápsula; por qué importa
+        // — sin miembros no había cajas propias, el racimo
+        // superaba el tope de puntos y salía como una sola
+        // imagen con los nombres como párrafos aparte. Cada
+        // subcamino cerrado de tamaño caja es una cápsula con su
+        // caja propia (la palabra contenida la recoge luego
+        // recoger_nombres_en_cajas, forma superior que la
+        // contiene). La guarda de texto dentro se aplica abajo.
+        if d.grupo_multicolor.is_none() && m.polilineas.len() >= 8 {
+            let mut orden_poli = m.orden;
+            for poli in &m.polilineas {
+                orden_poli += 1;
+                let (mut x0, mut y0, mut x1, mut y1) =
+                    (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for &(x, y) in poli {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+                let cerrado = poli.len() >= 4
+                    && ((poli[0].0 - poli[poli.len() - 1].0).powi(2)
+                        + (poli[0].1 - poli[poli.len() - 1].1).powi(2))
+                    .sqrt()
+                        <= 0.05;
+                let (ancho, alto) = (x1 - x0, y1 - y0);
+                if cerrado
+                    && (22.0..=320.0).contains(&ancho)
+                    && (12.0..=90.0).contains(&alto)
+                {
+                    rachas.push(Racha {
+                        pintura: m,
+                        orden: orden_poli,
+                        subcaminos: vec![
+                            poli.iter().map(|(x, y)| (x - x0, y - y0)).collect(),
+                        ],
+                        puntos: poli.len(),
+                        caja_propia: Some((d.x + x0, d.y + y0, ancho, alto)),
+                    });
+                } else {
+                    match rachas.last_mut() {
+                        Some(r) if r.caja_propia.is_none() => {
+                            r.subcaminos.push(poli.clone());
+                            r.puntos += poli.len();
+                        }
+                        _ => rachas.push(Racha {
+                            pintura: m,
+                            orden: orden_poli,
+                            subcaminos: vec![poli.clone()],
+                            puntos: poli.len(),
+                            caja_propia: None,
+                        }),
+                    }
+                }
+            }
+            continue;
         }
         let es_caja = d.grupo_multicolor.is_some()
             && m.polilineas.len() == 1
@@ -402,7 +469,7 @@ fn descomponer_racimo(d: &DibujoVectorial) -> Option<Vec<DibujoVectorial>> {
                 orden: m.orden,
                 subcaminos: m.polilineas.clone(),
                 puntos: puntos_m,
-                caja_propia: Some(m),
+                caja_propia: Some((m.x, m.y, m.ancho_pt, m.alto_pt)),
             });
             continue;
         }
@@ -447,6 +514,32 @@ fn descomponer_racimo(d: &DibujoVectorial) -> Option<Vec<DibujoVectorial>> {
     if puntos_total <= MAX_PUNTOS_FORMA_LIBRE || cajas < 8 {
         return None;
     }
+    if puntos_total > MAX_PUNTOS_RACIMO_DESCOMPUESTO && cajas < 8 {
+        return None;
+    }
+    // (v0.76, R77) Guarda del monocromo: la mayoría de las cajas
+    // debe llevar texto dentro (un nombre); un racimo de
+    // polígonos cerrados sin rótulos (un mapa, un patrón) no es
+    // una lámina de cápsulas y sigue como imagen.
+    if d.grupo_multicolor.is_none() {
+        let con_texto = rachas
+            .iter()
+            .filter_map(|r| r.caja_propia)
+            .filter(|&(x, y, ancho, alto)| {
+                fragmentos.iter().any(|f| {
+                    if f.texto.trim().is_empty() {
+                        return false;
+                    }
+                    let cx = f.x + f.ancho / 2.0;
+                    let cy = f.y - f.tamano / 2.0;
+                    cx >= x && cx <= x + ancho && cy >= y && cy <= y + alto
+                })
+            })
+            .count();
+        if con_texto * 2 < cajas {
+            return None;
+        }
+    }
     // Una forma por racha, partida por subcaminos si la racha no
     // cabe en un custGeom.
     let mut formas: Vec<DibujoVectorial> = Vec::new();
@@ -463,7 +556,7 @@ fn descomponer_racimo(d: &DibujoVectorial) -> Option<Vec<DibujoVectorial>> {
                 return None;
             }
             let (fx, fy, fancho, falto, de_racimo) = match r.caja_propia {
-                Some(m) => (m.x, m.y, m.ancho_pt, m.alto_pt, false),
+                Some((x, y, ancho, alto)) => (x, y, ancho, alto, false),
                 None => (d.x, d.y, d.ancho_pt, d.alto_pt, true),
             };
             formas.push(DibujoVectorial {
@@ -489,6 +582,7 @@ fn descomponer_racimo(d: &DibujoVectorial) -> Option<Vec<DibujoVectorial>> {
                 rect_original: d.rect_original,
                 grupo_multicolor: None,
                 de_racimo,
+                punteado: r.pintura.punteado,
             });
             Some(())
         };
@@ -641,6 +735,7 @@ fn agrupar_densos_monocromo(
                 rect_original: None,
                 grupo_multicolor: None,
                 de_racimo: false,
+            punteado: None,
             });
             agrupados += g.len();
             racimos += 1;
@@ -860,6 +955,7 @@ fn agrupar_logos_multicolor(
                     miembros.iter().map(|&i| dibujos[i].clone()).collect(),
                 ),
                 de_racimo: false,
+            punteado: None,
             },
         ));
         agrupados += miembros.len();
@@ -1162,6 +1258,7 @@ fn agrupar_compuestos_multicolor(
                 rect_original: None,
                 grupo_multicolor: Some(g.iter().map(|&i| dibujos[i].clone()).collect()),
                 de_racimo: false,
+            punteado: None,
             },
         ));
         agrupados += g.len();
@@ -1923,6 +2020,7 @@ mod pruebas_logos {
             rect_original: None,
             grupo_multicolor: None,
             de_racimo: false,
+        punteado: None,
         }
     }
 
@@ -2919,6 +3017,7 @@ mod pruebas_formas_v051 {
             rect_original: None,
             grupo_multicolor: None,
             de_racimo: false,
+        punteado: None,
         }
     }
 
@@ -3136,6 +3235,7 @@ mod pruebas_formas_v051 {
             rect_original: None,
             grupo_multicolor: None,
             de_racimo: false,
+        punteado: None,
         }
     }
 
@@ -3214,6 +3314,7 @@ mod pruebas_formas_v051 {
             rect_original: None,
             grupo_multicolor: None,
             de_racimo: false,
+        punteado: None,
         }
     }
 
@@ -3249,7 +3350,7 @@ mod pruebas_formas_v051 {
         let mut racimo = dibujo_prueba(50.0, 90.0, 450.0, 120.0, (0, 0, 0), None, false, None, 0);
         racimo.polilineas = vec![];
         racimo.grupo_multicolor = Some(miembros);
-        let salida = descomponer_racimo(&racimo).expect("el racimo denso con cajas se descompone");
+        let salida = descomponer_racimo(&racimo, &[]).expect("el racimo denso con cajas se descompone");
         let cajas = salida.iter().filter(|d| !d.de_racimo).count();
         let hermanas = salida.iter().filter(|d| d.de_racimo).count();
         assert_eq!(cajas, 8, "cada caja sale forma propia");
@@ -3279,6 +3380,6 @@ mod pruebas_formas_v051 {
         let mut racimo = dibujo_prueba(50.0, 90.0, 450.0, 120.0, (0, 0, 0), None, false, None, 0);
         racimo.polilineas = vec![];
         racimo.grupo_multicolor = Some(miembros);
-        assert!(descomponer_racimo(&racimo).is_none());
+        assert!(descomponer_racimo(&racimo, &[]).is_none());
     }
 }

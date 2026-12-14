@@ -405,6 +405,7 @@ mod pruebas_raster {
             rect_original: None,
             grupo_multicolor: None,
             de_racimo: false,
+        punteado: None,
         }
     }
 
@@ -431,6 +432,7 @@ mod pruebas_raster {
             rect_original: None,
             grupo_multicolor: Some(vec![rojo, azul]),
             de_racimo: false,
+        punteado: None,
         };
         let png = rasterizar_dibujo(&grupo, &Config::default()).unwrap().expect("el grupo debe rasterizar");
         let img = image::load_from_memory(&png).unwrap().to_rgba8();

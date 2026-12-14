@@ -196,6 +196,8 @@ pub enum ElementoFila {
         /// Hueco medido del PDF antes de esta forma (v0.27): igual
         /// que en Imagen.
         hueco_antes_pt: f32,
+        /// (v0.76, R78) Trazo punteado (operador d); None = sólido.
+        punteado: Option<(f32, f32)>,
     },
 }
 
@@ -554,6 +556,9 @@ pub enum Bloque {
         /// «Racimo N» para que la geometría del borrador la
         /// reconozca. false = forma normal.
         de_racimo: bool,
+        /// (v0.76, R78) Trazo punteado del PDF (operador d):
+        /// (trazo, hueco) en pt; None = sólido.
+        punteado: Option<(f32, f32)>,
     },
     /// Cuadro de texto real de Word (v0.11): el texto de un rectángulo
     /// dibujado del PDF (o de una anotación /FreeText) va dentro de un

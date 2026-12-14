@@ -2241,6 +2241,10 @@ pub(crate) fn anclar_a_parrafo(
     margenes: (f32, f32, f32, f32),
     ancho_pagina: f32,
     cajas_texto: Option<&[(f32, f32, f32, f32)]>,
+    // (v0.76, R76) Lámina de diagrama: los objetos relativos se
+    // quedan en coordenadas de página (ancla page), reservando
+    // igualmente su altura en el flujo con el espaciador.
+    pagina_diagrama: bool,
 ) -> (usize, usize, usize) {
     fn es_portador(b: &Bloque) -> bool {
         matches!(
@@ -2324,7 +2328,11 @@ pub(crate) fn anclar_a_parrafo(
     // (el bucle principal ya escribe dx/dy), y se aplican
     // DESPUÉS: mover el bloque no cambia los huecos que el bucle
     // ya reservó para las fotos.
-    let pares = detectar_fondos_a_su_pie(bloques, margenes, ancho_pagina, cajas_texto);
+    let pares = if pagina_diagrama {
+        Vec::new()
+    } else {
+        detectar_fondos_a_su_pie(bloques, margenes, ancho_pagina, cajas_texto)
+    };
     let mut convertidas = 0usize;
     let mut espaciadores = 0usize;
     let mut i = 0usize;
@@ -2412,7 +2420,7 @@ pub(crate) fn anclar_a_parrafo(
             }
             None => false,
         };
-        if abre_pagina && sin_fotos && sin_fondos_con_texto && reservaria_hueco {
+        if abre_pagina && sin_fotos && sin_fondos_con_texto && reservaria_hueco && !pagina_diagrama {
             for k in i..j {
                 match &mut bloques[k].0 {
                     Bloque::Forma { anclado, .. }
@@ -2438,6 +2446,23 @@ pub(crate) fn anclar_a_parrafo(
                 pie_fotos = Some(pie_fotos.map_or(pie, |p: f32| p.max(pie)));
             }
             if !es_relativa(&bloques[k].0) {
+                continue;
+            }
+            if pagina_diagrama {
+                // (v0.76, R76) Objeto de diagrama: conserva sus
+                // coordenadas absolutas de página y sale con
+                // relativeFrom="page" en X e Y. El pie ya se
+                // contó arriba para reservar su altura.
+                match &mut bloques[k].0 {
+                    Bloque::Forma { ancla_parrafo, .. }
+                    | Bloque::ImagenAnclada { ancla_parrafo, .. }
+                    | Bloque::Dibujo { ancla_parrafo, .. }
+                    | Bloque::CuadroTexto { ancla_parrafo, .. } => {
+                        *ancla_parrafo = false;
+                    }
+                    _ => {}
+                }
+                convertidas += 1;
                 continue;
             }
             // (v0.48, W1) Un fondo recortado que es el único portador
@@ -4226,6 +4251,7 @@ pub(crate) fn fusionar_forma_en_banda(
                 con_trazo,
                 polilineas: polilineas.clone(),
                 hueco_antes_pt: 0.0,
+                punteado: dib.punteado,
             },
         ));
         con_x.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -4522,6 +4548,7 @@ mod pruebas {
             espacio_antes_pt: 0.0,
             texto_dentro: Vec::new(),
             de_racimo: false,
+        punteado: None,
         }
     }
 
@@ -4821,6 +4848,7 @@ mod pruebas_fondos_pie_w4 {
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
                 de_racimo: false,
+            punteado: None,
             },
             y,
         )
@@ -5079,6 +5107,7 @@ mod pruebas_texto_en_formas {
                 espacio_antes_pt: 0.0,
                 texto_dentro: Vec::new(),
                 de_racimo: false,
+            punteado: None,
             },
             y,
         )
@@ -5691,6 +5720,7 @@ mod pruebas_etiquetas_en_dibujos {
                 espacio_antes_pt: 0.0,
                 texto_dentro: vec![],
                 de_racimo: false,
+            punteado: None,
             },
             y,
         )

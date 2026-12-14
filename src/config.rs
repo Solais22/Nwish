@@ -208,9 +208,11 @@ pub struct Config {
     /// Verificación contra el renderizado (v0.74, R63): tras
     /// escribir el .docx, renderizarlo con el renderizador de
     /// prueba (WordCraft CLI, dependencia externa declarada) y
-    /// contar desviaciones visibles en el reporte. Por defecto
-    /// NO: renderizar tarda y en el teléfono no hay renderizador;
-    /// sin activarla, el reporte declara la métrica no ejecutada.
+    /// contar desviaciones visibles en el reporte. En la
+    /// librería por defecto NO (en el teléfono no hay
+    /// renderizador); el CLI la activa por defecto desde v0.76
+    /// (R79) y sin renderizador el reporte declara la métrica
+    /// no medida, nunca inventada.
     pub verificar_render: bool,
 }
 

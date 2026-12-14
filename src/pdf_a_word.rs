@@ -1703,6 +1703,17 @@ fn convertir_pdf_a_word_interno(
         let vis = crate::verificacion_visual::verificar_visual(&paginas_expandidas, &docx, config);
         reporte.visual_media = vis.media;
         reporte.visual_peor_paginas = vis.peor;
+        // (v0.76, R79) Similitud baja = aviso declarado: qué pasa
+        // — el diagnóstico decía «Sin errores» con 53,8 % de
+        // similitud visual; por qué importa — una conversión así
+        // no es un éxito silencioso, es una conversión con
+        // desviaciones que revisar.
+        if vis.media < 85.0 && reporte.paginas > 0 {
+            reporte.avisos.push(format!(
+                "Verificación visual: similitud media baja ({:.1}% < 85%): el Word se aparta del PDF; revisa las páginas peores del reporte y la verificación renderizada.",
+                vis.media
+            ));
+        }
     }
     // Verificación contra el renderizado (v0.74, R63): si se pidió,
     // el borrador se renderiza con el renderizador de prueba y las

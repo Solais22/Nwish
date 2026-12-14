@@ -204,6 +204,24 @@ pub const ORDEN_SECTPR: &[&str] = &[
     "w:printerSettings", // 20
 ];
 
+
+/// Secuencia de los hijos de `wps:wsp` según `CT_WordprocessingShape`
+/// (v0.76, R73): qué pasa — hasta v0.75 el escritor emitía
+/// `bodyPr` antes de `txbx` en toda forma con texto (253 en el
+/// árbol, 171 en el pesado); por qué importa — el esquema exige
+/// `txbx` antes de `bodyPr` y un lector estricto (Word real)
+/// puede ignorar el texto de la forma y dejar la cápsula vacía,
+/// mientras los renderizadores tolerantes lo muestran. El
+/// validador lo vigila en cada parte XML antes de escribir.
+pub const ORDEN_WSP: &[&str] = &[
+    "wps:cNvPr",   // 0
+    "wps:cNvSpPr", // 1
+    "wps:spPr",    // 2
+    "wps:style",   // 3
+    "wps:txbx",    // 4
+    "wps:bodyPr",  // 5
+];
+
 /// Posición de un hijo en el esquema (`None` si no es hijo de `w:pPr`).
 pub fn rango_ppr(nombre: &str) -> Option<usize> {
     ORDEN_PPR.iter().position(|n| *n == nombre)
@@ -314,9 +332,16 @@ pub fn validar_orden_sectpr(xml: &str) -> Vec<String> {
     )
 }
 
-/// Valida en UNA sola pasada los seis padres que el escritor emite
+/// Valida el orden de los hijos de cada `wps:wsp`
+/// (CT_WordprocessingShape, v0.76 R73).
+pub fn validar_orden_wsp(xml: &str) -> Vec<String> {
+    validar_orden_multiples(xml, &[("wps:wsp", ORDEN_WSP, &[])])
+}
+
+/// Valida en UNA sola pasada los siete padres que el escritor emite
 /// con hijos ordenados por el esquema (v0.43, punto 10): `w:pPr`,
-/// `w:rPr`, `w:tblPr`, `w:trPr`, `w:tcPr` y `w:sectPr`. La puerta por
+/// `w:rPr`, `w:tblPr`, `w:trPr`, `w:tcPr`, `w:sectPr` y, desde
+/// v0.76 (R73), `wps:wsp`. La puerta por
 /// versión (`validar_xml`) usa esta función: un hijo fuera de orden
 /// en cualquiera de ellos ya no puede salir del motor.
 pub fn validar_orden_documento(xml: &str) -> Vec<String> {
@@ -333,6 +358,7 @@ pub fn validar_orden_documento(xml: &str) -> Vec<String> {
                 ORDEN_SECTPR,
                 &["w:headerReference", "w:footerReference"],
             ),
+            ("wps:wsp", ORDEN_WSP, &[]),
         ],
     )
 }
@@ -669,5 +695,24 @@ mod pruebas {
         let v = validar_orden_documento(xml);
         assert_eq!(v.len(), 1, "{:?}", v);
         assert!(v[0].contains("w:rPr") && v[0].contains("w:lang"), "{}", v[0]);
+    }
+
+    #[test]
+    fn validador_wsp_detecta_bodypr_antes_de_txbx() {
+        // v0.75: bodyPr antes de txbx en toda forma con texto.
+        let malo = "<w:document><w:body><w:p><w:r><w:drawing><a:graphic><a:graphicData><wps:wsp><wps:cNvPr id=\"1\" name=\"Forma 1\"/><wps:cNvSpPr txBox=\"1\"/><wps:spPr/><wps:style/><wps:bodyPr/><wps:txbx><w:txbxContent><w:p><w:r><w:t>Nombre</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></w:drawing></w:r></w:p></w:body></w:document>";
+        let v = validar_orden_wsp(malo);
+        assert_eq!(v.len(), 1, "{:?}", v);
+        assert!(v[0].contains("wps:txbx") && v[0].contains("wps:bodyPr"), "{}", v[0]);
+        // La puerta del documento también lo ve.
+        assert_eq!(validar_orden_documento(malo).len(), 1);
+        // Orden del esquema: sin violaciones (con y sin style).
+        let bueno = malo.replace("<wps:bodyPr/><wps:txbx>", "<wps:txbx>").replace("</wps:txbx></wps:wsp>", "</wps:txbx><wps:bodyPr/></wps:wsp>");
+        assert!(validar_orden_wsp(&bueno).is_empty(), "{:?}", validar_orden_wsp(&bueno));
+        let sin_style = bueno.replace("<wps:style/>", "");
+        assert!(validar_orden_wsp(&sin_style).is_empty());
+        // Forma sin texto: bodyPr solo al final, válido.
+        let vacia = "<wps:wsp><wps:cNvPr id=\"2\" name=\"Forma 2\"/><wps:cNvSpPr/><wps:spPr/><wps:style/><wps:bodyPr/></wps:wsp>";
+        assert!(validar_orden_wsp(vacia).is_empty());
     }
 }
