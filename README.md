@@ -6,11 +6,13 @@ de `.docx`, reconstrucción de líneas, párrafos, columnas y tablas, diseño
 y paginación, escritura de PDF y de `.docx`— está escrito en Rust en este
 repositorio, con reglas propias medidas documento a documento.
 
-**Estado:** la release publicada más reciente es la **v0.72.0** (ver
-[Releases](../../releases)), la primera desde la v0.63.0: reúne nueve
-versiones de trabajo (v0.64–v0.72) — VERA en 3 rondas, capas y
-relaciones, figuras y conectores nativos, y cada nombre dentro de su
-caja en los diagramas. Licencia: **Apache License 2.0** (ver `LICENSE`).
+**Estado:** la release publicada más reciente es la **v0.75.0** (ver
+[Releases](../../releases)): reúne tres versiones de trabajo desde la
+v0.72.0 — arcos verdaderos y formas predefinidas de Word, verificación
+del documento renderizado con reinterpretación semántica de VERA,
+unidad de diagrama por contención, correspondencia de páginas e índice
+de marcadores del PDF heredado como navegación del Word. Licencia:
+**Apache License 2.0** (ver `LICENSE`).
 
 ![Diagrama del proceso de Nwish con las 3 rondas de VERA](demo/proceso/diagrama-proceso.svg)
 
@@ -19,7 +21,8 @@ caja en los diagramas. Licencia: **Apache License 2.0** (ver `LICENSE`).
 La serie usa una hoja cargada de contenido —la página 6 de un artículo
 científico público de 32 páginas a dos columnas (OmniDocBench,
 arXiv:2412.07626), con cuatro tablas de resultados y texto a dos
-columnas— convertida con el binario v0.72 en modo fiel. Los renders del
+columnas— convertida con el binario v0.72 en modo fiel (la serie ilustra el
+proceso; las cifras vigentes de la v0.75 están en «Lo nuevo»). Los renders del
 Word son de **WordCraft** (renderizador de prueba); el documento final se
 comprueba en Microsoft Word real, que puede paginar distinto.
 
@@ -78,6 +81,30 @@ hace todavía».
 
 ![Original contra Word convertido](demo/proceso/paso7-lado-a-lado.svg)
 
+## Lo nuevo en la v0.75 (desde la v0.72)
+
+- **v0.73**: arcos verdaderos en las cápsulas redondeadas (el documento
+  de diagrama de prueba bajó de 754 a 131 KB con el mismo contenido),
+  rectángulo de texto de la forma corregido, nombres largos sin partir
+  y bordes de anillo sin negro sólido.
+- **v0.74**: verificación renderizada (las desviaciones visibles se
+  cuentan en el reporte), primera reinterpretación semántica de VERA y
+  escalera de formas predefinidas de Word. En el documento de diagrama:
+  tablas inventadas 11 → 0, palabras en página distinta 23 → 0,
+  desviaciones visibles 36 → 20.
+- **v0.75**: unidad de diagrama por contención, correspondencia de
+  páginas (paso medido exacto; láminas de diagrama con salto) e índice
+  de marcadores heredado. Desviaciones visibles del documento de
+  diagrama 20 → 12, formas con texto 187 → 194, todo el texto real y
+  editable, 0 tablas inventadas.
+
+Medido en el documento científico de prueba (32 páginas, dos
+columnas): 13.623 de 13.799 palabras en el Word, 45 tablas reales,
+505 de 524 trazos como forma nativa editable, índice de marcadores
+heredado con sus 24 entradas. **Límite declarado:** la paginación
+sigue en 43 páginas en el render de prueba frente a 32 del PDF;
+forzar un interlineado menor la bajaría falseando el PDF y se rechazó.
+
 ## Qué hace
 
 - **PDF → Word** (`.pdf` → `.docx`): extrae el texto con su posición, lo
@@ -107,6 +134,20 @@ hace todavía».
   dentro de una figura cerrada va **dentro de la forma** y viaja con
   ella (v0.72). Los paneles de fondo quedan detrás del texto y las
   etiquetas se atan a su figura (v0.65).
+- **Formas predefinidas y verificación renderizada** (v0.73–v0.74):
+  las cápsulas redondeadas salen con arcos verdaderos y como forma
+  predefinida de Word (rectángulo redondeado, óvalo, rombo…) conservando
+  colores, contorno y texto dentro; el borrador se renderiza con el
+  renderizador de prueba y las desviaciones visibles se cuentan con
+  número en el reporte, y VERA puede ordenar reinterpretar el tipo de
+  un elemento (una tabla que no es tabla, un texto que pertenece a una
+  forma) dentro de sus 3 rondas.
+- **Unidad de diagrama e índice heredado** (v0.75): una fila de textos
+  que en el PDF vive cada uno dentro de su forma cerrada se reparte,
+  cada texto dentro de su forma, todo o nada; el paso medido entre
+  renglones se emite exacto y las láminas de diagrama cierran con
+  salto; el índice de marcadores del PDF (`/Outlines`) entra como
+  marcadores de navegación del Word, sin inventar un índice visible.
 - **Nunca inventa contenido**: si el PDF no trae índice, el Word no
   trae índice. Cada arreglo del motor es una regla general para
   cualquier PDF, medida en documentos de control y corpus de
@@ -134,12 +175,13 @@ hace todavía».
 
 ## Ejemplo visual (demo de 3 páginas)
 
-![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.72](demo/antes-despues.svg)
+![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.75](demo/antes-despues.svg)
 
 El demo de 3 páginas sobre el propio motor (encabezados, tabla, figura,
 formas vectoriales, fotos y listas) se regenera con cada versión y se
 puede ver página por página en [EJEMPLO.html](EJEMPLO.html). La imagen
-de arriba es el render de la v0.72: las tablas y las formas nativas
+de arriba es el render de la v0.75 (re-renderizado con el binario
+v0.75, no reetiquetado): las tablas y las formas nativas
 salen en su sitio, y el límite de paginación se ve tal cual — pagina
 en 4 páginas frente a 3 del original, declarado sin maquillar.
 
@@ -222,7 +264,8 @@ Los permisos del documento (`/Perms`) se leen pero no se imponen.
 cargo test --release
 ```
 
-La suite tiene **723 pruebas de biblioteca + 11 + 2 + 11 del binario** (v0.72,
+La suite tiene **745 pruebas de biblioteca + 12 + 2 + 11 del binario** (v0.75,
+suite pública en frío desde el zip del release,
 0 fallos). La mayoría son pruebas unitarias autocontenidas; unas pocas
 necesitan archivos de prueba que **no forman parte de este repositorio**
 y se saltan si no están:
@@ -273,7 +316,7 @@ credenciales de ningún servicio.
 
 ## Documentación
 
-- `TESTS.md` — resultados de pruebas anonimizados (v0.72): suite,
+- `TESTS.md` — resultados de pruebas anonimizados (v0.75): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas,
 algoritmos, VERA, color, cifrado, límites).

@@ -1,6 +1,6 @@
-# TESTS.md — Resultados de pruebas, v0.72 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.75 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.72.0** (2026-12-13), variante pública
+Análisis de pruebas de Nwish **v0.75.0** (2026-12-13), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
@@ -22,6 +22,20 @@ los nombres de archivo del árbol.
 > trazos nativos 505/524, 43 páginas en el render de prueba. Suite
 > pública en frío: 723 + 11 + 2 + 11, 0 fallos. Las tablas históricas
 > de abajo son las de la v0.63 publicada.
+>
+> **Nota v0.73–v0.75:** arcos verdaderos en cápsulas y rectángulo de
+> texto de forma corregido (v0.73); verificación renderizada con
+> desviaciones visibles contadas, reinterpretación semántica de VERA
+> y formas predefinidas de Word (v0.74: en el documento de diagrama,
+> tablas inventadas 11 → 0, palabras en página distinta 23 → 0,
+> desviaciones visibles 36 → 20); unidad de diagrama por contención,
+> correspondencia de páginas e índice de marcadores heredado (v0.75:
+> desviaciones visibles 20 → 12, formas con texto 187 → 194, todo el
+> texto real editable). Documento científico de prueba (32 páginas):
+> 13.623/13.799 palabras, 45 tablas, trazos nativos 505/524, índice
+> heredado de 24 entradas, paginación 43 páginas en el render de
+> prueba (límite declarado). Suite pública en frío desde el zip:
+> 745 + 12 + 2 + 11, 0 fallos.
 
 ## Suite unitaria
 
