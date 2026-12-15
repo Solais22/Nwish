@@ -2556,10 +2556,15 @@ fn recortar_a_visible(
     let Some(tx_ini) = tx_ini else {
         return (texto, x0, ancho);
     };
+    // (v0.85, R124) La x y el ancho describen SIEMPRE los glifos
+    // visibles, no solo cuando hay espacios que recortar: un ajuste
+    // TJ inicial sin glifo (p. ej. `[-556(Harsh)…]TJ` tras la
+    // etiqueta «[11]» en referencias LaTeX: el hueco de 5,0 pt va
+    // como ajuste, no como espacio) dejaba la x pegada al fragmento
+    // anterior, el hueco entre piezas medía 0 y las palabras salían
+    // pegadas («[11]Harsh»). Igual un ajuste final inflaba el ancho.
     let recortado = texto.trim();
-    if recortado.len() == texto.len() {
-        return (texto, x0, ancho);
-    }
+    let _ = (x0, ancho);
     let (x_ini, _) = aplicar(m, tx_ini, 0.0);
     let (x_fin, _) = aplicar(m, tx_fin, 0.0);
     (
@@ -2590,12 +2595,15 @@ mod pruebas_recortar_a_visible {
     }
 
     #[test]
-    fn sin_espacios_no_recorta() {
+    fn sin_espacios_ajuste_tj_inicial_mueve_la_x() {
+        // R124: sin glifos de espacio pero con ajuste TJ inicial, la
+        // x es la del primer glifo visible (10), no la del inicio
+        // del array (0); el ancho es el visible (50), no el total.
         let m: Matriz = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         let (t, x, a) = recortar_a_visible("Texto.".to_string(), m, Some(10.0), 60.0, 0.0, 100.0);
         assert_eq!(t, "Texto.");
-        assert_eq!(x, 0.0);
-        assert_eq!(a, 100.0);
+        assert_eq!(x, 10.0);
+        assert_eq!(a, 50.0);
     }
 
     #[test]

@@ -313,7 +313,7 @@ pub(crate) fn tabla_en_rotados(
     let reglas_v_tabla: &[ReglaVertical] = if con_bordes { &reglas_v } else { &[] };
     match region_a_tabla(
         &lineas, &columnas, w, reglas_tabla, reglas_v_tabla, &[], &[], None, &mut muestras,
-        config,
+        &[], config,
     ) {
         DestinoRegion::Tabla(tabla) => {
             // Guarda de densidad (v0.23): en una página girada, las

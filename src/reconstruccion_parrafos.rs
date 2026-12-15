@@ -253,6 +253,8 @@ pub(crate) fn partir_capitular(b: Bloque, y_inicio: f32) -> Vec<Bloque> {
         espacio_antes_pt,
         espacio_despues_pt,
         centrado,
+        justificado,
+        colgante_pt,
         sangria_derecha_pt,
         alineacion_derecha,
         sombreado,
@@ -283,6 +285,8 @@ pub(crate) fn partir_capitular(b: Bloque, y_inicio: f32) -> Vec<Bloque> {
             // Sin hueco entre la letra y el texto que la rodea.
             espacio_despues_pt: 0.0,
             centrado,
+            justificado: false,
+            colgante_pt: 0.0,
             sangria_derecha_pt,
             alineacion_derecha,
             sombreado: sombreado.clone(),
@@ -304,6 +308,8 @@ pub(crate) fn partir_capitular(b: Bloque, y_inicio: f32) -> Vec<Bloque> {
             espacio_antes_pt: 0.0,
             espacio_despues_pt,
             centrado,
+            justificado,
+            colgante_pt,
             sangria_derecha_pt,
             alineacion_derecha,
             sombreado,
@@ -530,6 +536,12 @@ pub(crate) fn lineas_a_parrafos(
     // en las muestras del cuerpo.
     let es_normal =
         |ls: &[Linea]| ls.iter().map(|l| l.tamano).fold(0.0f32, f32::max) < 13.0;
+    // (v0.84, R119) Borde izquierdo del cuerpo: el margen del
+    // documento. La x modal del lote fallaba cuando el lote era
+    // casi todo lista (el modal era el marcador, no el cuerpo, y
+    // la sangría salía corta). En columna derecha la sangría
+    // medida supera la guarda y manda la numeración.
+    let borde_cuerpo = margenes.3;
     for linea in lineas {
         // (v0.37) Rótulo dentro de una figura: no entra al flujo
         // (partiría el pie); se recoge para emitirlo pegado a su
@@ -682,10 +694,28 @@ pub(crate) fn lineas_a_parrafos(
             let limpia = quitar_marcador(linea, marcador.ancho);
             actual_x_texto = limpia.x;
             y_inicio = linea.y;
+            // (v0.84, R119) Sangría de lista medida: qué pasa — la
+            // numeración fija (36/18 pt) sangraba el ítem 18 pt de
+            // más cuando el PDF pone el marcador en el borde del
+            // cuerpo y el texto a 18 pt; cada ítem partía en más
+            // renglones. Se mide texto y marcador contra el borde
+            // del cuerpo del lote; fuera de rango, no se mide.
+            let sangria_texto = limpia.x - borde_cuerpo;
+            let colgante_lista = limpia.x - linea.x;
+            let (sangria_texto_pt, colgante_pt) = if (0.0..=90.0).contains(&sangria_texto)
+                && (6.0..=40.0).contains(&colgante_lista)
+                && linea.x >= borde_cuerpo - 3.0
+            {
+                (sangria_texto, colgante_lista)
+            } else {
+                (-1.0, -1.0)
+            };
             actual_lista = Some(Lista {
                 num_id,
                 nivel,
                 inicios,
+                sangria_texto_pt,
+                colgante_pt,
             });
             actual.push(limpia);
             continue;
@@ -1295,6 +1325,28 @@ pub(crate) fn fusionar_lineas_fragmento(
                     return None;
                 }
                 let (x0_v, x1_v) = rango_x_linea(vecina);
+                // (v0.79, R99) Fila apilada, no pieza de la misma
+                // línea: base a un renglón completo y solape en x
+                // con el texto vecino (valor KPI sobre su etiqueta,
+                // último renglón «38 %.»): fundir ordenando por x
+                // entrelaza glifos de dos renglones.
+                let solape_x = (x1_frag.min(x1_v) - x0_frag.max(x0_v)).max(0.0);
+                // Guarda: solo si el fragmento trae dígito y la
+                // vecina no es línea de fórmula; una pieza de
+                // fórmula (letra variable, acento, número de
+                // ecuación «(1)») sí vive a un renglón de su
+                // ecuación y debe fundirse con ella.
+                let trae_digito = !linea_es_formula(vecina)
+                    && lineas[i]
+                        .fragmentos
+                        .iter()
+                        .any(|f| f.texto.chars().any(|c| c.is_ascii_digit()));
+                if trae_digito
+                    && hueco > 0.9 * tam_frag.min(vecina.tamano)
+                    && solape_x > 0.5 * (x1_frag - x0_frag).max(1.0)
+                {
+                    return None;
+                }
                 // Misma columna: solape en x, o casi (el fragmento
                 // puede quedar justo detrás del final de la línea,
                 // a menos de un tamaño; más lejos es otra columna).
@@ -3081,7 +3133,11 @@ pub(crate) fn parrafo_de_lineas(
         && centro_pagina > 0.0
         && !lineas.is_empty()
         && (centro_medio - area_centro).abs() <= 8.0;
-    let centrado = centrado_pagina || centrado_area || centrado_mitad.is_some() || centrado_rescate;
+    // (v0.84, R119) Un ítem de lista nunca va centrado: su sangría
+    // francesa desplaza el centro medio y el rescate lo centraba
+    // (primer ítem del demo con jc=center y el número corrido).
+    let centrado = lista.is_none()
+        && (centrado_pagina || centrado_area || centrado_mitad.is_some() || centrado_rescate);
     // Sangrías del centrado (área o mitad): estrechan la caja para
     // que el centro renderizado sea el medido.
     let (sangria_centro_izq, sangria_centro_der) = if centrado_area {
@@ -3198,6 +3254,44 @@ pub(crate) fn parrafo_de_lineas(
             sombreado
         }
     };
+    // (v0.84, R120) Justificado y sangría francesa medidos: qué
+    // pasa — el PDF justifica el cuerpo y sangra las referencias,
+    // y el Word salía todo a la izquierda (jc both: 0 en el
+    // pesado), con renglones que rinden menos. Justificado si los
+    // renglones que no son el último comparten borde derecho
+    // (≤2,5 pt) y la continuación comparte borde izquierdo; la
+    // francesa de la referencia es continuación − primera línea.
+    let x0_linea = |l: &Linea| {
+        l.fragmentos.iter().map(|f| f.x).fold(f32::INFINITY, f32::min)
+    };
+    let x1_linea = |l: &Linea| {
+        l.fragmentos.iter().map(|f| f.x + f.ancho).fold(0.0f32, f32::max)
+    };
+    let justificado = !centrado
+        && (lineas.len() >= 4 || (estilo == Estilo::Referencia && lineas.len() >= 3))
+        && tam_max <= 13.0
+        && {
+            let cont = &lineas[1..];
+            let x0_min = cont.iter().map(|l| x0_linea(l)).fold(f32::INFINITY, f32::min);
+            let x0_max = cont.iter().map(|l| x0_linea(l)).fold(0.0f32, f32::max);
+            let no_ult = &lineas[..lineas.len() - 1];
+            let x1_min = no_ult.iter().map(|l| x1_linea(l)).fold(f32::INFINITY, f32::min);
+            let x1_max = no_ult.iter().map(|l| x1_linea(l)).fold(0.0f32, f32::max);
+            let ancho = x1_max - x0_min;
+            x0_max - x0_min <= 2.5
+                && x1_max - x1_min <= 2.0
+                && x1_max - x1_linea(lineas.last().unwrap()) >= 20.0
+                && ancho > 140.0
+                && (x0_linea(&lineas[0]) - x0_min).abs() <= 25.0
+        };
+    let colgante_pt = if estilo == Estilo::Referencia && lineas.len() >= 2 {
+        let mut cont: Vec<f32> = lineas[1..].iter().map(|l| x0_linea(l)).collect();
+        cont.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let d = cont[cont.len() / 2] - x0_linea(&lineas[0]);
+        if (6.0..=30.0).contains(&d) { d } else { 0.0 }
+    } else {
+        0.0
+    };
     Bloque::Parrafo {
         corridas,
         estilo,
@@ -3205,6 +3299,8 @@ pub(crate) fn parrafo_de_lineas(
         espacio_antes_pt: 0.0,
         espacio_despues_pt: -1.0,
         centrado,
+        justificado,
+        colgante_pt,
         // (v0.45, WC) Un párrafo centrado lleva la sangría del
         // centrado (área o mitad), no la de la derecha: su jc es
         // center y la sangría estrecha la caja al centro medido.
@@ -3353,12 +3449,30 @@ pub(crate) fn sublineas_de_linea(linea: &Linea, config: &Config) -> Vec<Linea> {
             }
             continue;
         }
+        // (v0.80, R108) El grupo base no es el más cercano en y:
+        // en dos columnas, el renglón de la otra columna (a 0,7 pt
+        // de la base) queda entre la base y su subíndice glifo a
+        // glifo («k» + «e» + «f» en prosa), y elegir por dy
+        // fundía contra la otra columna — no pegado, sin fusión,
+        // y el «ef» salía como párrafo huérfano bajo la k. Manda
+        // el vecino donde el grupo va pegado; dy solo desempata.
         let mut mejor: Option<(usize, f32)> = None;
-        for j in [i.wrapping_sub(1), i + 1] {
-            if j >= grupos.len() || grupos[j].is_empty() {
+        for j in 0..grupos.len() {
+            if j == i || grupos[j].is_empty() {
                 continue;
             }
             if grupos[j].iter().all(|f| f.desplazamiento != 0.0) {
+                continue;
+            }
+            if (grupos[j][0].y - grupos[i][0].y).abs() > 5.0 {
+                continue;
+            }
+            let pegado = grupos[i].iter().all(|f| {
+                grupos[j]
+                    .iter()
+                    .any(|g| g.desplazamiento == 0.0 && crate::lineas::pegado_a_palabra(f, g))
+            });
+            if !pegado {
                 continue;
             }
             let dy = (grupos[j][0].y - grupos[i][0].y).abs();
@@ -3642,6 +3756,8 @@ mod tests {
             espacio_antes_pt: 0.0,
             espacio_despues_pt: 6.0,
             centrado: false,
+            justificado: false,
+            colgante_pt: 0.0,
             sangria_derecha_pt: None,
             alineacion_derecha: false,
             sombreado: None,
@@ -3665,6 +3781,8 @@ mod tests {
                 espacio_antes_pt: 0.0,
                 espacio_despues_pt: 6.0,
                 centrado: false,
+                justificado: false,
+                colgante_pt: 0.0,
                 sangria_derecha_pt: None,
                 alineacion_derecha: false,
                 sombreado: None,
@@ -3844,6 +3962,42 @@ mod tests {
     }
 
     #[test]
+    fn sublineas_funde_subindice_tras_la_otra_columna() {
+        // (v0.80, R108) «k» + «e» + «f» glifo a glifo en la
+        // columna izquierda y el renglón de la derecha a 0,7 pt
+        // de la base, entre la base y el subíndice: el grupo
+        // desplazado se funde donde va pegado, no con el vecino
+        // más cercano en y.
+        let linea = crate::lineas::Linea {
+            fragmentos: vec![
+                fragmento_despl("efectiva", 126.8, 672.0, 10.5, 33.2, 0.0),
+                fragmento_despl("k", 164.1, 672.0, 10.5, 4.7, 0.0),
+                fragmento_despl("e", 168.7, 674.8, 8.7, 3.9, 2.85),
+                fragmento_despl("f", 172.6, 674.8, 8.7, 2.9, 2.85),
+                fragmento_despl(" ", 175.5, 672.0, 10.5, 4.1, 0.0),
+                fragmento_despl("se", 179.6, 672.0, 10.5, 8.7, 0.0),
+                fragmento_despl("de película fina", 309.1, 672.7, 10.5, 69.3, 0.0),
+            ],
+            x: 126.8,
+            y: 672.0,
+            tamano: 10.5,
+            capitular: None,
+        };
+        let subs = sublineas_de_linea(&linea, &Config::default());
+        assert_eq!(subs.len(), 2, "base izquierda y otra columna");
+        let izquierda = subs
+            .iter()
+            .find(|l| l.fragmentos.iter().any(|f| f.texto == "k"))
+            .expect("renglón de la k");
+        let textos: Vec<&str> = izquierda
+            .fragmentos
+            .iter()
+            .map(|f| f.texto.as_str())
+            .collect();
+        assert_eq!(textos, vec!["efectiva", "k", "e", "f", " ", "se"]);
+    }
+
+    #[test]
     fn sublineas_no_funde_texto_centrado_sin_desplazar() {
         // Dos renglones a 0,6 pt sin desplazar (texto de celda
         // fusionada centrado): no se tocan, es el caso que justifica
@@ -3988,6 +4142,8 @@ mod tests {
                 nivel: 0,
                 num_id: 1,
                 inicios: [None; 3],
+                sangria_texto_pt: -1.0,
+                colgante_pt: -1.0,
             });
         }
         assert_eq!(partir_capitular(b, 100.0).len(), 1);
@@ -4666,6 +4822,75 @@ mod tests {
     }
 
     #[test]
+    fn r119_sangria_de_lista_medida_y_nunca_centrada() {
+        // (v0.84, R119) Marcador en 56,8 y texto en 74,8 con
+        // margen 53: sangría de texto 21,8 y colgante 18 medidos,
+        // no la numeración fija (36/18) que corría todo 18 pt.
+        let l1 = linea_lista(
+            vec![
+                frag_lista("1.", 56.8, 100.0, 11.0, 12.0),
+                frag_lista("Primer ítem de la lista", 74.8, 100.0, 11.0, 200.0),
+            ],
+            100.0,
+            11.0,
+        );
+        let l2 = linea_lista(
+            vec![
+                frag_lista("2.", 56.8, 114.0, 11.0, 12.0),
+                frag_lista("Segundo ítem de la lista", 74.8, 114.0, 11.0, 200.0),
+            ],
+            114.0,
+            11.0,
+        );
+        let bloques = bloques_r10(&[l1, l2], 11.0);
+        let lista = lista_de(&bloques[0].0).expect("ítem de lista");
+        assert!((lista.sangria_texto_pt - 21.8).abs() < 0.01, "{lista:?}");
+        assert!((lista.colgante_pt - 18.0).abs() < 0.01, "{lista:?}");
+        assert!(!es_centrado(&bloques[0].0).0);
+    }
+
+    #[test]
+    fn r120_justificado_y_francesa_medidos() {
+        // (v0.84, R120) Cuatro renglones con borde derecho común
+        // y última corta: justificado. Referencia con
+        // continuación sangrada 15,4: colgante medido.
+        let lineas: Vec<Linea> = (0..4)
+            .map(|i| {
+                linea_frag(
+                    "texto de cuerpo que llena el renglón completo",
+                    53.0,
+                    100.0 + 13.0 * i as f32,
+                    10.0,
+                    if i < 3 { 460.0 } else { 200.0 },
+                    false,
+                )
+            })
+            .collect();
+        let bloques = bloques_r10(&lineas, 10.0);
+        match &bloques[0].0 {
+            Bloque::Parrafo { justificado, .. } => assert!(*justificado),
+            _ => panic!("se esperaba párrafo"),
+        }
+        let refs = vec![
+            linea_frag("[1]Autor Uno, Título largo de la obra", 63.0, 100.0, 9.0, 230.0, false),
+            linea_frag("continuación de la referencia citada", 78.4, 111.0, 9.0, 214.6, false),
+            linea_frag("cierre corto.", 78.4, 122.0, 9.0, 80.0, false),
+        ];
+        let bloques = bloques_r10(&refs, 9.0);
+        match &bloques[0].0 {
+            Bloque::Parrafo {
+                justificado,
+                colgante_pt,
+                ..
+            } => {
+                assert!(*justificado);
+                assert!((*colgante_pt - 15.4).abs() < 0.01, "{colgante_pt}");
+            }
+            _ => panic!("se esperaba párrafo"),
+        }
+    }
+
+    #[test]
     fn r18_referencias_se_agrupan_con_estilo_referencia() {
         // (v0.61, R18) Dos entradas de bibliografía en una columna:
         // «[1]…» + continuación sangrada (x 78,4 frente a 63,0) y
@@ -5168,7 +5393,7 @@ mod tests {
         let l3 = linea_frag("types.", 66.97, 324.0, 10.0, 300.0, false);
         let b = parrafo_de_lineas(
             &[l1, l2, l3],
-            Some(Lista { num_id: 1, nivel: 0, inicios: [None, None, None] }),
+            Some(Lista { num_id: 1, nivel: 0, inicios: [None, None, None], sangria_texto_pt: -1.0, colgante_pt: -1.0 }),
             396.0,
             &[],
             &[],
@@ -5205,7 +5430,7 @@ mod tests {
         let l = linea_frag("Nota corta.", 126.25, 300.0, 10.0, 180.0, false);
         let b = parrafo_de_lineas(
             std::slice::from_ref(&l),
-            Some(Lista { num_id: 1, nivel: 0, inicios: [None, None, None] }),
+            Some(Lista { num_id: 1, nivel: 0, inicios: [None, None, None], sangria_texto_pt: -1.0, colgante_pt: -1.0 }),
             396.0,
             &[],
             &[],

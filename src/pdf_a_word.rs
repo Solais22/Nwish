@@ -281,6 +281,10 @@ pub struct ReporteConversion {
     /// página (palabras, colores dominantes, imágenes), y las peores
     /// páginas (puntuación < 85) con su desglose.
     pub visual_media: f32,
+    /// (v0.84, R123) La similitud es global (segmentos
+    /// insuficientes para puntuar por página).
+    pub visual_global: bool,
+    pub visual_segmentos: usize,
     pub visual_peor_paginas: Vec<crate::verificacion_visual::PaginaVisual>,
     /// Verificación contra el renderizado (v0.74, R63): métrica de
     /// desviaciones visibles si se activó (`--verificar-render`) y
@@ -933,10 +937,17 @@ impl ReporteConversion {
         // inicio de línea a propósito: el corredor del corpus toma
         // como avisos todas las líneas con "-" tras "Avisos:" y estas
         // líneas van antes de esa sección.
-        s.push_str(&format!(
-            "Verificación visual: similitud media por página {:.1}% ({} páginas). ",
-            self.visual_media, self.paginas
-        ));
+        if self.visual_global {
+            s.push_str(&format!(
+                "Verificación visual: similitud global {:.1}% ({} páginas, {} segmento(s) en el Word: sin un segmento por página no se puntúa por página). ",
+                self.visual_media, self.paginas, self.visual_segmentos
+            ));
+        } else {
+            s.push_str(&format!(
+                "Verificación visual: similitud media por página {:.1}% ({} páginas). ",
+                self.visual_media, self.paginas
+            ));
+        }
         if self.visual_peor_paginas.is_empty() {
             s.push_str("Ninguna página por debajo de 85.\n");
         } else {
@@ -1727,6 +1738,8 @@ fn convertir_pdf_a_word_interno(
             vis.media
         };
         reporte.visual_peor_paginas = vis.peor;
+        reporte.visual_global = vis.global;
+        reporte.visual_segmentos = vis.segmentos;
         // (v0.76, R79) Similitud baja = aviso declarado: qué pasa
         // — el diagnóstico decía «Sin errores» con 53,8 % de
         // similitud visual; por qué importa — una conversión así

@@ -75,6 +75,11 @@ pub struct MetricaRender {
     /// render desplazar la palabra.
     pub palabras_medidas: usize,
     pub fuera_de_sitio: usize,
+    /// (v0.84, R123) Total de palabras con posición en el PDF:
+    /// el denominador honesto de «en su sitio» (antes solo
+    /// contaban las que tenían pareja en la misma página y el
+    /// resto desaparecía de la fracción).
+    pub palabras_posicion_total: usize,
     /// Ejemplos (tope 20): «palabra» no visible / en otra página /
     /// forma vacía, para juzgar si es defecto o artefacto.
     pub detalle: Vec<String>,
@@ -110,7 +115,11 @@ impl MetricaRender {
             self.formas_con_texto,
             self.tablas_docx,
             self.palabras_medidas.saturating_sub(self.fuera_de_sitio),
-            self.palabras_medidas
+            if self.palabras_posicion_total > 0 {
+                self.palabras_posicion_total
+            } else {
+                self.palabras_medidas
+            }
         )
     }
 }
@@ -346,6 +355,7 @@ pub fn contar_fuera_de_sitio(
     render: &[Vec<(String, f32, f32)>],
     m: &mut MetricaRender,
 ) {
+    m.palabras_posicion_total = original.iter().map(|p| p.len()).sum();
     for (i, pagina) in original.iter().enumerate() {
         let Some(rend) = render.get(i) else { continue };
         let mut usados = vec![false; rend.len()];
@@ -628,6 +638,30 @@ mod pruebas {
         assert_eq!(m.fuera_de_sitio, 1);
         assert!(m.detalle[0].contains("mundo"));
         assert_eq!(m.desviaciones(), 1);
+    }
+
+    #[test]
+    fn r123_denominador_en_sitio_es_el_total_del_pdf() {
+        // (v0.84, R123) Una palabra en otra página no sale del
+        // denominador: en sitio sobre el total con posición.
+        let orig = vec![
+            vec![
+                ("hola".to_string(), 100.0, 100.0),
+                ("movida".to_string(), 100.0, 200.0),
+            ],
+            vec![("cuerpo".to_string(), 100.0, 100.0)],
+        ];
+        let rend = vec![
+            vec![("hola".to_string(), 100.0, 100.0)],
+            vec![
+                ("cuerpo".to_string(), 100.0, 100.0),
+                ("movida".to_string(), 100.0, 200.0),
+            ],
+        ];
+        let mut m = MetricaRender::default();
+        contar_fuera_de_sitio(&orig, &rend, &mut m);
+        assert_eq!(m.palabras_posicion_total, 3);
+        assert!(m.como_texto().contains("2/3"), "{}", m.como_texto());
     }
 
     #[test]

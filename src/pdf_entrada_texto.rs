@@ -803,6 +803,13 @@ pub(crate) fn gemela_metrica(familia: &str) -> String {
         "Nimbus Sans" => "Arial",
         "Nimbus Roman" => "Times New Roman",
         "Nimbus Mono PS" => "Courier New",
+        // (v0.86, R130) Nombres PostScript de los clones URW en
+        // LaTeX (NimbusRomNo9L-Regu/-Medi): sin mapear se
+        // escribían tal cual y Word/WordCraft sustituían por una
+        // sans (Carlito), perdiendo la serif y su métrica.
+        "NimbusRomNo9L" => "Times New Roman",
+        "NimbusSanL" => "Arial",
+        "NimbusMonL" => "Courier New",
         "P052" => "Palatino Linotype",
         "C059" => "Century Schoolbook",
         "URW Bookman" => "Bookman Old Style",
@@ -1976,6 +1983,9 @@ mod pruebas_mapeo_fuentes {
         assert_eq!(gemela_metrica("Nimbus Sans"), "Arial");
         assert_eq!(gemela_metrica("Nimbus Roman"), "Times New Roman");
         assert_eq!(gemela_metrica("Nimbus Mono PS"), "Courier New");
+        assert_eq!(gemela_metrica("NimbusRomNo9L"), "Times New Roman");
+        assert_eq!(gemela_metrica("NimbusSanL"), "Arial");
+        assert_eq!(gemela_metrica("NimbusMonL"), "Courier New");
         assert_eq!(gemela_metrica("P052"), "Palatino Linotype");
         assert_eq!(gemela_metrica("C059"), "Century Schoolbook");
         assert_eq!(gemela_metrica("URW Bookman"), "Bookman Old Style");

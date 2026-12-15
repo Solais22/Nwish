@@ -1171,7 +1171,7 @@ pub(crate) fn recoger_texto_en_formas(
             // (v0.77, R82) Centrado medido: si el centro del texto
             // coincide con el centro de la forma (±3 pt), el
             // párrafo dentro va centrado aunque el de origen no lo
-            // trajera marcado (Betsabé salía 7–12 pt a la
+            // trajera marcado (un nombre salía 7–12 pt a la
             // izquierda dentro de su cápsula).
             let centrado = centrado
                 || ((x0 + x1) / 2.0 - (x_pt + ancho_pt / 2.0)).abs() <= 3.0;
@@ -2676,14 +2676,20 @@ pub(crate) fn anclar_a_parrafo(
             // bloque siguiente no debe fluir sobre ellos (el demo: el
             // párrafo tras el cuadro se encimaba con él). Un fondo
             // detrás (detras: true) no reserva: el texto fluye sobre
-            // él por diseño.
+            // él por diseño. (v0.79, R98) Salvo si el fondo lleva su
+            // texto DENTRO: entonces ese texto salió del flujo y el
+            // panel sí ocupa sitio; sin reserva, el bloque siguiente
+            // fluía debajo y el panel lo tapaba (encabezado tapado
+            // por la caja de conclusión). Fondo vacío sigue sin
+            // reservar.
             Bloque::Forma {
                 ancla_parrafo: true,
-                detras: false,
+                detras,
+                texto_dentro,
                 y_pt,
                 alto_pt,
                 ..
-            } => Some(*y_pt + *alto_pt),
+            } if !*detras || !texto_dentro.is_empty() => Some(*y_pt + *alto_pt),
             // (v0.54, REGLA 2) Un dibujo agrupado relativo también
             // ocupa altura en el flujo (va delante, sin `detras`):
             // el bloque siguiente no debe fluir sobre él.
@@ -2853,7 +2859,12 @@ pub(crate) fn anclar_a_parrafo(
                         ..
                     } => {
                         *anclado = false;
-                        if hueco > 0.5 && *espacio_antes_pt < hueco {
+                        // (v0.79, R104) Igual que en
+                        // espaciado_alrededor_imagenes: hueco pequeño
+                        // entre formas apiladas en línea ya lo rinde
+                        // la caja de línea anterior; pagarlo como
+                        // antes lo contaba dos veces.
+                        if hueco >= 20.0 && *espacio_antes_pt < hueco {
                             *espacio_antes_pt = hueco;
                         }
                     }
@@ -2973,11 +2984,97 @@ pub(crate) fn anclar_a_parrafo(
                     let hueco = (y_siguiente - y_racha - 1.0)
                         .max(pie - y_racha - 1.0)
                         .max(0.0);
+                    // (v0.83, R114) El «antes» medido de la primera
+                    // forma/cuadro de la racha se paga antes del
+                    // portador: qué pasa — una forma suelta centrada
+                    // nace en línea con su hueco anterior medido
+                    // (espacio_antes_pt) y el pase v0.53 la ancla a
+                    // párrafo; el escritor ignora ese antes en el
+                    // portador y la forma sale pegada al bloque
+                    // anterior (óvalo de portada −49 pt: antes=22
+                    // medido y nunca pagado). Por qué es general:
+                    // el hueco anterior es separación real del PDF
+                    // y el espaciador de reserva ya paga desde la
+                    // parte alta de la racha hasta el bloque
+                    // siguiente; mover `antes` de ese espaciador a
+                    // delante del portador deja el flujo neto igual
+                    // y baja la forma a su sitio medido. Guardas:
+                    // solo con espaciador de reserva (el bloque
+                    // siguiente va debajo, no al lado), antes ≥4 pt
+                    // y menor que el hueco reservado, y nunca en
+                    // lámina de diagrama (allí el ancla es de
+                    // página y el portador no coloca nada).
+                    let antes_racha = if pagina_diagrama {
+                        0.0
+                    } else {
+                        match &bloques[i].0 {
+                            Bloque::Forma {
+                                ancla_parrafo: true,
+                                espacio_antes_pt,
+                                ..
+                            }
+                            | Bloque::Dibujo {
+                                ancla_parrafo: true,
+                                espacio_antes_pt,
+                                ..
+                            }
+                            | Bloque::CuadroTexto {
+                                ancla_parrafo: true,
+                                espacio_antes_pt,
+                                ..
+                            } => *espacio_antes_pt,
+                            _ => 0.0,
+                        }
+                    };
+                    let antes_racha = if antes_racha >= 4.0 && antes_racha < hueco {
+                        antes_racha
+                    } else {
+                        0.0
+                    };
+                    if antes_racha > 0.0 {
+                        bloques.insert(
+                            i,
+                            (
+                                Bloque::Espaciador {
+                                    alto_pt: antes_racha,
+                                },
+                                y_racha,
+                            ),
+                        );
+                        espaciadores += 1;
+                        j += 1;
+                    }
+                    let hueco = hueco - antes_racha;
                     if hueco > 0.5 {
                         let y_esp = y_racha + hueco;
                         bloques.insert(j, (Bloque::Espaciador { alto_pt: hueco }, y_esp));
                         espaciadores += 1;
                         j += 1;
+                    }
+                    // (v0.84, R117) La reserva y el «antes» del
+                    // párrafo siguiente no pagan dos veces: qué
+                    // pasa — el espaciador ya paga desde la racha
+                    // hasta el bloque siguiente, y su
+                    // espacio_antes_pt medido vuelve a pagar parte
+                    // de ese hueco (doble paga fuera de columnas,
+                    // donde R111 no actúa). Se descuenta el exceso
+                    // sobre la distancia medida racha→siguiente,
+                    // con suelo 0. Guarda: siguiente debajo de la
+                    // racha (no pie de figura al lado).
+                    if antes_racha >= 4.0 && y_siguiente >= pie && j < bloques.len() {
+                        if let Bloque::Parrafo {
+                            espacio_antes_pt, ..
+                        } = &mut bloques[j].0
+                        {
+                            if *espacio_antes_pt > 0.0 {
+                                let exceso = 1.0 + hueco + *espacio_antes_pt
+                                    - (y_siguiente - y_racha);
+                                if exceso > 0.0 {
+                                    *espacio_antes_pt =
+                                        (*espacio_antes_pt - exceso).max(0.0);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4271,6 +4368,7 @@ fn es_marca_pagina_slug(t: &str, siguiente: Option<&str>) -> bool {
 pub(crate) fn medir_margenes(
     paginas: &[crate::pdf_entrada::PaginaExtraida],
     es_portada: bool,
+    repetidos: Option<&crate::reconstruccion_encabezado_pie::RepetidosDetectados>,
 ) -> (f32, f32, f32, f32) {
     let por_defecto = (72.0, 72.0, 72.0, 72.0);
     // (v0.31) Izquierda/derecha por MEDIANA de las páginas, no por el
@@ -4293,6 +4391,17 @@ pub(crate) fn medir_margenes(
     // de las páginas (la página más llena marca el margen inferior).
     let mut arriba_min = f32::INFINITY;
     let mut abajo_min = f32::INFINITY;
+    // (v0.81, R109) El mobiliario repetido no marca el margen: el
+    // encabezado corrido a y~15 ponía el margen superior en 15 pt
+    // (y el inferior, arrastrado, en ~14) en documentos con margen
+    // real de 51-62 pt; cada página ganaba ~72-90 pt de alto útil
+    // y el cuerpo arrancaba pegado al encabezado (informe/catálogo/
+    // artículo: ninguna palabra del cuerpo en sitio). Se mide
+    // también sin los fragmentos repetidos y se adopta esa
+    // medición solo si difiere >12 pt de la clásica (guarda: sin
+    // mobiliario claro, la medición de siempre queda intacta).
+    let mut arriba_sin_min = f32::INFINITY;
+    let mut abajo_sin_min = f32::INFINITY;
     let mut hay_contenido = false;
     for (i, pagina) in paginas.iter().enumerate() {
         if es_portada && i == 0 {
@@ -4308,6 +4417,18 @@ pub(crate) fn medir_margenes(
         let mut max_x_pag = f32::NEG_INFINITY;
         let mut arriba_pag = f32::INFINITY;
         let mut abajo_pag = f32::NEG_INFINITY;
+        let mut arriba_sin_pag = f32::INFINITY;
+        let mut abajo_sin_pag = f32::NEG_INFINITY;
+        let mascara_repetido: Vec<bool> = match repetidos {
+            Some(r) if !r.encabezado.is_empty() || !r.pie.is_empty() => {
+                crate::reconstruccion_encabezado_pie::marcar_repetidos(
+                    &pagina.fragmentos,
+                    pagina,
+                    r,
+                )
+            }
+            _ => vec![false; pagina.fragmentos.len()],
+        };
         // Las coordenadas ya están en espacio de visualización
         // (v0.18: leer_pagina gira la geometría con /Rotate): cada
         // fragmento se mide por su caja. Si el texto queda horizontal
@@ -4356,6 +4477,10 @@ pub(crate) fn medir_margenes(
             // extremos del tramo).
             arriba_pag = arriba_pag.min(y0);
             abajo_pag = abajo_pag.max(y1);
+            if !mascara_repetido.get(fi).copied().unwrap_or(false) {
+                arriba_sin_pag = arriba_sin_pag.min(y0);
+                abajo_sin_pag = abajo_sin_pag.max(y1);
+            }
         }
         // Bordes dibujados (tablas): llegan al margen aunque el texto
         // esté centrado. Se ignoran las líneas pegadas al borde de la
@@ -4386,10 +4511,17 @@ pub(crate) fn medir_margenes(
             // página) no marca el margen: solo cuentan las reglas que
             // no llegan al 80% del ancho de la página. Y una regla por
             // debajo del cuerpo (mobiliario del pie) tampoco.
+            // (R109) Una regla en zona de encabezado/pie con
+            // mobiliario repetido tampoco marca el margen.
+            let en_zona_mobiliario = repetidos.map_or(false, |rep| {
+                (!rep.encabezado.is_empty() && r.y < 60.0)
+                    || (!rep.pie.is_empty() && r.y > alto - 55.0)
+            });
             if r.y >= 6.0
                 && r.y <= alto - 6.0
                 && (r.x1 - r.x0) < 0.8 * ancho
                 && r.y <= y_cuerpo_max
+                && !en_zona_mobiliario
             {
                 min_x_pag = min_x_pag.min(r.x0);
                 max_x_pag = max_x_pag.max(r.x1);
@@ -4406,6 +4538,12 @@ pub(crate) fn medir_margenes(
         }
         if abajo_pag.is_finite() {
             abajo_min = abajo_min.min(alto - abajo_pag);
+        }
+        if arriba_sin_pag.is_finite() {
+            arriba_sin_min = arriba_sin_min.min(arriba_sin_pag);
+        }
+        if abajo_sin_pag.is_finite() {
+            abajo_sin_min = abajo_sin_min.min(alto - abajo_sin_pag);
         }
     }
     if !hay_contenido || min_x_pags.is_empty() {
@@ -4439,13 +4577,38 @@ pub(crate) fn medir_margenes(
     // la primera/última línea incluye el espacio sobre ella (el "antes"
     // de un título o el acolchado de una celda de tabla) y sobreestima
     // el margen; los márgenes de Word rara vez superan 1".
-    let arriba = if arriba_min.is_finite() {
-        redondear(arriba_min.clamp(0.0, 72.0))
+    // (R109) Sin mobiliario solo si la diferencia es clara (>12 pt):
+    // un encabezado pegado al cuerpo no es mobiliario separable.
+    // Guarda extra medida: solo si el margen clásico es
+    // implausiblemente pequeño (<36 pt, el encabezado pegado al
+    // borde). En el pesado el clásico es 41 pt y el sin-mobiliario
+    // 68,5 (correcto en geometría) pero adoptar solo el margen
+    // sin rehacer los espaciadores contra él regresaba 38->40 pp.
+    let arriba_adoptado = arriba_sin_min.is_finite()
+        && arriba_min.is_finite()
+        && arriba_min < 36.0
+        && arriba_sin_min - arriba_min > 12.0;
+    let arriba_crudo = if arriba_adoptado {
+        arriba_sin_min
+    } else {
+        arriba_min
+    };
+    let arriba = if arriba_crudo.is_finite() {
+        redondear(arriba_crudo.clamp(0.0, 72.0))
     } else {
         72.0
     };
-    let abajo = if abajo_min.is_finite() {
-        redondear(abajo_min.min(arriba).clamp(0.0, 72.0))
+    let abajo_crudo = if arriba_adoptado
+        && abajo_sin_min.is_finite()
+        && abajo_min.is_finite()
+        && abajo_sin_min - abajo_min > 12.0
+    {
+        abajo_sin_min
+    } else {
+        abajo_min
+    };
+    let abajo = if abajo_crudo.is_finite() {
+        redondear(abajo_crudo.min(arriba).clamp(0.0, 72.0))
     } else {
         arriba
     };
@@ -5245,6 +5408,8 @@ mod pruebas_fondos_pie_w4 {
                 espacio_antes_pt: 0.0,
                 espacio_despues_pt: 0.0,
                 centrado: false,
+                justificado: false,
+                colgante_pt: 0.0,
                 sangria_derecha_pt: None,
                 alineacion_derecha: false,
                 sombreado: Some("1948A0".to_string()),
@@ -5496,6 +5661,8 @@ mod pruebas_texto_en_formas {
                 espacio_antes_pt: 0.0,
                 espacio_despues_pt: 0.0,
                 centrado: false,
+                justificado: false,
+                colgante_pt: 0.0,
                 sangria_derecha_pt: None,
                 alineacion_derecha: false,
                 sombreado: None,
@@ -5889,6 +6056,8 @@ mod pruebas_etiquetas_en_dibujos {
                 espacio_antes_pt: 0.0,
                 espacio_despues_pt: 0.0,
                 centrado: false,
+                justificado: false,
+                colgante_pt: 0.0,
                 sangria_derecha_pt: None,
                 alineacion_derecha: false,
                 sombreado: None,
@@ -6111,6 +6280,8 @@ mod pruebas_etiquetas_en_dibujos {
                 num_id: 7,
                 nivel: 0,
                 inicios: [Some(4), None, None],
+                sangria_texto_pt: -1.0,
+                colgante_pt: -1.0,
             });
         }
         let mut bloques: Vec<(Bloque, f32)> = vec![dibujo(60.0, 80.0, 434.0, 242.0), (bloque, y)];

@@ -739,6 +739,20 @@ pub(crate) fn seguimiento_linea_refs(fragmentos: &[&Fragmento]) -> f32 {
     if !trae_espacio_glifo {
         return 0.0;
     }
+    // (v0.79, R102) El tracking es de texto letra a letra; si los
+    // fragmentos son palabras, el hueco mínimo es el espacio de
+    // palabra justificado, no tracking, y restarlo pega palabras.
+    let con_texto: Vec<&&Fragmento> = fragmentos
+        .iter()
+        .filter(|f| !f.texto.trim().is_empty())
+        .collect();
+    let sueltas = con_texto
+        .iter()
+        .filter(|f| f.texto.trim().chars().count() <= 1)
+        .count();
+    if con_texto.is_empty() || sueltas * 2 < con_texto.len() {
+        return 0.0;
+    }
     let mut min = f32::INFINITY;
     for par in fragmentos.windows(2) {
         let h = hueco_entre(par[0], par[1]);
@@ -1172,6 +1186,11 @@ fn mover_desplazados_entre_lineas(lineas: &mut Vec<Linea>) {
     for i in 0..lineas.len() {
         for k in 0..lineas[i].fragmentos.len() {
             let f = &lineas[i].fragmentos[k];
+            if std::env::var_os("NWISH_DEBUG_DESPLAZADOS").is_some()
+                && f.texto.trim().chars().count() <= 4
+            {
+                eprintln!("[despl] linea{i} y={:.1} frag {:?} x={:.1} y={:.1} tam={:.1} despl={:.2}", lineas[i].y, f.texto, f.x, f.y, f.tamano, f.desplazamiento);
+            }
             if f.desplazamiento != 0.0 {
                 continue;
             }
@@ -1180,8 +1199,15 @@ fn mover_desplazados_entre_lineas(lineas: &mut Vec<Linea>) {
                 continue;
             }
             let mut mejor: Option<(usize, f32)> = None;
-            for j in [i.wrapping_sub(1), i + 1] {
-                if j >= lineas.len() {
+            // (v0.80, R107) La palabra base no siempre está en la
+            // línea vecina en el vector: en dos columnas las líneas
+            // se entrelazan por y y la de la otra columna queda
+            // entre el subíndice y su palabra («k» + «ef» en prosa
+            // a dos columnas quedaba huérfano bajo la k). Se busca
+            // en toda línea a ≤5 pt en y; la guarda de pegado en x
+            // sigue decidiendo, así que la otra columna no entra.
+            for j in 0..lineas.len() {
+                if j == i {
                     continue;
                 }
                 if (lineas[j].y - lineas[i].y).abs() > 5.0 {
@@ -2032,6 +2058,48 @@ mod pruebas_lineas {
         assert_eq!(lineas.len(), 2);
         assert_eq!(lineas[1].fragmentos.len(), 1);
         assert!((lineas[1].fragmentos[0].desplazamiento).abs() < 0.001);
+    }
+
+    #[test]
+    fn mover_desplazados_busca_tras_la_otra_columna() {
+        // (v0.80, R107) Dos columnas entrelazadas por y: entre el
+        // subíndice «ef» y su palabra «k» queda la línea de la
+        // otra columna en el vector; el afijo se mueve igual.
+        let mut lineas = vec![
+            Linea {
+                fragmentos: vec![
+                    fragmento("efectiva", 126.0, 672.0, 10.5, 33.0),
+                    fragmento("k", 164.0, 672.0, 10.5, 4.7),
+                    fragmento("se", 179.0, 672.0, 10.5, 8.7),
+                ],
+                x: 126.0,
+                y: 672.0,
+                tamano: 10.5,
+                capitular: None,
+            },
+            Linea {
+                fragmentos: vec![fragmento("otra columna", 309.0, 673.0, 10.5, 60.0)],
+                x: 309.0,
+                y: 673.0,
+                tamano: 10.5,
+                capitular: None,
+            },
+            Linea {
+                fragmentos: vec![fragmento("ef", 168.7, 675.0, 8.7, 6.8)],
+                x: 168.7,
+                y: 675.0,
+                tamano: 8.7,
+                capitular: None,
+            },
+        ];
+        mover_desplazados_entre_lineas(&mut lineas);
+        assert_eq!(lineas.len(), 2, "la línea del subíndice desaparece");
+        let ef = lineas[0]
+            .fragmentos
+            .iter()
+            .find(|f| f.texto == "ef")
+            .expect("ef va con su palabra");
+        assert!((ef.desplazamiento - 3.0).abs() < 0.01);
     }
 
     #[test]

@@ -142,7 +142,17 @@ fn es_bloque_centrado_sin_rejilla(
                 .chars()
                 .filter(|c| !matches!(c, '%' | ',' | '.' | '-' | '+' | '(' | ')'))
                 .collect();
-            if !limpio.is_empty() && limpio.chars().all(|c| c.is_ascii_digit()) {
+            // (v0.79, R97) Un superíndice de afiliación no es un
+            // dato numérico: qué pasa — la cadena de desplazados
+            // (R93) deja el dígito elevado como segmento propio y
+            // se contaba como celda numérica, rompiendo la guarda
+            // de bloque de autores centrado y creando una tabla
+            // espuria. Solo cuenta si algún fragmento va sin
+            // desplazamiento (en la línea base).
+            if !limpio.is_empty()
+                && limpio.chars().all(|c| c.is_ascii_digit())
+                && frags.iter().any(|f| f.desplazamiento == 0.0)
+            {
                 numericos += 1;
             }
         }
@@ -528,15 +538,471 @@ pub(crate) fn hueco_entre_columnas(col1: &[Linea], col2: &[Linea]) -> f32 {
     }
 }
 
+/// (v0.82, R112) Bandas de columna del cuerpo a nivel página: qué
+/// pasa — en una página a dos columnas escalonadas (una figura
+/// ocupa el arranque de una columna y la otra empieza arriba), la
+/// región mezcla rótulos de la figura, ecuaciones centradas y
+/// segmentos interiores de renglón justificado, y los inicios de
+/// segmento se parten en 5 racimos: el cuerpo salía como 5
+/// «columnas» apiladas a todo lo ancho, con el orden roto y altura
+/// de más. Por qué la banda es general: la columna del cuerpo se
+/// reconoce a nivel página por sus inicios de segmento: un
+/// racimo de inicios con apoyo fuerte (≥8 segmentos,
+/// vano ≥80 pt) cuyo primer segmento mide entre el 22% y el 55%
+/// del ancho de página es una banda de cuerpo; los racimos que se
+/// solapan (sangría de párrafo dentro de la misma banda) se unen
+/// quedándose el de más apoyo. Solo 2-3 bandas que cubren la
+/// página de lado a lado cuentan; si no, no hay bandas y nada
+/// cambia.
+pub(crate) fn bandas_columnas_pagina(
+    lineas: &[Linea],
+    ancho_pagina: f32,
+    config: &Config,
+) -> Vec<(f32, f32)> {
+    if ancho_pagina <= 0.0 || lineas.len() < 16 {
+        return Vec::new();
+    }
+    // Inicios de SEGMENTO, no de renglón: un renglón alineado trae
+    // las dos columnas y su inicio solo marca la izquierda; la
+    // derecha solo aparece como inicio de renglón cuando la
+    // izquierda va escalonada. Los segmentos interiores de un
+    // renglón justificado forman racimos estrechos (su fin no
+    // llega al borde de la banda) y la guarda de ancho los aparta.
+    let mut segmentos: Vec<(f32, f32, f32)> = Vec::new(); // (inicio, fin, y)
+    for l in lineas {
+        for (x_ini, frags) in segmentos_de_linea(l, config.hueco_segmento_min_pt) {
+            let x_fin = frags.iter().map(|f| f.x + f.ancho).fold(0.0f32, f32::max);
+            segmentos.push((x_ini, x_fin, l.y));
+        }
+    }
+    // Racimos con ancla fija (no racimos(), cuyo centroide deriva
+    // en cadena cuando los inicios se escalonan 58→67→75→83… y el
+    // racimo de la columna termina centrado en 81 con soporte 5).
+    let rac: Vec<f32> = {
+        let mut inicios: Vec<f32> = segmentos.iter().map(|s| s.0).collect();
+        inicios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut out: Vec<f32> = Vec::new();
+        for x in inicios {
+            match out.last() {
+                Some(ancla) if x - *ancla <= 6.0 => {}
+                _ => out.push(x),
+            }
+        }
+        out
+    };
+    // (inicio, fin, soporte)
+    let mut fuertes: Vec<(f32, f32, usize)> = Vec::new();
+    for c in rac {
+        let mut fines: Vec<f32> = Vec::new();
+        let mut ys: Vec<f32> = Vec::new();
+        for (x_ini, x_fin, y) in &segmentos {
+            if (*x_ini - c).abs() <= 6.0 {
+                fines.push(*x_fin);
+                ys.push(*y);
+            }
+        }
+        if fines.len() < 8 {
+            continue;
+        }
+        let vano = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            - ys.iter().copied().fold(f32::INFINITY, f32::min);
+        fines.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // Fin mediano: el percentil alto lo inflan las filas a
+        // todo lo ancho que empiezan en la misma x (una tabla
+        // sobre el cuerpo hacía la banda izquierda de 495 pt).
+        let fin = fines[fines.len() / 2];
+        let ancho = fin - c;
+        if vano >= 80.0 && ancho >= 0.22 * ancho_pagina && ancho <= 0.55 * ancho_pagina {
+            fuertes.push((c, fin, fines.len()));
+        }
+    }
+    fuertes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // Unión de bandas solapadas: la sangría de párrafo es un racimo
+    // dentro de la misma banda, no otra columna.
+    let mut bandas: Vec<(f32, f32, usize)> = Vec::new();
+    for f in fuertes {
+        match bandas.last_mut() {
+            Some(prev) if f.0 < prev.1 - 12.0 => {
+                if f.2 > prev.2 {
+                    *prev = (f.0.min(prev.0), f.1.max(prev.1), f.2);
+                } else {
+                    prev.0 = prev.0.min(f.0);
+                    prev.1 = prev.1.max(f.1);
+                }
+            }
+            _ => bandas.push(f),
+        }
+    }
+    if bandas.len() < 2 || bandas.len() > 3 {
+        return Vec::new();
+    }
+    if bandas.first().map(|b| b.0).unwrap_or(0.0) > 0.25 * ancho_pagina
+        || bandas.last().map(|b| b.1).unwrap_or(0.0) < 0.75 * ancho_pagina
+    {
+        return Vec::new();
+    }
+    bandas.into_iter().map(|(x0, x1, _)| (x0, x1)).collect()
+}
+
+/// (v0.82, R112) ¿A qué banda va un segmento? Por su centro contra
+/// los límites entre bandas (punto medio del canal), no por
+/// cercanía al inicio de columna: un segmento interior de renglón
+/// justificado o una ecuación centrada empieza a mitad de su banda
+/// y por cercanía caía en la banda vecina. Un segmento que cruza
+/// un límite y es más ancho que una banda (renglón a todo lo
+/// ancho) va por su inicio.
+fn banda_de_segmento(bandas: &[(f32, f32)], x_ini: f32, x_fin: f32) -> usize {
+    let ancho_banda = bandas
+        .iter()
+        .map(|(a, b)| b - a)
+        .fold(f32::INFINITY, f32::min);
+    let cruza = bandas
+        .windows(2)
+        .any(|w| x_ini < (w[0].1 + w[1].0) / 2.0 && x_fin > (w[0].1 + w[1].0) / 2.0);
+    let x = if cruza && x_fin - x_ini > ancho_banda {
+        x_ini
+    } else {
+        (x_ini + x_fin) / 2.0
+    };
+    for k in 0..bandas.len().saturating_sub(1) {
+        if x < (bandas[k].1 + bandas[k + 1].0) / 2.0 {
+            return k;
+        }
+    }
+    bandas.len() - 1
+}
+
+/// (v0.82, R112) Veredicto de continuación de frase compartido por
+/// el camino de racimos y el de bandas: pies en todas las columnas
+/// con flujo vetan, pares mínimos, ratio global ≥0,5 y ratio por
+/// columna con flujo ≥0,4. Devuelve el índice de rechazo.
+fn veredicto_columnas(
+    por_col: &[Vec<String>],
+    con_flujo: &[usize],
+    n: usize,
+) -> Result<(), usize> {
+    let todas_pie = !con_flujo.is_empty()
+        && con_flujo.iter().all(|&k| {
+            por_col[k]
+                .iter()
+                .find(|t| !t.trim().is_empty())
+                .map(|t| es_inicio_pie(t))
+                .unwrap_or(false)
+        });
+    if todas_pie {
+        return Err(2);
+    }
+    let es_terminal = |t: &str| {
+        t.trim_end()
+            .chars()
+            .last()
+            .map(|c| matches!(c, '.' | '!' | '?' | ':' | ';' | '»' | '"' | '”'))
+            .unwrap_or(true)
+    };
+    let mut pares = 0usize;
+    let mut continua = 0usize;
+    let mut ratio_col: Vec<Option<f32>> = vec![None; por_col.len()];
+    for (k, textos) in por_col.iter().enumerate() {
+        let mut p = 0usize;
+        let mut c = 0usize;
+        for w in textos.windows(2) {
+            p += 1;
+            let sig = w[1].trim_start();
+            if !es_terminal(&w[0])
+                && sig
+                    .chars()
+                    .next()
+                    .map(|ch| ch.is_lowercase())
+                    .unwrap_or(false)
+            {
+                c += 1;
+            }
+        }
+        if p >= 4 {
+            ratio_col[k] = Some(c as f32 / p as f32);
+        }
+        if con_flujo.contains(&k) {
+            pares += p;
+            continua += c;
+        }
+    }
+    let pares_min = if n < 8 { 4 } else { 6 };
+    if pares < pares_min {
+        return Err(3);
+    }
+    if (continua as f32) < 0.5 * (pares as f32) {
+        return Err(4);
+    }
+    for &k in con_flujo {
+        if let Some(v) = ratio_col[k] {
+            if v < 0.4 {
+                return Err(5);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// (v0.82, R112) Rescate por bandas de página: si la página tiene
+/// bandas de cuerpo fuertes y la región reparte sus segmentos
+/// entre ellas con flujo en al menos dos, el veredicto se mide
+/// por banda (los racimos débiles interiores se unen a su banda).
+/// Los rótulos pequeños de figura no cuentan para el veredicto
+/// (letra menor que el 80% de la mediana de segmento), pero sí
+/// salen dentro de su banda. None = no rescata; el camino de
+/// racimos decide como antes.
+fn columnas_por_bandas(
+    region: &[Linea],
+    bandas: &[(f32, f32)],
+    config: &Config,
+) -> Option<Vec<Vec<Linea>>> {
+    if bandas.len() < 2 {
+        return None;
+    }
+    let mut tamanos: Vec<f32> = Vec::new();
+    for linea in region {
+        for (_, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+            tamanos.push(frags.iter().map(|f| f.tamano).fold(0.0f32, f32::max));
+        }
+    }
+    if tamanos.is_empty() {
+        return None;
+    }
+    tamanos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mediana = tamanos[tamanos.len() / 2];
+    let mut por_col: Vec<Vec<String>> = vec![Vec::new(); bandas.len()];
+    let mut soporte = vec![0usize; bandas.len()];
+    let mut total_seg = 0usize;
+    let mut fuera = 0usize;
+    for linea in region {
+        let mut vistas = vec![false; bandas.len()];
+        for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+            let x_fin = frags.iter().map(|f| f.x + f.ancho).fold(0.0f32, f32::max);
+            let k = banda_de_segmento(bandas, x_ini, x_fin);
+            vistas[k] = true;
+            total_seg += 1;
+            let centro = (x_ini + x_fin) / 2.0;
+            if centro < bandas[0].0 - 18.0 || centro > bandas[bandas.len() - 1].1 + 18.0 {
+                fuera += 1;
+            }
+            let tam = frags.iter().map(|f| f.tamano).fold(0.0f32, f32::max);
+            if tam >= 0.8 * mediana {
+                let t: String = frags.iter().map(|f| f.texto.as_str()).collect();
+                if !t.trim().is_empty() {
+                    por_col[k].push(t);
+                }
+            }
+        }
+        for (k, v) in vistas.iter().enumerate() {
+            if *v {
+                soporte[k] += 1;
+            }
+        }
+    }
+    if std::env::var_os("NWISH_DEBUG_TABLA").is_some() {
+        eprintln!("[tabla] bandas intento soporte={:?} fuera={}/{} mediana={:.1}", soporte, fuera, total_seg, mediana);
+    }
+    if total_seg == 0 || fuera * 10 > total_seg {
+        return None;
+    }
+    let soporte_max = soporte.iter().copied().max().unwrap_or(0);
+    let con_flujo: Vec<usize> = (0..bandas.len())
+        .filter(|&k| soporte[k] >= 6 && soporte[k] * 5 >= 2 * soporte_max)
+        .collect();
+    if con_flujo.len() < 2 {
+        return None;
+    }
+    if std::env::var_os("NWISH_DEBUG_TABLA").is_some() {
+        eprintln!(
+            "[tabla] bandas soporte={:?} fuera={}/{} veredicto={:?} primera={:?}",
+            soporte,
+            fuera,
+            total_seg,
+            veredicto_columnas(&por_col, &con_flujo, region.len()),
+            region.first().map(|l| l.fragmentos.iter().map(|f| f.texto.as_str()).collect::<String>()).unwrap_or_default().chars().take(40).collect::<String>()
+        );
+    }
+    veredicto_columnas(&por_col, &con_flujo, region.len()).ok()?;
+    // Líneas por banda: cada segmento entero a su banda.
+    let mut cols: Vec<Vec<Linea>> = vec![Vec::new(); bandas.len()];
+    for linea in region {
+        let mut por_banda: Vec<Vec<Fragmento>> = vec![Vec::new(); bandas.len()];
+        for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+            let x_fin = frags.iter().map(|f| f.x + f.ancho).fold(0.0f32, f32::max);
+            let k = banda_de_segmento(bandas, x_ini, x_fin);
+            por_banda[k].extend(frags);
+        }
+        for (k, mut frags) in por_banda.into_iter().enumerate() {
+            if frags.is_empty() {
+                continue;
+            }
+            frags.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+            let x = frags[0].x;
+            let tamano = frags.iter().map(|f| f.tamano).fold(0.0f32, f32::max);
+            cols[k].push(Linea {
+                fragmentos: frags,
+                x,
+                y: linea.y,
+                tamano,
+                capitular: None,
+            });
+        }
+    }
+    let cols: Vec<Vec<Linea>> = cols.into_iter().filter(|c| !c.is_empty()).collect();
+    if cols.len() < 2 {
+        return None;
+    }
+    Some(cols)
+}
+
+
+/// (v0.82, R113) Partir una región mixta cuerpo+tabla/figura:
+/// qué pasa — una tabla o diagrama ocupa una banda de columna y
+/// el cuerpo fluye por la otra, entrelazados por y; la región
+/// entera se juzga como tabla y el cuerpo queda tragado en
+/// celdas (alto de más, orden roto). Por qué partir por banda es
+/// general: con bandas de página fuertes, una banda es cuerpo si
+/// sus segmentos de tamaño de cuerpo son anchos (≥55% de la
+/// banda) y continúan la frase (ratio ≥0,5, ≥6 pares); si
+/// exactamente una banda es cuerpo y la otra no (letra pequeña
+/// de tabla/rótulo o sin continuación), la región se parte por
+/// banda y cada parte sigue su camino (tabla a tabla, cuerpo a
+/// párrafos). Si ambas son cuerpo no se parte: es texto a dos
+/// columnas y lo rescata R112. (v0.82, medido y rechazado:
+/// bajar el ratio a 0,4 con tamaño modal partía más regiones
+/// pero el orden del pesado caía 68,2→67,0.) (v0.83, medido y
+/// rechazado: la región apilada tabla-arriba/cuerpo-en-ambas-
+/// bandas —ambas bandas cuerpo por el tramo inferior— partida
+/// por banda cuando una concentra ≥6 filas multisegmento
+/// mejoraba la dy mediana del pesado 165,6→157,3 pero bajaba
+/// el orden 68,2→67,7 y presentes 91,2→91,1; con corte por
+/// tramo vertical el orden caía a 66,9. Sin ganancia de
+/// páginas en ninguna variante: revertido.)
+pub(crate) fn partir_region_mixta(
+    region: &[Linea],
+    bandas: &[(f32, f32)],
+    config: &Config,
+) -> Option<Vec<Vec<Linea>>> {
+    if bandas.len() != 2 || region.len() < 12 {
+        return None;
+    }
+    let tam_max = region
+        .iter()
+        .flat_map(|l| l.fragmentos.iter().map(|f| f.tamano))
+        .fold(0.0f32, f32::max);
+    if tam_max <= 0.0 {
+        return None;
+    }
+    // Segmentos por banda: (texto, ancho, tam) y líneas por banda.
+    let mut textos: Vec<Vec<String>> = vec![Vec::new(), Vec::new()];
+    let mut anchos: Vec<Vec<f32>> = vec![Vec::new(), Vec::new()];
+    let mut partes: Vec<Vec<Linea>> = vec![Vec::new(), Vec::new()];
+    for linea in region {
+        let mut por_banda: Vec<Vec<Fragmento>> = vec![Vec::new(), Vec::new()];
+        for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+            let x_fin = frags.iter().map(|f| f.x + f.ancho).fold(0.0f32, f32::max);
+            let k = banda_de_segmento(bandas, x_ini, x_fin);
+            let tam = frags.iter().map(|f| f.tamano).fold(0.0f32, f32::max);
+            if tam >= 0.85 * tam_max {
+                let t: String = frags.iter().map(|f| f.texto.as_str()).collect();
+                if !t.trim().is_empty() {
+                    textos[k].push(t);
+                    anchos[k].push(x_fin - x_ini);
+                }
+            }
+            por_banda[k].extend(frags);
+        }
+        for (k, mut frags) in por_banda.into_iter().enumerate() {
+            if frags.is_empty() {
+                continue;
+            }
+            frags.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+            let x = frags[0].x;
+            let tamano = frags.iter().map(|f| f.tamano).fold(0.0f32, f32::max);
+            partes[k].push(Linea {
+                fragmentos: frags,
+                x,
+                y: linea.y,
+                tamano,
+                capitular: None,
+            });
+        }
+    }
+    let es_cuerpo = |k: usize| -> bool {
+        if textos[k].len() < 8 || partes[k].len() < 8 {
+            return false;
+        }
+        let mut anchos_k = anchos[k].clone();
+        anchos_k.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let ancho_med = anchos_k[anchos_k.len() / 2];
+        if ancho_med < 0.55 * (bandas[k].1 - bandas[k].0) {
+            return false;
+        }
+        // Continuación de frase (mismo criterio que el veredicto).
+        let es_terminal = |t: &str| {
+            t.trim_end()
+                .chars()
+                .last()
+                .map(|c| matches!(c, '.' | '!' | '?' | ':' | ';' | '»' | '"' | '”'))
+                .unwrap_or(true)
+        };
+        let mut pares = 0usize;
+        let mut continua = 0usize;
+        for w in textos[k].windows(2) {
+            pares += 1;
+            if !es_terminal(&w[0])
+                && w[1]
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .map(|c| c.is_lowercase())
+                    .unwrap_or(false)
+            {
+                continua += 1;
+            }
+        }
+        pares >= 6 && (continua as f32) >= 0.5 * (pares as f32)
+    };
+    let cuerpo = [es_cuerpo(0), es_cuerpo(1)];
+    if std::env::var_os("NWISH_DEBUG_TABLA").is_some() {
+        eprintln!("[tabla] mixta? cuerpo={:?} textos={:?} partes={:?} primera={:?}", cuerpo,
+            textos.iter().map(|t| t.len()).collect::<Vec<_>>(),
+            partes.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            region.first().map(|l| l.fragmentos.iter().map(|f| f.texto.as_str()).collect::<String>()).unwrap_or_default().chars().take(40).collect::<String>());
+    }
+    if cuerpo[0] == cuerpo[1] {
+        return None;
+    }
+    if partes.iter().any(|p| p.len() < 6) {
+        return None;
+    }
+    if std::env::var_os("NWISH_DEBUG_TABLA").is_some() {
+        eprintln!(
+            "[tabla] region mixta partida por banda: cuerpo={:?} lineas={:?}",
+            cuerpo,
+            partes.iter().map(|p| p.len()).collect::<Vec<_>>()
+        );
+    }
+    Some(partes)
+}
+
+
 pub(crate) fn texto_en_columnas(
     region: &[Linea],
     usadas: &[f32],
     soporte: &[usize],
+    bandas: &[(f32, f32)],
     config: &Config,
 ) -> Option<Vec<Vec<Linea>>> {
     let n = region.len();
     if n < 6 || usadas.len() < 2 {
         return rechazar_columnas(0);
+    }
+    // (v0.82, R112) Primero el rescate por bandas de página: une
+    // los racimos débiles interiores a su banda fuerte. Si no
+    // rescata, el camino de racimos decide como antes.
+    if let Some(cols) = columnas_por_bandas(region, bandas, config) {
+        return Some(cols);
     }
     // Fusión local (solo para este veredicto, sin tocar la geometría
     // de la tabla): un racimo débil pegado a otro fuerte es el mismo
@@ -575,77 +1041,11 @@ pub(crate) fn texto_en_columnas(
             }
         }
     }
-    // (v0.51, W3) Columnas de pies: si TODAS las columnas con flujo
-    // empiezan por un pie de figura o tabla («Figura N. ...»), la
-    // zona no es texto corrido a dos columnas sino la tabla sin
-    // bordes de las figuras: cada columna es el pie y el párrafo de
-    // su imagen, y como texto corrido los pies y párrafos se
-    // entremezclarían renglón a renglón. La región sigue su camino a
-    // tabla. Una sola columna de pie (el pie lateral de una figura
-    // junto al cuerpo) no veta: solo veta que TODAS lo sean.
-    let todas_pie = !con_flujo.is_empty()
-        && con_flujo.iter().all(|&k| {
-            por_col[k]
-                .iter()
-                .find(|t| !t.trim().is_empty())
-                .map(|t| es_inicio_pie(t))
-                .unwrap_or(false)
-        });
-    if todas_pie {
-        return rechazar_columnas(2);
-    }
-    // Pares que continúan la frase dentro de cada columna, contados
-    // solo sobre las columnas con flujo: una leyenda no debe bajar
-    // el ratio del texto.
-    let es_terminal = |t: &str| {
-        t.trim_end()
-            .chars()
-            .last()
-            .map(|c| matches!(c, '.' | '!' | '?' | ':' | ';' | '»' | '"' | '”'))
-            .unwrap_or(true)
-    };
-    let mut pares = 0usize;
-    let mut continua = 0usize;
-    let mut ratio_col: Vec<Option<f32>> = vec![None; usadas.len()];
-    for (k, textos) in por_col.iter().enumerate() {
-        let mut p = 0usize;
-        let mut c = 0usize;
-        for w in textos.windows(2) {
-            p += 1;
-            let sig = w[1].trim_start();
-            if !es_terminal(&w[0])
-                && sig
-                    .chars()
-                    .next()
-                    .map(|ch| ch.is_lowercase())
-                    .unwrap_or(false)
-            {
-                c += 1;
-            }
-        }
-        if p >= 4 {
-            ratio_col[k] = Some(c as f32 / p as f32);
-        }
-        if con_flujo.contains(&k) {
-            pares += p;
-            continua += c;
-        }
-    }
-    // En regiones cortas bastan 4 pares: 6 líneas a dos columnas dan
-    // 4 pares como mucho.
-    let pares_min = if n < 8 { 4 } else { 6 };
-    if pares < pares_min {
-        return rechazar_columnas(3);
-    }
-    if (continua as f32) < 0.5 * (pares as f32) {
-        return rechazar_columnas(4);
-    }
-    for &k in &con_flujo {
-        if let Some(v) = ratio_col[k] {
-            if v < 0.4 {
-                return rechazar_columnas(5);
-            }
-        }
+    // Veredicto compartido (pies, pares, ratios): ver
+    // veredicto_columnas. (v0.51, W3: si TODAS las columnas con
+    // flujo empiezan por pie de figura/tabla, no es texto corrido.)
+    if let Err(i) = veredicto_columnas(&por_col, &con_flujo, n) {
+        return rechazar_columnas(i);
     }
     // Líneas de cada columna (de izquierda a derecha), con sus
     // fragmentos repartidos por columna. Una columna sin líneas no
@@ -851,12 +1251,48 @@ pub(crate) fn lineas_de_columna(
     col: usize,
     config: &Config,
 ) -> Vec<Linea> {
+    // (v0.79, R100) Márgenes de columna por inicios de línea con
+    // soporte; una línea que cabe entera en una columna es de esa
+    // columna aunque la justificación abra huecos > hueco_segmento
+    // entre palabras (sus segmentos tardíos caían por cercanía al
+    // centroide contaminado de la otra columna).
+    let margenes: Vec<f32> = {
+        let inicios: Vec<f32> = region
+            .iter()
+            .map(|l| l.fragmentos.iter().map(|f| f.x).fold(f32::INFINITY, f32::min))
+            .filter(|x| x.is_finite())
+            .collect();
+        let rac = racimos(inicios.clone(), 6.0);
+        let con_soporte: Vec<f32> = rac
+            .into_iter()
+            .filter(|c| inicios.iter().filter(|x| (*x - *c).abs() <= 6.0).count() >= 3)
+            .collect();
+        if con_soporte.len() == usadas.len() { con_soporte } else { Vec::new() }
+    };
     let mut out: Vec<Linea> = Vec::new();
     for linea in region {
         let mut frags: Vec<Fragmento> = Vec::new();
-        for (x_ini, fs) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
-            if racimo_cercano(usadas, x_ini) == col {
-                frags.extend(fs);
+        let x0 = linea.fragmentos.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
+        let x1 = linea.fragmentos.iter().map(|f| f.x + f.ancho).fold(0.0f32, f32::max);
+        let entera = if margenes.is_empty() {
+            None
+        } else {
+            (0..margenes.len()).find(|&k| {
+                x0 >= margenes[k] - 6.0
+                    && (k + 1 >= margenes.len() || x1 <= margenes[k + 1] - 12.0)
+                    && (k == 0 || x0 >= margenes[k] - 6.0)
+                    && (k + 1 >= margenes.len() || x0 < margenes[k + 1] - 12.0)
+            })
+        };
+        if let Some(k) = entera {
+            if k == col {
+                frags = linea.fragmentos.clone();
+            }
+        } else {
+            for (x_ini, fs) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+                if racimo_cercano(usadas, x_ini) == col {
+                    frags.extend(fs);
+                }
             }
         }
         if frags.is_empty() {
@@ -1015,6 +1451,7 @@ pub(crate) fn region_a_tabla(
     degradados: &[crate::pdf_entrada::Degradado],
     titulo_candidato: Option<Linea>,
     muestras_interlineado: &mut Vec<(f32, f32)>,
+    bandas: &[(f32, f32)],
     config: &Config,
 ) -> DestinoRegion {
     // (v0.50, W1b) Los fragmentos recuperados por OCR no participan
@@ -1399,7 +1836,7 @@ pub(crate) fn region_a_tabla(
     // cualquier región de texto de la página — contarlas como tabla
     // bloqueaba 50 regiones que ya convertían bien. El test de
     // continuación de frase protege solo a las tablas reales.
-    if let Some(cols) = texto_en_columnas(region, &usadas, &soporte, config) {
+    if let Some(cols) = texto_en_columnas(region, &usadas, &soporte, bandas, config) {
         depurar_region(
             &format!("columnas:n={}", cols.len()),
             region,
@@ -3553,7 +3990,7 @@ pub(crate) fn ordenar_lineas_cuadro(dentro: &[Linea], config: &Config) -> Vec<Li
             }
         }
     }
-    match texto_en_columnas(dentro, &usadas, &soporte, config) {
+    match texto_en_columnas(dentro, &usadas, &soporte, &[], config) {
         // Solo se ordena por columna si todas llevan flujo (ver
         // todas_columnas_con_flujo): una columna extraña corta no
         // reordena el cuadro.
@@ -4867,6 +5304,7 @@ mod pruebas_tablas_v045 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Tabla(b) => b,
@@ -4926,6 +5364,7 @@ mod pruebas_tablas_v045 {
             &degradados,
             Some(cand),
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Tabla(b) => b,
@@ -4966,6 +5405,7 @@ mod pruebas_tablas_v045 {
             &degradados,
             Some(cand),
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Tabla(b) => b,
@@ -5040,6 +5480,7 @@ mod pruebas_tablas_v045 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Columnas(cols) => {
@@ -5116,7 +5557,67 @@ mod pruebas_tablas_v045 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
+        ) {
+            DestinoRegion::Ninguna => {}
+            DestinoRegion::Tabla(_) => panic!("se esperaba Ninguna, no Tabla"),
+            DestinoRegion::Columnas(_) => panic!("se esperaba Ninguna, no Columnas"),
+        }
+    }
+
+    #[test]
+    fn r97_superindice_afiliacion_no_es_dato() {
+        // (v0.79, R97) Igual que r54 pero con el dígito de
+        // afiliación como fragmento desplazado propio (cadena
+        // R93): no debe contar como segmento numérico ni crear
+        // tabla espuria de autores.
+        let sup = |t: &str, x: f32, y: f32| {
+            let mut f = frag(t, x, y, 8.0, 6.0);
+            f.desplazamiento = -4.3;
+            f
+        };
+        let region = vec![
+            linea(
+                vec![
+                    frag("Ana Uno", 110.0, 100.0, 10.0, 62.0), sup("1", 174.0, 100.0),
+                    frag("Beto Dos", 200.0, 100.0, 10.0, 67.0), sup("1", 269.0, 100.0),
+                    frag("Cora Tres", 295.0, 100.0, 10.0, 72.0), sup("2", 369.0, 100.0),
+                    frag("Dario Cuatro", 395.0, 100.0, 10.0, 87.0), sup("1", 484.0, 100.0),
+                ],
+                100.0, 10.0,
+            ),
+            linea(
+                vec![
+                    frag("Elena Cinco", 80.0, 116.0, 10.0, 77.0), sup("1", 159.0, 116.0),
+                    frag("Fabio Seis", 185.0, 116.0, 10.0, 72.0), sup("1", 259.0, 116.0),
+                    frag("Gala Siete", 285.0, 116.0, 10.0, 77.0), sup("3", 364.0, 116.0),
+                    frag("Hugo Ocho", 390.0, 116.0, 10.0, 72.0), sup("1", 464.0, 116.0),
+                ],
+                116.0, 10.0,
+            ),
+            linea(
+                vec![
+                    frag("Juan Diez", 150.0, 132.0, 10.0, 67.0), sup("1", 219.0, 132.0),
+                    frag("Kira Once", 245.0, 132.0, 10.0, 72.0), sup("1", 319.0, 132.0),
+                    frag("Luis Doce", 345.0, 132.0, 10.0, 67.0), sup("1", 414.0, 132.0),
+                ],
+                132.0, 10.0,
+            ),
+            linea(
+                vec![
+                    frag("1Universidad Alfa", 215.0, 148.0, 8.0, 95.0),
+                    frag("2Instituto Beta", 330.0, 148.0, 8.0, 85.0),
+                ],
+                148.0, 8.0,
+            ),
+        ];
+        let config = Config::default();
+        let mut muestras = Vec::new();
+        match region_a_tabla(
+            &region,
+            &[80.0, 110.0, 150.0, 185.0, 200.0, 215.0, 245.0, 285.0, 295.0, 330.0, 345.0, 390.0, 395.0],
+            612.0, &[], &[], &[], &[], None, &mut muestras, &[], &config,
         ) {
             DestinoRegion::Ninguna => {}
             DestinoRegion::Tabla(_) => panic!("se esperaba Ninguna, no Tabla"),
@@ -5146,6 +5647,7 @@ mod pruebas_tablas_v045 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Ninguna => {}
@@ -5188,6 +5690,7 @@ mod pruebas_tablas_v045 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Tabla(b) => assert_eq!(filas_de(&b), esperado),
@@ -5305,6 +5808,7 @@ mod pruebas_tablas_v045 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Tabla(b) => b,
@@ -5475,6 +5979,7 @@ mod pruebas_tablas_v045 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Tabla(b) => match b {
@@ -5538,6 +6043,7 @@ mod pruebas_tablas_v045 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Tabla(b) => match b {
@@ -5597,6 +6103,7 @@ mod pruebas_tablas_v045 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Tabla(b) => match b {
@@ -5647,6 +6154,7 @@ mod pruebas_tablas_v045 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Columnas(c) => {
@@ -5732,6 +6240,7 @@ mod pruebas_wd_v048 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Tabla(b) => b,
@@ -6188,6 +6697,7 @@ mod pruebas_wd_v048 {
             &degradados,
             None,
             &mut muestras,
+            &[],
             &config,
         ) {
             DestinoRegion::Columnas(c) => {
@@ -6195,5 +6705,148 @@ mod pruebas_wd_v048 {
             }
             _ => panic!("se esperaban Columnas para la prosa a dos columnas"),
         }
+    }
+}
+
+
+#[cfg(test)]
+mod pruebas_bandas_v082 {
+    use super::*;
+
+    fn frag(texto: &str, x: f32, y: f32, tamano: f32, ancho: f32) -> Fragmento {
+        Fragmento {
+            texto: texto.to_string(),
+            x,
+            y,
+            tamano,
+            negrita: false,
+            cursiva: false,
+            ancho,
+            color: None,
+            fuente: String::new(),
+            enlace: None,
+            enlace_interno: None,
+            angulo: 0.0,
+            vertical: false,
+            nota_pie: None,
+            subrayado: false,
+            tachado: false,
+            orden: 0,
+            desplazamiento: 0.0,
+            resaltado: None,
+            mcid: None,
+            orden_estructura: None,
+            rol_estructura: None,
+            lang: None,
+            campo_formulario: None,
+            de_ocr: false,
+        }
+    }
+
+    fn linea(frags: Vec<Fragmento>, y: f32, tamano: f32) -> Linea {
+        let x = frags.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
+        Linea {
+            fragmentos: frags,
+            x,
+            y,
+            tamano,
+            capitular: None,
+        }
+    }
+
+    /// Página a dos columnas escalonadas: la izquierda empieza
+    /// abajo (figura arriba) con rótulos interiores, la derecha
+    /// arriba; los inicios de segmento se parten en racimos
+    /// débiles, pero las bandas de página son dos.
+    fn pagina_escalonada() -> Vec<Linea> {
+        let mut lineas = Vec::new();
+        for k in 0..14 {
+            let y = 100.0 + k as f32 * 12.0;
+            // Derecha: cuerpo que continúa la frase.
+            let texto = if k % 2 == 0 {
+                "la columna derecha sigue el texto sin cerrar"
+            } else {
+                "y continúa en el renglón siguiente de la banda"
+            };
+            lineas.push(linea(vec![frag(texto, 317.0, y, 10.0, 236.0)], y, 10.0));
+            // Rótulo interior de figura en la banda derecha.
+            if k % 3 == 0 {
+                lineas.push(linea(
+                    vec![frag("rótulo", 430.0, y + 5.0, 5.0, 40.0)],
+                    y + 5.0,
+                    5.0,
+                ));
+            }
+        }
+        for k in 0..14 {
+            let y = 300.0 + k as f32 * 12.0;
+            let texto = if k % 2 == 0 {
+                "la columna izquierda arranca bajo la figura y"
+            } else {
+                "sigue fluyendo renglón a renglón sin cerrar"
+            };
+            lineas.push(linea(vec![frag(texto, 58.0, y, 10.0, 236.0)], y, 10.0));
+        }
+        lineas.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+        lineas
+    }
+
+    #[test]
+    fn bandas_pagina_une_columnas_escalonadas() {
+        // (v0.82, R112) Las bandas salen de la página entera y el
+        // rescate devuelve dos columnas, no una por racimo débil.
+        let lineas = pagina_escalonada();
+        let config = Config::default();
+        let bandas = bandas_columnas_pagina(&lineas, 612.0, &config);
+        assert_eq!(bandas.len(), 2, "bandas={bandas:?}");
+        let cols = columnas_por_bandas(&lineas, &bandas, &config)
+            .expect("las bandas deben rescatar las columnas");
+        assert_eq!(cols.len(), 2);
+        // El rótulo interior va en su banda (la derecha).
+        assert!(
+            cols[1]
+                .iter()
+                .any(|l| l.fragmentos.iter().any(|f| f.texto == "rótulo")),
+            "el rótulo debe caer en la banda derecha"
+        );
+    }
+
+    #[test]
+    fn region_mixta_se_parte_por_banda() {
+        // (v0.82, R113) Tabla de letra pequeña en la banda
+        // izquierda y cuerpo fluido en la derecha, entrelazados:
+        // se parte en dos; si ambas bandas fueran cuerpo, no.
+        let bandas = vec![(58.0, 294.0), (317.0, 553.0)];
+        let mut region = Vec::new();
+        for k in 0..12 {
+            let y = 100.0 + k as f32 * 14.0;
+            region.push(linea(
+                vec![
+                    frag("Modelo", 70.0, y, 6.5, 60.0),
+                    frag("0.123", 160.0, y, 6.5, 40.0),
+                    frag("0.456", 230.0, y, 6.5, 40.0),
+                ],
+                y,
+                6.5,
+            ));
+            let texto = if k % 2 == 0 {
+                "el cuerpo de la derecha sigue la frase sin"
+            } else {
+                "cerrarla y continúa en el siguiente renglón"
+            };
+            region.push(linea(
+                vec![frag(texto, 317.0, y + 6.0, 10.0, 236.0)],
+                y + 6.0,
+                10.0,
+            ));
+        }
+        let partes = partir_region_mixta(&region, &bandas, &Config::default())
+            .expect("la región mixta debe partirse");
+        assert_eq!(partes.len(), 2);
+        assert!(partes[0].iter().all(|l| l.x < 300.0));
+        assert!(partes[1].iter().all(|l| l.x >= 300.0));
+        // Ambas bandas cuerpo: no se parte.
+        let escalonada = pagina_escalonada();
+        assert!(partir_region_mixta(&escalonada, &bandas, &Config::default()).is_none());
     }
 }

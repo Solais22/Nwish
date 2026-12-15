@@ -28,7 +28,7 @@ pub enum Estilo {
 }
 
 /// Información de lista de un párrafo (numeración real de Word).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Lista {
     pub num_id: u32,
     pub nivel: u32,
@@ -40,6 +40,11 @@ pub struct Lista {
     /// los demás y en las viñetas). Antes era un solo Option<u32>
     /// para el nivel 0 (v0.18).
     pub inicios: [Option<u32>; 3],
+    /// (v0.84, R119) Sangría medida del texto del ítem respecto al
+    /// borde izquierdo del cuerpo (pt) y colgante medida
+    /// (texto − marcador). -1 = no medida (manda la numeración).
+    pub sangria_texto_pt: f32,
+    pub colgante_pt: f32,
 }
 
 /// Fusión vertical de celda.
@@ -266,6 +271,12 @@ pub enum Bloque {
         /// Texto centrado en la página (todas las líneas centradas
         /// sobre el centro de la página). Se escribe jc=center.
         centrado: bool,
+        /// (v0.84, R120) Justificado medido: los renglones que no
+        /// son el último comparten borde derecho. jc=both.
+        justificado: bool,
+        /// (v0.84, R120) Sangría francesa medida (continuación −
+        /// primera línea, pt) en referencias. 0 = la del estilo.
+        colgante_pt: f32,
         /// Sangría derecha (v0.18): Some(pt) si el párrafo va
         /// alineado a la derecha (una sola línea, más estrecha que la
         /// mitad de la página, con el borde derecho sobre el borde
@@ -995,6 +1006,13 @@ pub struct ReporteReconstruccion {
     /// Trabajador B): espaciadores que dejan sitio en el flujo para
     /// que el pie y el cuerpo no se monten sobre las fotos.
     pub huecos_fotos: usize,
+    /// (v0.80, R105) Espaciadores de figura reducidos porque el
+    /// flujo ya pagaba su intervalo (tabla/imagen/etiquetas).
+    pub huecos_ya_pagados: usize,
+    /// (v0.81, R110) Espaciadores de arranque de página insertados:
+    /// el hueco del primer bloque tras un salto forzado se paga con
+    /// espaciador porque el «antes» tras salto se ignora.
+    pub huecos_arranque: usize,
     /// Fondos anclados a párrafo re-anclados a su pie de figura
     /// (v0.47, WA): el fondo se mueve justo antes de su pie y su dy
     /// pasa a medirse desde el pie, para que LibreOffice no lo

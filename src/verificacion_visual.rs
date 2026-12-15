@@ -62,6 +62,14 @@ pub struct VerificacionVisual {
     pub media: f32,
     /// Peores páginas (puntuación < 85), de peor a menos mala.
     pub peor: Vec<PaginaVisual>,
+    /// (v0.84, R123) Segmentos del .docx y si la media es global:
+    /// en modo fiel sin saltos el .docx trae 1–2 segmentos para
+    /// 32 páginas y puntuar por página medía la ausencia de
+    /// saltos, no el parecido (25,4% artefacto). Con segmentos
+    /// insuficientes la media es la global del documento
+    /// (palabras/colores/imágenes totales) y no hay peores.
+    pub segmentos: usize,
+    pub global: bool,
 }
 
 /// Segmento del .docx correspondiente a una página del PDF.
@@ -655,6 +663,39 @@ pub fn verificar_visual(
             puntuacion,
         });
         i = j;
+    }
+    resultado.segmentos = segmentos.len();
+    if segmentos.len() < paginas.len() && paginas.len() > 1 {
+        // (v0.84, R123) Sin un segmento por página no hay
+        // puntuación por página que valga: media global.
+        resultado.global = true;
+        let palabras_pdf: usize = resultado.paginas.iter().map(|p| p.palabras_pdf).sum();
+        let palabras_docx: usize = segmentos.iter().map(|s| s.palabras).sum();
+        let colores_pdf: HashSet<String> = crudos
+            .iter()
+            .flat_map(|c| c.colores_pdf.iter().cloned())
+            .collect();
+        let colores_docx: HashSet<String> = segmentos
+            .iter()
+            .flat_map(|s| s.colores.iter().cloned())
+            .collect();
+        let imagenes_pdf: usize = resultado.paginas.iter().map(|p| p.imagenes_pdf).sum();
+        let imagenes_docx: usize = segmentos
+            .iter()
+            .map(|s| imagenes_docx_cuentan(&s.imagenes_areas))
+            .sum();
+        let colores_pdf_vec: Vec<String> = colores_pdf.into_iter().collect();
+        let (media, _) = puntuar_pagina(
+            palabras_pdf,
+            palabras_docx,
+            &colores_pdf_vec,
+            &colores_docx,
+            imagenes_pdf,
+            imagenes_docx,
+        );
+        resultado.media = media;
+        resultado.peor = Vec::new();
+        return resultado;
     }
     if !resultado.paginas.is_empty() {
         resultado.media = resultado.paginas.iter().map(|p| p.puntuacion).sum::<f32>()

@@ -225,7 +225,7 @@ fn twips(puntos: f32) -> i32 {
 /// abajo y el panel se derramaba a otra página (Cosmos p2 en blanco:
 /// el código de barras caía a la página 2). Con márgenes normales
 /// (≥36 pt) el 720 no cambia.
-fn xml_pg_mar(margenes: (f32, f32, f32, f32), header_solo_fondo: bool) -> String {
+fn xml_pg_mar(margenes: (f32, f32, f32, f32), header_solo_fondo: bool, distancias: (Option<f32>, Option<f32>)) -> String {
     let (arriba, derecha, abajo, izquierda) = margenes;
     let (arriba, derecha, abajo, izquierda) = if margenes == (0.0, 0.0, 0.0, 0.0) {
         (72.0, 72.0, 72.0, 72.0)
@@ -242,10 +242,16 @@ fn xml_pg_mar(margenes: (f32, f32, f32, f32), header_solo_fondo: bool) -> String
     // toca.
     let header = if header_solo_fondo {
         twips((arriba - 1.0).max(0.0))
+    } else if let Some(d) = distancias.0 {
+        twips(d.max(0.0))
     } else {
         twips(arriba).min(720)
     };
-    let footer = twips(abajo).min(720);
+    let footer = if let Some(d) = distancias.1 {
+        twips(d.max(0.0))
+    } else {
+        twips(abajo).min(720)
+    };
     format!(
         "<w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:header=\"{}\" w:footer=\"{}\" w:gutter=\"0\"/>",
         twips(arriba),
@@ -622,6 +628,13 @@ struct Ctx {
     /// El documento trae un encabezado repetido detectado (v0.56):
     /// hay parte header de texto aunque no haya fondos.
     hay_encabezado_texto: bool,
+    /// (v0.81, R109) Distancia medida del encabezado/pie repetido al
+    /// borde de la página, en puntos. Desacoplada del margen: con el
+    /// margen corregido sin mobiliario (51-62 pt), la distancia
+    /// clásica min(margen,36) bajaría el encabezado que hoy está en
+    /// su sitio. None = sin mobiliario, distancia clásica.
+    distancia_header_pt: Option<f32>,
+    distancia_footer_pt: Option<f32>,
     /// Algún bloque repetido falta en la primera página (v0.56): la
     /// primera sección lleva titlePg con encabezado/pie de primera
     /// página.
@@ -794,6 +807,38 @@ fn construir_ctx(doc: &DocumentoSalida) -> Ctx {
     } else {
         468.0
     };
+    // (R109) Distancia del mobiliario repetido al borde: la parte
+    // alta del primer segmento de encabezado (base - 1,15×tamaño,
+    // que deja el glifo donde estaba) y la parte baja del último
+    // de pie contra el alto de la última sección.
+    let tam_segmento = |seg: &crate::documento_logico::SegmentoRepetido| -> f32 {
+        seg.partes
+            .iter()
+            .filter_map(|p| match p {
+                crate::documento_logico::ParteRepetida::Texto(c) => Some(c.tamano),
+                _ => None,
+            })
+            .fold(0.0f32, f32::max)
+    };
+    let distancia_header_pt = doc
+        .encabezado_repetido
+        .iter()
+        .map(|seg| (seg.y_mediana - 1.15 * tam_segmento(seg)).max(0.0))
+        .fold(None::<f32>, |a, d| Some(a.map_or(d, |x: f32| x.min(d))))
+        // Solo desacoplar si el mobiliario queda claramente fuera
+        // del margen (>12 pt); si no, la distancia clásica ya lo
+        // coloca bien y tocarla mueve documentos sanos (árbol).
+        .filter(|d| *d < doc.margenes.0 - 12.0);
+    let alto_pag = doc.tamano_ultima_seccion.1;
+    let distancia_footer_pt = if alto_pag > 0.0 {
+        doc.pie_repetido
+            .iter()
+            .map(|seg| (alto_pag - seg.y_mediana - 0.4 * tam_segmento(seg)).max(0.0))
+            .fold(None::<f32>, |a, d| Some(a.map_or(d, |x: f32| x.min(d))))
+            .filter(|d| *d < doc.margenes.2 - 12.0)
+    } else {
+        None
+    };
     let mut siguiente = 2u32; // rId1 = estilos
     let mut ctx = Ctx {
         rel_medios: HashMap::new(),
@@ -808,6 +853,8 @@ fn construir_ctx(doc: &DocumentoSalida) -> Ctx {
         rel_header_first: None,
         rel_footer_first: None,
         hay_encabezado_texto: !doc.encabezado_repetido.is_empty(),
+        distancia_header_pt,
+        distancia_footer_pt,
         primera_sin_repetido: doc.primera_sin_repetido,
         hay_listas,
         hay_notas,
@@ -1278,6 +1325,8 @@ fn xml_texto_dentro(parrafos: &[ParrafoTexto], ctx: &Ctx) -> String {
             0.0,
             -1.0,
             par.centrado,
+            false,
+            0.0,
             None,
             false,
             None,
@@ -2192,6 +2241,33 @@ fn xml_forma_grafico(
             "<wps:bodyPr anchor=\"ctr\" lIns=\"18288\" rIns=\"18288\" tIns=\"0\" bIns=\"0\"/>"
                 .to_string(),
         )
+    } else if {
+        // (v0.84, R115) Forma preset con holgura vertical clara:
+        // qué pasa — una elipse alta con una línea de texto se
+        // encogía a la altura del texto y lo pegaba arriba;
+        // por qué — `spAutoFit` manda sobre el extent medido del
+        // PDF. Con holgura (alto ≥2,5× el texto estimado y ≥18 pt
+        // libres) la caja conserva su tamaño y centra el texto,
+        // como las cajas Libre de R58. Sin holgura se queda
+        // spAutoFit (panel que el texto casi llena, R14e).
+        let lineas = (contenido.matches("<w:p>").count()
+            + contenido.matches("<w:p ").count())
+        .max(1) as f32;
+        let tam_max = contenido
+            .split("w:sz w:val=\"")
+            .skip(1)
+            .filter_map(|r| r.split('"').next()?.parse::<f32>().ok())
+            .fold(0.0f32, f32::max)
+            / 2.0;
+        let alto_texto = lineas * tam_max.max(1.0) * 1.15;
+        ext_alto_pt >= 2.5 * alto_texto && ext_alto_pt - alto_texto >= 18.0
+    } {
+        (
+            "<wps:cNvSpPr txBox=\"1\"/>".to_string(),
+            format!("<wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx>"),
+            "<wps:bodyPr anchor=\"ctr\" lIns=\"18288\" rIns=\"18288\" tIns=\"0\" bIns=\"0\"/>"
+                .to_string(),
+        )
     } else {
         (
             "<wps:cNvSpPr txBox=\"1\"/>".to_string(),
@@ -2356,9 +2432,25 @@ fn ppr_bloque_en_linea(
     salto_pendiente: bool,
     espacio_antes_pt: f32,
     sangria_twips: i32,
+    alto_pt: f32,
 ) -> String {
     if ctx.paso_cuerpo > 0.0 {
-        let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
+        // (v0.86, R127) El portador de un bloque en línea paga
+        // exactamente el alto del bloque: con caja auto de cuerpo
+        // una regla fina de 1 pt pagaba ~15 pt de caja (artículo:
+        // título de sección + regla + cuerpo pagaban el hueco tres
+        // veces, dy +31 pt por título). Qué pasa: el párrafo
+        // portador no lleva texto, su caja no es un renglón de
+        // cuerpo; por qué: el alto en el flujo es el del objeto.
+        // Guarda medida: exacto solo en paneles altos
+        // (>=90 pt, artículo dy 50,8->47,5); en bloques bajos/
+        // medios la caja auto ya pagaba parte del hueco medido
+        // y el exacto movía la cascada (demo 230->216).
+        let (linea, regla) = if alto_pt >= 90.0 {
+            ((alto_pt.max(1.0) * 20.0).round() as i32, "exact")
+        } else {
+            (((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32, "auto")
+        };
         // (v0.55, R2b) El dibujo o la forma en línea no lleva
         // después plano: el hueco a lo que sigue lo lleva el antes
         // medido del párrafo siguiente (ver
@@ -2382,8 +2474,8 @@ fn ppr_bloque_en_linea(
             .con(
                 "w:spacing",
                 format!(
-                    "<w:spacing w:after=\"{}\"{} w:line=\"{}\" w:lineRule=\"auto\"/>",
-                    despues, antes_xml, linea
+                    "<w:spacing w:after=\"{}\"{} w:line=\"{}\" w:lineRule=\"{}\"/>",
+                    despues, antes_xml, linea, regla
                 ),
             )
             .con_si(
@@ -2753,6 +2845,8 @@ fn xml_cuadro_texto_grafico(
                 0.0,
                 -1.0,
                 par.centrado,
+                false,
+                0.0,
                 None,
                 false,
                 None,
@@ -2881,6 +2975,10 @@ fn xml_parrafo(
     antes_pt: f32,
     despues_parrafo_pt: f32,
     centrado: bool,
+    // (v0.84, R120) Justificado medido (jc=both) y sangría
+    // francesa medida de referencia (w:ind left+hanging).
+    justificado: bool,
+    colgante_pt: f32,
     // Sangría derecha (v0.18): Some(pt) = estrechamiento por la
     // derecha (w:ind w:right). NO implica alineación: la alineación
     // a la derecha va en `alineacion_derecha` (v0.39). None = sin
@@ -3015,7 +3113,22 @@ fn xml_parrafo(
     // por pPr; en v0.41 se emitían dos elementos cuando existían
     // las dos sangrías.
     let mut ind_atributos = String::new();
-    if let Some(izq) = sangria_izquierda_pt {
+    // (v0.84, R119/R120) Sangría medida de lista o francesa de
+    // referencia: el w:ind directo manda sobre la numeración y
+    // sobre el estilo Referencia.
+    if let Some(l) = lista.filter(|l| l.sangria_texto_pt >= 0.0) {
+        ind_atributos.push_str(&format!(
+            " w:left=\"{}\" w:hanging=\"{}\"",
+            (l.sangria_texto_pt * 20.0).round() as i32,
+            (l.colgante_pt.max(0.0) * 20.0).round() as i32
+        ));
+    } else if colgante_pt > 0.0 {
+        ind_atributos.push_str(&format!(
+            " w:left=\"{}\" w:hanging=\"{}\"",
+            (colgante_pt * 20.0).round() as i32,
+            (colgante_pt * 20.0).round() as i32
+        ));
+    } else if let Some(izq) = sangria_izquierda_pt {
         // (v0.31) Párrafo estrechado por la izquierda (leyenda en
         // columna lateral): sangría izquierda sin cambiar la
         // justificación (sigue a la izquierda).
@@ -3040,6 +3153,9 @@ fn xml_parrafo(
         // sangría derecha que solo estrecha (leyenda en columna)
         // no alinea el texto a la derecha.
         ppr = ppr.con("w:jc", "<w:jc w:val=\"right\"/>");
+    } else if justificado {
+        // (v0.84, R120) Justificado medido en el PDF.
+        ppr = ppr.con("w:jc", "<w:jc w:val=\"both\"/>");
     }
     // Espaciado medido del PDF (v0.4): los párrafos del cuerpo llevan su
     // paso de línea exacto y su espacio-después medido; sin esto el
@@ -3086,8 +3202,33 @@ fn xml_parrafo(
                 // correspondencia página PDF = página Word
                 // (pesado: 43 pp con sencillo, 40 con el paso
                 // medido exacto, medido en el render de prueba).
-                let exacto = paso_linea_pt > 0.0
-                    && (linea_exacta_panel || paso_linea_pt >= 1.02 * tam_max);
+                // (v0.85, R125) Párrafo de una sola línea (sin paso
+                // propio medido): hereda el paso exacto del cuerpo
+                // (factor mediano del documento × su tamaño) en vez
+                // del sencillo de Word. El sencillo (~1,15×) no es
+                // el paso del PDF: en el demo (paso 15,45 pt a
+                // 11 pt = 1,40×) cada párrafo de una línea perdía
+                // ~2 pt y el contenido subía en cascada (dy −6 pt
+                // ya en la lista); en un documento apretado
+                // (1,10×) el sencillo inflaba cada línea suelta.
+                // Guarda: factor coherente 1,02–1,80×.
+                // Guarda medida: solo ítems de lista y factor
+                // ≥1,30× (claramente sobre el sencillo de Word
+                // ~1,17–1,20×; con factor ~1,20 el sencillo ya
+                // aproxima el paso y el exacto solo movía la
+                // cascada: pesado orden 71,1→70,9%). Fuera de
+                // lista el antes/después medidos ya pagan la
+                // distancia entre bases y el exacto la duplicaba
+                // (catálogo 48→31, artículo orden 85,0→75,9%);
+                // en lista el después es la mediana de la lista
+                // (0 en demo/informe) y la distancia entre ítems
+                // ES el paso, que el sencillo acortaba.
+                let hereda_paso = paso_linea_pt <= 0.0
+                    && lista.is_some()
+                    && (1.30..=1.80).contains(&ctx.paso_cuerpo);
+                let exacto = hereda_paso
+                    || (paso_linea_pt > 0.0
+                        && (linea_exacta_panel || paso_linea_pt >= 1.02 * tam_max));
                 let linea = if paso_linea_pt > 0.0 {
                     (paso_linea_pt * 20.0).round() as i32
                 } else {
@@ -3230,10 +3371,25 @@ fn xml_parrafo(
     // lo empuja contra el borde. El constructor PPr lo ordena
     // pStyle < spacing < jc según el esquema.
     if en_forma {
-        spacing_xml = Some(
+        // (v0.86, R128) Dentro de una forma el antes/después es
+        // cero, pero el paso medido del párrafo se conserva
+        // exacto: forzar sencillo (240 auto) comprimía el resumen
+        // del artículo (paso 15,75 medido -> 12,1 rendido, dy
+        // +5,5 en la 1ª línea y -9,0 en la última). Sin paso
+        // medido vale el sencillo de R74.
+        let tam_max_forma = corridas.iter().map(|c| c.tamano).fold(0.0f32, f32::max);
+        // Guarda medida: solo paso claramente sobre el sencillo
+        // (>=1,35x tamaño); con paso ~1,2x el exacto movía la
+        // cascada del demo (230->216 en sitio).
+        spacing_xml = Some(if paso_linea_pt >= 1.35 * tam_max_forma && tam_max_forma > 0.0 {
+            format!(
+                "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"{}\" w:lineRule=\"exact\"/>",
+                (paso_linea_pt * 20.0).round() as i32
+            )
+        } else {
             "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>"
-                .to_string(),
-        );
+                .to_string()
+        });
     } else if ctx.limpio {
         // (v0.43) En modo limpio el espaciado medido se omite entero:
         // el párrafo hereda el espaciado del estilo Normal o del título.
@@ -3313,19 +3469,30 @@ fn xml_celda(
             fill
         ));
     }
+    // (v0.79, R103) Inset horizontal sin doble pago: si la celda ya
+    // lleva sangría izquierda medida, ese es el inset del PDF; el
+    // tcMar fijo de 100 dxa lo pagaba otra vez y el texto útil se
+    // estrechaba hasta partir renglones que en el PDF cabían (pie
+    // de foto en tabla línea a línea: partía por 1,3 pt).
+    let tc_izq_dxa = if celda.sangria_izquierda_pt > 0.0 { 0 } else { 100 };
     if celda.sin_bordes {
-        s.push_str(&format!("<w:tcMar><w:top w:w=\"{}\" w:type=\"dxa\"/><w:bottom w:w=\"180\" w:type=\"dxa\"/><w:left w:w=\"100\" w:type=\"dxa\"/><w:right w:w=\"100\" w:type=\"dxa\"/></w:tcMar>", tc_tb_dxa));
+        s.push_str(&format!("<w:tcMar><w:top w:w=\"{}\" w:type=\"dxa\"/><w:bottom w:w=\"180\" w:type=\"dxa\"/><w:left w:w=\"{}\" w:type=\"dxa\"/><w:right w:w=\"100\" w:type=\"dxa\"/></w:tcMar>", tc_tb_dxa, tc_izq_dxa));
     } else {
         // Relleno vertical medido del PDF (0 si el original no tiene):
         // el 40/40 dxa fijo de antes sumaba 4 pt por fila que el
         // original no tiene y hacía la tabla más alta.
-        s.push_str(&format!("<w:tcMar><w:top w:w=\"{}\" w:type=\"dxa\"/><w:bottom w:w=\"{}\" w:type=\"dxa\"/><w:left w:w=\"100\" w:type=\"dxa\"/><w:right w:w=\"100\" w:type=\"dxa\"/></w:tcMar>", tc_tb_dxa, tc_tb_dxa));
+        s.push_str(&format!("<w:tcMar><w:top w:w=\"{}\" w:type=\"dxa\"/><w:bottom w:w=\"{}\" w:type=\"dxa\"/><w:left w:w=\"{}\" w:type=\"dxa\"/><w:right w:w=\"100\" w:type=\"dxa\"/></w:tcMar>", tc_tb_dxa, tc_tb_dxa, tc_izq_dxa));
     }
     s.push_str("</w:tcPr>");
     if celda.v_merge == VMerge::Continuacion || celda.lineas.is_empty() {
+        // (v0.86, R131 rechazada con evidencia) Celda vacía con
+        // párrafo mínimo de 1 pt: en el pesado no bajaba páginas
+        // y en el demo movía la cascada (230->216 en sitio); la
+        // celda vacía sostiene el alto medido de su fila.
         s.push_str("<w:p/>");
     } else {
-        for linea in &celda.lineas {
+        let n_lineas_celda = celda.lineas.len();
+        for (idx_linea, linea) in celda.lineas.iter().enumerate() {
             // Interlineado de la celda: si el medido es cercano al
             // sencillo (<= 1.12×), el original es sencillo con 1 pt
             // antes y después por celda (before=20, after=20, line=240);
@@ -3334,9 +3501,17 @@ fn xml_celda(
             // interlineado mayor se conserva el múltiplo medido.
             // (v0.42, punto 10) pPr por el constructor PPr: keepNext
             // < spacing < jc. En v0.41 salía spacing, jc, keepNext.
+            // (v0.79, R103) El 1 pt antes/después es relleno de la
+            // CELDA, no de cada renglón: pagarlo por línea-celda
+            // inflaba cada fila 2 pt por renglón (en celdas de
+            // 5 pt, +30% de alto). Antes solo en la primera línea
+            // y después solo en la última.
             let spacing_celda = if ctx.interlineado <= 1.12 {
-                "<w:spacing w:before=\"20\" w:after=\"20\" w:line=\"240\" w:lineRule=\"auto\"/>"
-                    .to_string()
+                format!(
+                    "<w:spacing w:before=\"{}\" w:after=\"{}\" w:line=\"240\" w:lineRule=\"auto\"/>",
+                    if idx_linea == 0 { 20 } else { 0 },
+                    if idx_linea + 1 == n_lineas_celda { 20 } else { 0 },
+                )
             } else {
                 let linea_w = (ctx.interlineado * 240.0).round() as i32;
                 format!(
@@ -4806,7 +4981,7 @@ fn sect_columnas(
     sect.push_str(&ref_footer_primera(ctx, primera));
     sect.push_str("<w:type w:val=\"continuous\"/>");
     sect.push_str(&xml_pg_sz(ancho_pt, alto_pt));
-    sect.push_str(&xml_pg_mar(margenes, ctx.hay_fondo && !ctx.hay_encabezado_texto));
+    sect.push_str(&xml_pg_mar(margenes, ctx.hay_fondo && !ctx.hay_encabezado_texto, (ctx.distancia_header_pt, ctx.distancia_footer_pt)));
     // (v0.42) El pgNumType va aquí (antes de cols, su sitio en el
     // esquema): sin él las secciones de columnas — casi todo el
     // cuerpo — nunca renumeraban, ni por /PageLabels ni por folios.
@@ -5353,6 +5528,8 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 espacio_antes_pt,
                 espacio_despues_pt,
                 centrado,
+                justificado,
+                colgante_pt,
                 sangria_derecha_pt,
                 alineacion_derecha,
                 sombreado,
@@ -5379,6 +5556,8 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                     *espacio_antes_pt,
                     *espacio_despues_pt,
                     *centrado,
+                    *justificado,
+                    *colgante_pt,
                     *sangria_derecha_pt,
                     *alineacion_derecha,
                     sombreado.as_deref(),
@@ -5834,6 +6013,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         salto_pendiente,
                         *espacio_antes_pt,
                         sangria,
+                        h,
                     );
                     salto_pendiente = false;
                     s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
@@ -5923,6 +6103,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         salto_pendiente,
                         *espacio_antes_pt,
                         sangria,
+                        h,
                     );
                     salto_pendiente = false;
                     s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
@@ -6013,6 +6194,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                         salto_pendiente,
                         *espacio_antes_pt,
                         sangria,
+                        h,
                     );
                     salto_pendiente = false;
                     s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
@@ -6153,6 +6335,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 sect.push_str(&xml_pg_mar(
                     margenes.unwrap_or_else(|| margenes_seccion(doc, seccion)),
                     ctx.hay_fondo && !ctx.hay_encabezado_texto,
+                    (ctx.distancia_header_pt, ctx.distancia_footer_pt),
                 ));
                 // (v0.42) El pgNumType de esta sección es, en general,
                 // el del folio medido o el desfase modal. Pero el
@@ -6317,6 +6500,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
         doc.margenes_ultima_seccion
             .unwrap_or_else(|| margenes_seccion(doc, seccion)),
         ctx.hay_fondo && !ctx.hay_encabezado_texto,
+        (ctx.distancia_header_pt, ctx.distancia_footer_pt),
     ));
     s.push_str(&xml_pg_num_type(
         &doc.etiquetas_pagina,
@@ -6891,6 +7075,29 @@ mod pruebas {
     }
 
     #[test]
+    fn preset_con_holgura_centra_sin_spautofit() {
+        // (v0.84, R115) Elipse alta con una línea: sin spAutoFit
+        // (se encogía al texto) y anchor="ctr". Sin holgura, el
+        // spAutoFit de R14e se queda.
+        use super::xml_forma_grafico;
+        use crate::pdf_entrada::FormaNativa;
+        let contenido = "<w:p><w:pPr><w:spacing w:before=\"0\"/></w:pPr><w:r><w:rPr><w:sz w:val=\"22\"/></w:rPr><w:t>Novedades</w:t></w:r></w:p>";
+        let alta = xml_forma_grafico(
+            FormaNativa::Elipse, 202.0, 56.0, 202.0, 56.0, 1.0,
+            (0, 0, 0), Some((123, 30, 58)), false, &[], 21,
+            contenido, false, None,
+        );
+        assert!(!alta.contains("spAutoFit"), "{alta}");
+        assert!(alta.contains("anchor=\"ctr\""), "{alta}");
+        let justa = xml_forma_grafico(
+            FormaNativa::Elipse, 202.0, 20.0, 202.0, 20.0, 1.0,
+            (0, 0, 0), Some((123, 30, 58)), false, &[], 22,
+            contenido, false, None,
+        );
+        assert!(justa.contains("spAutoFit"), "{justa}");
+    }
+
+    #[test]
     fn trazo_punteado_emite_prst_dash() {
         // (v0.76, R78) El patrón del operador d del PDF sale
         // como prstDash en la línea de la forma; sin patrón, no.
@@ -7045,10 +7252,14 @@ mod pruebas {
                     num_id,
                     nivel,
                     inicios,
+                    sangria_texto_pt: -1.0,
+                    colgante_pt: -1.0,
                 }),
                 espacio_antes_pt: 0.0,
                 espacio_despues_pt: -1.0,
                 centrado: false,
+                justificado: false,
+                colgante_pt: 0.0,
                 sangria_derecha_pt: None,
                 alineacion_derecha: false,
                 sombreado: None,
@@ -7607,6 +7818,8 @@ mod pruebas_portadores {
             espacio_antes_pt: 0.0,
             espacio_despues_pt: -1.0,
             centrado: false,
+            justificado: false,
+            colgante_pt: 0.0,
             sangria_derecha_pt: None,
             alineacion_derecha: false,
             sombreado: None,
@@ -8065,10 +8278,14 @@ mod pruebas_portadores {
                 num_id: 1,
                 nivel: 0,
                 inicios: [None; 3],
+                sangria_texto_pt: -1.0,
+                colgante_pt: -1.0,
             }),
             espacio_antes_pt: 6.0,
             espacio_despues_pt: 6.0,
             centrado: true,
+            justificado: false,
+            colgante_pt: 0.0,
             sangria_derecha_pt: Some(36.0),
             alineacion_derecha: false,
             sombreado: Some("FF0000".to_string()),
@@ -8167,6 +8384,8 @@ mod pruebas_portadores {
             espacio_antes_pt: 0.0,
             espacio_despues_pt: 0.0,
             centrado: false,
+            justificado: false,
+            colgante_pt: 0.0,
             sangria_derecha_pt: None,
             alineacion_derecha: false,
             sombreado: None,
@@ -8251,11 +8470,12 @@ mod pruebas_portadores {
         assert!(con.contains("txBox=\"1\""), "con contenido lleva txBox: {}", con);
         assert!(con.contains("<wps:txbx>"), "con contenido lleva txbx: {}", con);
         assert!(con.contains("Texto dentro"), "el contenido va dentro: {}", con);
-        // (v0.61, R14e) Con texto dentro, la forma lleva autofit
-        // (spAutoFit) para que el texto no se recorte por el borde.
+        // (v0.84, R115) Con holgura clara (50 pt de alto para una
+        // línea) no lleva spAutoFit —encogía la forma— y el texto
+        // se centra con anchor="ctr" conservando el tamaño.
         assert!(
-            con.contains("<a:spAutoFit/>"),
-            "con contenido lleva spAutoFit: {}",
+            !con.contains("<a:spAutoFit/>") && con.contains("anchor=\"ctr\""),
+            "con holgura centra sin spAutoFit: {}",
             con
         );
         let sin = xml_forma_grafico(

@@ -5156,6 +5156,8 @@ mod pruebas {
             espacio_antes_pt: 0.0,
             espacio_despues_pt: -1.0,
             centrado: false,
+            justificado: false,
+            colgante_pt: 0.0,
             sangria_derecha_pt: None,
             alineacion_derecha: false,
             sombreado: None,

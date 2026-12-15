@@ -563,7 +563,22 @@ pub(crate) fn despues_de(
     let paso = if paso_prev_pt > 0.0 {
         paso_prev_pt
     } else {
-        factor_paso * tam_prev.max(6.0)
+        // (v0.84, R116) Sin paso medido el párrafo es de una línea
+        // y el escritor emite interlineado sencillo (auto), que
+        // rinde ~1,15× el tamaño, no el factor del documento
+        // (p. ej. 1,5). Restar el factor completo dejaba el
+        // «después» corto y el bloque siguiente subía ~12 pt en
+        // un título de 34 pt. El paso que se resta es el que se
+        // rinde.
+        // Guarda medida: solo con interlineado de documento
+        // holgado (≥1,45) y párrafo grande (≥15 pt: título/subtítulo; en cuerpo denso o demo regresaba medido); con factor ~1,2 el sencillo rendido
+        // ya coincide y tocarlo regresaba el documento denso
+        // (orden 68,2→67,3 % medido en v0.84).
+        if factor_paso >= 1.45 && tam_prev >= 15.0 {
+            factor_paso.min(1.2) * tam_prev.max(6.0)
+        } else {
+            factor_paso * tam_prev.max(6.0)
+        }
     };
     let mut d = hueco - paso - 0.9 * (tam_siguiente - tam_prev);
     if siguiente_es_tabla {
@@ -909,6 +924,16 @@ mod pruebas_listas {
         // paso que Word ya aplica entre renglones, no menos el factor
         // del documento.
         assert_eq!(despues_de(15.5, 7.0, 7.0, 10.5, 1.2, false), 5.0);
+    }
+
+    #[test]
+    fn despues_de_titulo_una_linea_resta_el_sencillo_rendido() {
+        // (v0.84, R116) Título de 34 pt de una línea con factor
+        // 1,5: se resta 1,2×34 (el sencillo que rinde el
+        // escritor), no 1,5×34; el después crece ~10 pt.
+        assert_eq!(despues_de(45.8, 34.0, 15.0, 0.0, 1.5, false), 22.0);
+        // Cuerpo pequeño: sin cambio (guarda ≥15 pt).
+        assert_eq!(despues_de(15.5, 7.0, 7.0, 0.0, 1.5, false), 5.0);
     }
 
     #[test]
