@@ -1,6 +1,6 @@
-# TESTS.md — Resultados de pruebas, v0.78 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.86 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.78.0** (2026-12-14), variante pública
+Análisis de pruebas de Nwish **v0.86.0** (2026-12-14), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
@@ -64,6 +64,22 @@ los nombres de archivo del árbol.
 > científico de 32 páginas: 13.623/13.799 palabras, 44 tablas,
 > paginación 43 páginas en el render de prueba, límite declarado).
 > Suite pública en frío desde el zip: 751 + 12 + 2 + 11, 0 fallos.
+
+> **Nota v0.79–v0.86:** la evidencia auxiliar ya no crea tablas
+> falsas y el ejemplo visual vuelve a 3 páginas (v0.79); el hueco
+> de figura se paga una vez, científico 42 → 38 páginas (v0.80); el
+> encabezado repetido no marca el margen (v0.81: informe de prueba,
+> palabras en su sitio 25 → 183); columnas escalonadas por bandas,
+> científico 38 → 37 páginas (v0.82); hueco anterior de forma
+> anclada pagado (v0.83); hueco entre piezas en línea pagado una
+> vez, sangría y justificado medidos (v0.84); palabras pegadas tras
+> etiqueta separadas, presentes del científico 91,2 → 94,4 % y
+> orden 68,1 → 72,8 % (v0.85); panel alto con alto exacto, paso
+> medido dentro de forma y serif LaTeX con gemela métrica (v0.86).
+> Documento de diagrama de prueba intacto: 300 de 302 palabras en
+> su sitio (vara LibreOffice). Científico: 37 páginas en el render
+> de prueba frente a 32 del PDF, límite declarado. Suite pública
+> en frío desde el zip: 765 + 12 + 2 + 11, 0 fallos.
 
 ## Suite unitaria
 

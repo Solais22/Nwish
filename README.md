@@ -6,14 +6,13 @@ de `.docx`, reconstrucción de líneas, párrafos, columnas y tablas, diseño
 y paginación, escritura de PDF y de `.docx`— está escrito en Rust en este
 repositorio, con reglas propias medidas documento a documento.
 
-**Estado:** la release publicada más reciente es la **v0.78.0** (ver
-[Releases](../../releases)): desde la v0.76.0 pone la cabecera y el
-título en su sitio, ancla los rótulos de diagrama en su coordenada,
-conserva las líneas punteadas hechas de segmentos y reinicia las
-listas numeradas cuando el PDF reinicia; las tablas con filas altas y
-relleno de celda ya no se cortan fila a fila, el texto claro sobre
-panel conserva su color, las cadenas de sub/superíndices salen enteras
-y el texto a dos columnas ya no se parte en cada párrafo. Licencia:
+**Estado:** la release publicada más reciente es la **v0.86.0** (ver
+[Releases](../../releases)): el hueco medido entre piezas en línea se
+paga una sola vez, la sangría de lista y el justificado se miden del
+PDF, las palabras pegadas por ajustes de posición sin glifo de
+espacio se separan, el margen superior ya no lo marca el encabezado
+repetido, las columnas escalonadas se rescatan por bandas de página
+y la fuente serif de LaTeX se escribe con su gemela métrica. Licencia:
 **Apache License 2.0** (ver `LICENSE`).
 
 ![Diagrama del proceso de Nwish con las 3 rondas de VERA](demo/proceso/diagrama-proceso.svg)
@@ -24,7 +23,7 @@ La serie usa una hoja cargada de contenido —la página 6 de un artículo
 científico público de 32 páginas a dos columnas (OmniDocBench,
 arXiv:2412.07626), con cuatro tablas de resultados y texto a dos
 columnas— convertida con el binario v0.72 en modo fiel (la serie ilustra el
-proceso; las cifras vigentes de la v0.78 están en «Lo nuevo»). Los renders del
+proceso; las cifras vigentes de la v0.86 están en «Lo nuevo»). Los renders del
 Word son de **WordCraft** (renderizador de prueba); el documento final se
 comprueba en Microsoft Word real, que puede paginar distinto.
 
@@ -83,7 +82,7 @@ hace todavía».
 
 ![Original contra Word convertido](demo/proceso/paso7-lado-a-lado.svg)
 
-## Lo nuevo en la v0.78 (desde la v0.76)
+## Lo nuevo en la v0.86 (desde la v0.76)
 
 - **v0.73**: arcos verdaderos en las cápsulas redondeadas (el documento
   de diagrama de prueba bajó de 754 a 131 KB con el mismo contenido),
@@ -131,12 +130,40 @@ hace todavía».
   quedan en las páginas exactas del original, con sus tablas
   recuperadas.
 
+- **v0.79**: la evidencia auxiliar ya no crea tablas falsas (el
+  documento científico recupera sus 45 tablas), panel con texto
+  dentro reserva su sitio en el flujo y el ejemplo visual vuelve a
+  sus 3 páginas exactas.
+- **v0.80**: el hueco de cada figura se paga una sola vez en el
+  flujo (antes dos o tres): el documento científico baja de 42 a
+  38 páginas en el render de prueba.
+- **v0.81**: el encabezado repetido ya no marca el margen superior
+  (15 pt falsos frente a 51–62 reales): en un informe de prueba las
+  palabras en su sitio pasan de 25 a 183.
+- **v0.82**: rescate de columnas escalonadas por bandas de página y
+  región mixta cuerpo+tabla partida: científico 38 → 37 páginas,
+  orden de lectura 67,6 → 68,2 %.
+- **v0.83**: el hueco anterior medido de una forma anclada se paga
+  como espaciador delante de su portador.
+- **v0.84**: todo hueco medido entre piezas en línea se paga una
+  sola vez (los huecos menores de 20 pt se suprimían), sangría de
+  lista medida, justificado y sangría francesa medidos, e
+  instrumento de verificación honesto (denominador sobre el total).
+- **v0.85**: la posición de un fragmento describe sus glifos
+  visibles — las palabras pegadas tras una etiqueta («[11]Autor»)
+  se separan —, el ítem de lista hereda el paso exacto del cuerpo
+  y la racha de columnas previa encabeza su región. Científico:
+  palabras presentes 91,2 → 94,4 %, orden 68,1 → 72,8 %.
+- **v0.86**: panel alto paga su alto exacto, dentro de forma se
+  conserva el paso medido, el descuento de hueco atraviesa reglas
+  finas y la serif de LaTeX (Nimbus) se escribe con su gemela
+  métrica Times New Roman en vez de sustituirse por una sans.
+
 Medido en el documento científico de prueba (32 páginas, dos
-columnas): 13.623 de 13.799 palabras en el Word, 44 tablas reales,
-superíndices 52 → 60, índice de marcadores heredado con sus 24
-entradas. **Límite declarado:** la paginación sigue en 43 páginas en
-el render de prueba frente a 32 del PDF; forzar un interlineado menor
-la bajaría falseando el PDF y se rechazó.
+columnas): palabras presentes 94,4 %, 46 tablas reales, índice de
+marcadores heredado con sus 24 entradas. **Límite declarado:** la
+paginación sigue en 37 páginas en el render de prueba frente a 32
+del PDF; forzarla falseando el documento se rechazó con evidencia.
 
 ## Qué hace
 
@@ -214,15 +241,14 @@ la bajaría falseando el PDF y se rechazó.
 
 ## Ejemplo visual (demo de 3 páginas)
 
-![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.78](demo/antes-despues.svg)
+![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.86](demo/antes-despues.svg)
 
 El demo de 3 páginas sobre el propio motor (encabezados, tabla, figura,
 formas vectoriales, fotos y listas) se regenera con cada versión y se
 puede ver página por página en [EJEMPLO.html](EJEMPLO.html). La imagen
-de arriba es el render de la v0.78 (re-renderizado con el binario
-v0.78, no reetiquetado): las tablas y las formas nativas
-salen en su sitio, y el límite de paginación se ve tal cual — pagina
-en 4 páginas frente a 3 del original, declarado sin maquillar.
+de arriba es el render de la v0.86 (re-renderizado con el binario
+v0.86, no reetiquetado): las tablas y las formas nativas
+salen en su sitio y pagina en 3 páginas, igual que el original.
 
 ## Construir
 
@@ -303,7 +329,7 @@ Los permisos del documento (`/Perms`) se leen pero no se imponen.
 cargo test --release
 ```
 
-La suite tiene **751 pruebas de biblioteca + 12 + 2 + 11 del binario** (v0.78,
+La suite tiene **765 pruebas de biblioteca + 12 + 2 + 11 del binario** (v0.86,
 suite pública en frío desde el zip del release,
 0 fallos). La mayoría son pruebas unitarias autocontenidas; unas pocas
 necesitan archivos de prueba que **no forman parte de este repositorio**
@@ -355,7 +381,7 @@ credenciales de ningún servicio.
 
 ## Documentación
 
-- `TESTS.md` — resultados de pruebas anonimizados (v0.78): suite,
+- `TESTS.md` — resultados de pruebas anonimizados (v0.86): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas,
 algoritmos, VERA, color, cifrado, límites).
