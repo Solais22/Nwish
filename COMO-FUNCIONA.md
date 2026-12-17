@@ -1,18 +1,27 @@
-# COMO-FUNCIONA.md — Cómo funciona Nwish (v0.86)
+# COMO-FUNCIONA.md — Cómo funciona Nwish (v0.97)
 
 Nwish es el motor de conversión de Amaranto. Este documento explica qué es,
 cómo funciona por dentro, por qué se hizo así y qué lo hace distinto. Está
 escrito para quien abre el repositorio y quiere entender el motor sin leer
-73.109 líneas de código: cada afirmación se puede comprobar en el árbol
+102.723 líneas de código: cada afirmación se puede comprobar en el árbol
 (`src/`, `Cargo.toml`) y los números de pruebas están en `TESTS.md`.
 
-> **Versión del documento:** actualizada a la v0.86 (2026-12-14; la release
-> publicada más reciente es la v0.86.0). Desde la v0.78: el hueco de
-> cada figura y entre piezas en línea se paga una sola vez, el
-> encabezado repetido ya no marca el margen, las columnas
-> escalonadas se rescatan por bandas, las palabras pegadas por
-> ajustes sin glifo de espacio se separan y la serif de LaTeX se
-> escribe con su gemela métrica. Las secciones de arquitectura y
+> **Versión del documento:** actualizada a la v0.97 (2026-12-17; la release
+> publicada más reciente es la v0.97.0). Desde la v0.86 se cerró una
+> auditoría externa de diez puntos, un punto por versión: artefactos
+> `/Artifact` con pila, clase y conteo (v0.87); contraste re-comprobado
+> tras quitar fondos en modo limpio (v0.88); cifrado sin adivinar
+> claves, E006 real sin escribir Word vacío (v0.89); glifo de respaldo
+> entrelazado y bidi intra-fragmento con `w:rtl` (v0.90); denominador
+> independiente del verificador por censo del original (v0.91); tablas
+> con bordes medidos, `vMerge` de una línea y `gridSpan` desde la
+> rejilla dibujada (v0.92); justificado por bordes alineados (v0.93);
+> radio redondeado, girado en el cuerpo, hueco antes de forma en línea
+> y marcador de lista medido (v0.94); higiene (LICENSE,
+> `rust-version = "1.92"`, pruebas sin rutas fijas) y cota global de
+> memoria contra bombas de operadores (v0.95); corpus de regresión
+> ejecutable (v0.96) y refactor de las cuatro funciones gigantes sin
+> cambio de comportamiento (v0.97). Las secciones de arquitectura y
 > librerías describen el motor tal como nació y siguen vigentes; el paso de
 > VERA y los límites están al día. Cuando el motor cambia, este documento
 > se actualiza con él.
@@ -203,7 +212,7 @@ hace `rustybuzz` y la lectura de fuentes `ttf-parser`.
 | `src/config.rs` | 303 | Configuración y tolerancias |
 | `src/modelo.rs` | 260 | Modelo de documento compartido |
 
-El árbol completo son **73.109 líneas** de Rust (`src/` + `src/bin/`), una
+El árbol completo son **102.723 líneas** de Rust (`src/` + `src/bin/`), una
 sola librería (`nwish`), sin `unsafe`.
 
 ---

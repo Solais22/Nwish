@@ -1,11 +1,34 @@
-# TESTS.md — Resultados de pruebas, v0.86 (anonimizados)
+# TESTS.md — Resultados de pruebas, v0.97 (anonimizados)
 
-Análisis de pruebas de Nwish **v0.86.0** (2026-12-14), variante pública
+Análisis de pruebas de Nwish **v0.97.0** (2026-12-17), variante pública
 (sin Nwish OCR: el OCR es una pieza privada aparte y no forma parte de
 este repositorio). Los documentos de control se nombran con etiquetas
 genéricas; ningún documento de prueba se nombra en este archivo ni en
 los nombres de archivo del árbol.
 
+> **Nota v0.87–v0.97 (auditoría externa cerrada):** diez puntos
+> verificados afirmación a afirmación y corregidos un punto por
+> versión, medidos en los seis documentos de control en cada paso:
+> artefactos con clase y conteo (v0.87), contraste tras quitar fondos
+> (v0.88), cifrado E006 sin adivinar claves ni Word vacío (v0.89),
+> saltillo entrelazado y bidi con `w:rtl` (v0.90), denominador
+> independiente por censo del original (v0.91), tablas con bordes
+> medidos/`vMerge`/`gridSpan` (v0.92), justificado por bordes
+> alineados (v0.93), radio/girado/huecos/marcador medido (v0.94),
+> higiene y cota de memoria (v0.95), corpus de regresión ejecutable
+> con 38 fixtures sintéticos y manifiesto (v0.96; revertir una regla
+> hace fallar el corpus, comprobado) y refactor de las cuatro
+> funciones gigantes con `document.xml` idéntico byte a byte en los
+> seis documentos (v0.97). Medición final (fiel, WordCraft; diagrama
+> también LibreOffice): diagrama 8 → 8 páginas, 300/302 palabras en
+> su sitio (99,3 %, LibreOffice); científico 32 → 37 páginas (límite
+> declarado), presentes 94,5 %, 46 tablas, orden 71,4 %; ejemplo
+> 3 → 3, informe 5 → 5, catálogo 5 → 5, artículo 3 → 3. Suite
+> pública en frío desde el zip: 814 + 12 + 2 + 11 + 9 del corpus,
+> 0 fallos (1 ignorada: bomba de 3.000.000 de operadores). Residuales
+> declarados: paginación del científico 32 → 37, funciones grandes
+> restantes (500–935 líneas) y confirmación en Word real pendiente.
+>
 > **Nota v0.64–v0.72** (primera publicación desde la v0.63.0): VERA hace
 > 3 comprobaciones por conversión con reacomodo entre rondas (v0.64);
 > mide capas y relaciones y el motor pasa los fondos detrás del texto

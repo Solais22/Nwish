@@ -6,13 +6,15 @@ de `.docx`, reconstrucción de líneas, párrafos, columnas y tablas, diseño
 y paginación, escritura de PDF y de `.docx`— está escrito en Rust en este
 repositorio, con reglas propias medidas documento a documento.
 
-**Estado:** la release publicada más reciente es la **v0.86.0** (ver
-[Releases](../../releases)): el hueco medido entre piezas en línea se
-paga una sola vez, la sangría de lista y el justificado se miden del
-PDF, las palabras pegadas por ajustes de posición sin glifo de
-espacio se separan, el margen superior ya no lo marca el encabezado
-repetido, las columnas escalonadas se rescatan por bandas de página
-y la fuente serif de LaTeX se escribe con su gemela métrica. Licencia:
+**Estado:** la release publicada más reciente es la **v0.97.0** (ver
+[Releases](../../releases)): cierra los diez puntos de una auditoría
+externa de la v0.86, corregidos versión a versión (v0.87–v0.97) —
+artefactos con clase y conteo, contraste re-comprobado tras quitar
+fondos, cifrado sin adivinar claves (E006 real), glifo entrelazado y
+bidi, denominador independiente del verificador, tablas con bordes
+medidos, justificado por bordes alineados, radio/girado/huecos,
+higiene y cota de memoria, corpus de regresión y refactor de las
+funciones gigantes sin cambio de comportamiento. Licencia:
 **Apache License 2.0** (ver `LICENSE`).
 
 ![Diagrama del proceso de Nwish con las 3 rondas de VERA](demo/proceso/diagrama-proceso.svg)
@@ -23,7 +25,7 @@ La serie usa una hoja cargada de contenido —la página 6 de un artículo
 científico público de 32 páginas a dos columnas (OmniDocBench,
 arXiv:2412.07626), con cuatro tablas de resultados y texto a dos
 columnas— convertida con el binario v0.72 en modo fiel (la serie ilustra el
-proceso; las cifras vigentes de la v0.86 están en «Lo nuevo»). Los renders del
+proceso; las cifras vigentes de la v0.97 están en «Lo nuevo»). Los renders del
 Word son de **WordCraft** (renderizador de prueba); el documento final se
 comprueba en Microsoft Word real, que puede paginar distinto.
 
@@ -45,7 +47,7 @@ medidas sobre la propia hoja.
 borrador del Word: párrafos y títulos con estilo, tablas reales de Word,
 columnas de Word, formas e imágenes en su sitio. Como el contenido
 fluye, esta hoja cae en otra página del Word convertido (el documento
-completo pasa de 32 páginas en PDF a 43 en el render de prueba).
+completo pasa de 32 páginas en PDF a 37 en el render de prueba de la v0.97).
 
 ![Documento reconstruido](demo/proceso/paso3-reconstruccion.svg)
 
@@ -81,6 +83,68 @@ trazos vectoriales como formas nativas editables. Lo que todavía no sale igual 
 hace todavía».
 
 ![Original contra Word convertido](demo/proceso/paso7-lado-a-lado.svg)
+
+## Lo nuevo en la v0.97 (desde la v0.86): auditoría externa cerrada
+
+Una auditoría externa de la v0.86 señaló diez puntos; se verificó
+afirmación a afirmación y se corrigió un punto por versión, medido en
+los seis documentos de control en cada paso:
+
+- **v0.87 (artefactos)**: un bloque `/Artifact` ya no se descarta a
+  ciegas: pila BDC/BMC con clase leída de `/Type`+`/Subtype`;
+  Header/Footer se conserva como encabezado/pie real y lo que la norma
+  manda descartar (paginación, marca de agua, decoración) se cuenta
+  por clase en el reporte. Nunca 100 % sobre lo mutilado.
+- **v0.88 (contraste)**: quien quita un fondo re-comprueba el
+  contraste al final: en modo limpio ya no queda texto blanco
+  invisible sobre blanco al eliminar bandas, cuadros o sombreados.
+- **v0.89 (cifrado)**: nunca se adivinan contraseñas. Sin clave
+  válida la conversión se niega con **E006**, código de salida 1 y
+  sin crear ni sobrescribir el `.docx` destino; la clave de
+  propietario RC4 también abre.
+- **v0.90 (glifos y bidi)**: un glifo de fuente de respaldo (el
+  saltillo ʼ) se entrelaza por posición de glifo dentro de su
+  palabra, y el árabe/hebreo en orden visual pasa a orden lógico
+  con `w:rtl`/`w:bidi`, números y palabras latinas intactos.
+- **v0.91 (denominador independiente)**: un censo del original,
+  levantado antes de extraer, cuenta páginas declaradas, flujos
+  legibles y operadores; un PDF truncado ya no puntúa 100 %.
+- **v0.92 (tablas)**: bordes con color y grosor medidos del PDF
+  (ya no gris fijo), combinación vertical de una línea con regla
+  parcial y `gridSpan` desde la rejilla dibujada.
+- **v0.93 (justificado)**: el justificado se decide por bordes
+  alineados antes que el centrado; un párrafo justificado sin
+  última línea corta ya no sale centrado.
+- **v0.94 (formas y huecos)**: radio de esquina redondeada
+  conservado, texto girado en el cuerpo como cuadro girado en modo
+  fiel, hueco antes de forma en línea pagado, línea de título sin
+  duplicar en limpio y marcador de lista medido (•/▪).
+- **v0.95 (higiene y memoria)**: `LICENSE` en el paquete,
+  `rust-version = "1.92"` declarado, pruebas sin rutas fijas y
+  cota global de memoria/fragmentos contra bombas de operadores
+  (degradado declarado E009, nunca abortar por asignación).
+- **v0.96 (corpus)**: los sintéticos de v0.87–v0.95 viven como
+  corpus de regresión ejecutable (`tests/corpus_regresion.rs`,
+  manifiesto en `prueba/corpus-regresion/MANIFIESTO.md`); revertir
+  una regla hace fallar el corpus.
+- **v0.97 (refactor)**: las cuatro funciones gigantes se parten en
+  fases con nombre claro sin cambio de comportamiento
+  (`reconstruir` 3.005 → 200 líneas, `region_a_tabla` 2.316 → 246,
+  `reconstruir_pagina` 1.778 → 150, `xml_documento` 1.294 → 204;
+  el `document.xml` de los seis documentos es idéntico byte a byte
+  al de la v0.96). Quedan funciones grandes declaradas como trabajo
+  futuro con la misma red.
+
+Medido en los seis documentos de control (modo fiel, render de
+prueba WordCraft; documento de diagrama también con vara
+LibreOffice): diagrama 8 → 8 páginas, 300 de 302 palabras en su
+sitio (99,3 %, LibreOffice); científico 32 → 37 páginas (límite
+declarado), 94,5 % de palabras presentes, 46 tablas reales, orden
+de lectura 71,4 %; ejemplo visual 3 → 3, informe 5 → 5, catálogo
+5 → 5 y artículo 3 → 3, en las páginas exactas del original.
+Suite pública en frío desde el zip del release:
+**814 + 12 + 2 + 11 + 9 del corpus de regresión, 0 fallos**
+(1 ignorada: la bomba de 3.000.000 de operadores, corrida a mano).
 
 ## Lo nuevo en la v0.86 (desde la v0.76)
 
@@ -159,11 +223,11 @@ hace todavía».
   finas y la serif de LaTeX (Nimbus) se escribe con su gemela
   métrica Times New Roman en vez de sustituirse por una sans.
 
-Medido en el documento científico de prueba (32 páginas, dos
-columnas): palabras presentes 94,4 %, 46 tablas reales, índice de
-marcadores heredado con sus 24 entradas. **Límite declarado:** la
-paginación sigue en 37 páginas en el render de prueba frente a 32
-del PDF; forzarla falseando el documento se rechazó con evidencia.
+Medido en la v0.86 en el documento científico de prueba (32
+páginas, dos columnas): palabras presentes 94,4 %, 46 tablas
+reales. **Límite declarado:** la paginación sigue en 37 páginas en
+el render de prueba frente a 32 del PDF; forzarla falseando el
+documento se rechazó con evidencia.
 
 ## Qué hace
 
@@ -178,9 +242,25 @@ del PDF; forzarla falseando el documento se rechazó con evidencia.
   métricas reales de las fuentes, corta renglones, justifica, pagina y
   escribe el PDF con las fuentes incrustadas.
 - **PDF cifrado**: abre PDFs protegidos con **AES-256** (revisiones 5 y
-  6) y RC4 con contraseña de usuario o de propietario. Sin contraseña,
-  o con una incorrecta, la conversión se niega con el error **E006** y
-  el código de salida 1.
+  6) y RC4 con contraseña de usuario o de propietario. Nunca adivina
+  contraseñas: sin contraseña, o con una incorrecta, la conversión se
+  niega con el error **E006** y el código de salida 1, sin crear ni
+  sobrescribir el `.docx` destino (v0.89).
+- **Artefactos, contraste y denominador honesto** (v0.87–v0.91): el
+  Header/Footer marcado `/Artifact` se conserva como encabezado/pie
+  real y todo descarte se cuenta por clase; en modo limpio el
+  contraste se re-comprueba tras quitar fondos (nada de blanco
+  invisible); un censo independiente del original impide que un PDF
+  truncado puntúe 100 %.
+- **Glifos de respaldo y texto RTL** (v0.90): el saltillo ʼ de una
+  fuente de respaldo queda dentro de su palabra y el árabe/hebreo en
+  orden visual pasa a orden lógico con `w:rtl`/`w:bidi`.
+- **Tablas y justificado medidos** (v0.92–v0.93): bordes con color y
+  grosor del PDF, `vMerge`/`gridSpan` desde la rejilla dibujada y
+  justificado decidido por bordes alineados, no por el centro.
+- **Cota de memoria** (v0.95): un stream diminuto que se expande a
+  millones de operadores degrada declarado (E009) en vez de agotar
+  la memoria.
 - **VERA en 3 rondas** (v0.64): tras reconstruir, VERA analiza el
   borrador contra el PDF, el motor reacomoda, VERA verifica, el motor
   corrige, VERA hace el análisis final y el motor da el último ajuste
@@ -222,8 +302,9 @@ del PDF; forzarla falseando el documento se rechazó con evidencia.
 ## Qué no hace todavía (límites declarados)
 
 - **Correspondencia exacta de páginas**: el contenido fluye y Word
-  pagina con sus medidas (el documento de prueba: 32 páginas en PDF,
-  43 en el render WordCraft). Es el hueco más visible en modo fiel.
+  pagina con sus medidas (el documento científico de prueba: 32
+  páginas en PDF, 37 en el render WordCraft). Es el hueco más visible
+  en modo fiel.
 - **Racimos multicolor**: un grupo denso de trazos de muchos colores
   puede salir como imagen (una forma libre de Word lleva una sola
   pintura); se cuenta en la métrica de trazos de cada reporte.
@@ -233,22 +314,31 @@ del PDF; forzarla falseando el documento se rechazó con evidencia.
 - **Cifrado por certificado** y poner contraseña al `.docx` de salida
   no están implementados. El color ICC completo tampoco (algún panel
   puede salir con un tono ligeramente distinto).
-- **Texto girado** en el margen lateral sale como cuadro girado en su
-  sitio (v0.71); dentro del cuerpo todavía se escribe horizontal.
+- **Texto girado**: en el margen lateral sale como cuadro girado en
+  su sitio (v0.71) y dentro del cuerpo también, en modo fiel
+  (v0.94); en modo limpio queda párrafo editable horizontal.
+- **Funciones grandes restantes**: tras el refactor de la v0.97
+  quedan funciones de 500–935 líneas declaradas como trabajo futuro
+  con la misma red (corpus + `document.xml` idéntico).
+- **Confirmación en Word real**: la medición visual usa el
+  renderizador de prueba (WordCraft) y LibreOffice como vara; la
+  confirmación en Microsoft Word real sigue pendiente y manda sobre
+  cualquier render.
 - **Nwish OCR no está incluido**: es una pieza privada aparte (lee
   texto de páginas escaneadas); este repositorio es solo el motor de
   conversión, que funciona sin él.
 
 ## Ejemplo visual (demo de 3 páginas)
 
-![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.86](demo/antes-despues.svg)
+![Antes y después: a la izquierda el PDF original, a la derecha el Word convertido con Nwish v0.97](demo/antes-despues.svg)
 
 El demo de 3 páginas sobre el propio motor (encabezados, tabla, figura,
 formas vectoriales, fotos y listas) se regenera con cada versión y se
 puede ver página por página en [EJEMPLO.html](EJEMPLO.html). La imagen
-de arriba es el render de la v0.86 (re-renderizado con el binario
-v0.86, no reetiquetado): las tablas y las formas nativas
-salen en su sitio y pagina en 3 páginas, igual que el original.
+de arriba es el render de la v0.97 (re-renderizado con el binario
+v0.97, no reetiquetado): 733 palabras en el Word, 2 tablas, 3
+imágenes y 3 formas nativas en su sitio, y pagina en 3 páginas,
+igual que el original.
 
 ## Construir
 
@@ -258,8 +348,10 @@ cargo build --release
 ```
 
 El binario queda en `target/release/nwish` (y `target/release/vera-ojos`).
-Solo hace falta una toolchain estable de Rust; las dependencias se
-descargan de crates.io (`Cargo.lock` fija las versiones exactas).
+Hace falta una toolchain estable de Rust **1.92 o posterior** (suelo
+declarado como `rust-version` en `Cargo.toml`: lo imponen las
+dependencias `hayro-ccitt` 0.5 y `hayro-jbig2` 0.4); las dependencias
+se descargan de crates.io (`Cargo.lock` fija las versiones exactas).
 
 
 ## Uso
@@ -329,9 +421,10 @@ Los permisos del documento (`/Perms`) se leen pero no se imponen.
 cargo test --release
 ```
 
-La suite tiene **765 pruebas de biblioteca + 12 + 2 + 11 del binario** (v0.86,
-suite pública en frío desde el zip del release,
-0 fallos). La mayoría son pruebas unitarias autocontenidas; unas pocas
+La suite tiene **814 pruebas de biblioteca + 12 + 2 + 11 del binario
++ 9 del corpus de regresión** (v0.97, suite pública en frío desde el
+zip del release, 0 fallos; 1 ignorada: la bomba de 3.000.000 de
+operadores). La mayoría son pruebas unitarias autocontenidas; unas pocas
 necesitan archivos de prueba que **no forman parte de este repositorio**
 y se saltan si no están:
 
@@ -381,8 +474,14 @@ credenciales de ningún servicio.
 
 ## Documentación
 
-- `TESTS.md` — resultados de pruebas anonimizados (v0.86): suite,
+- `TESTS.md` — resultados de pruebas anonimizados (v0.97): suite,
   corpus de regresión y documentos de control con etiquetas genéricas.
+- `prueba/corpus-regresion/MANIFIESTO.md` — manifiesto del corpus de
+  regresión de la auditoría (fixture, regla, defecto, expectativa);
+  los PDF del corpus van en el zip del release, no en este
+  repositorio (el push no admite binarios), igual que los fixtures
+  AES/RC4: sin ellos `cargo test` no corre el corpus, `cargo build`
+  sí.
 - `COMO-FUNCIONA.md` — qué es el motor, cómo funciona por dentro, por qué se hizo así y qué lo hace único (arquitectura, librerías propias y externas,
 algoritmos, VERA, color, cifrado, límites).
 - `demo/proceso/` — diagrama del proceso y serie paso a paso con una hoja real (las imágenes de arriba).
