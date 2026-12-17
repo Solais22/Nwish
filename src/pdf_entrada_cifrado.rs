@@ -9,10 +9,12 @@ use std::collections::HashMap;
 use std::error::Error;
 use crate::registro_logs::{log_aviso, log_error, CodigoError, ErrorNwish};
 use crate::pdf_reparacion::{paginas_documento, reparar_pdf, reparar_xref_generacion};
-use crate::pdf_entrada::{Fragmento, atrapar_panico, leer_pagina};
+use crate::pdf_entrada::{
+    censar_documento, ConteosArtefacto, Fragmento, atrapar_panico, leer_pagina,
+};
 use crate::pdf_reparacion::inyectar_pagina_huerfana;
 use crate::pdf_entrada_formularios::{
-    MetadatosPdf, PdfLeido, TipoCampo, detectar_javascript, leer_adjuntos, leer_campos,
+    PdfLeido, TipoCampo, detectar_javascript, leer_adjuntos, leer_campos,
     leer_destinos, leer_etiquetas_pagina, leer_indice_marcadores, leer_metadatos, leer_visibilidad_ocg,
 };
 
@@ -23,12 +25,21 @@ pub fn leer_pdf(bytes: &[u8]) -> Result<PdfLeido, Box<dyn Error>> {
     leer_pdf_con_contrasena(bytes, None, &Config::default())
 }
 
-/// Carga un PDF con una contraseña opcional (v0.15, Paquete C): si el
-/// PDF está cifrado se prueba primero esa contraseña y luego las
-/// conocidas ("", "user", "owner", "password", "test"). lopdf 0.31 solo
-/// descifra el manejador estándar RC4 (V=1/2, R=2/3); el AES-256
-/// (V=5, R=5/6) y el cifrado con certificado no se pueden abrir y
-/// quedan como `cifrado_sin_contrasena` con aviso claro en el reporte.
+/// Carga un PDF con una contraseña opcional (v0.15, Paquete C;
+/// contrato de cifrado fijado en v0.89, R137): si el PDF está
+/// cifrado se prueba SOLO la contraseña indicada (como usuario o
+/// como propietario), o la vacía como usuario si no se indicó
+/// ninguna (documento que se abre sin contraseña). Nunca se
+/// adivinan contraseñas conocidas: hasta v0.88 se probaban
+/// "user"/"owner"/"password"/"test" y un PDF con clave "test" se
+/// abría solo. Si ninguna abre, la carga devuelve error E006 y no
+/// hay conversión (antes devolvía un documento vacío marcado y el
+/// CLI escribía un Word vacío con salida 2, sobrescribiendo el
+/// destino). RC4 (V=1/2, R=2/3) va por lopdf para la clave de
+/// usuario y por el módulo propio de abajo para la de propietario
+/// (lopdf no la autentica); AES-256 (V=5, R=5/6) va por el módulo
+/// propio AES. Otros esquemas (V=4 AES-128, certificado) no se
+/// pueden abrir y también salen como E006.
 pub fn leer_pdf_con_contrasena(
     bytes: &[u8],
     contrasena: Option<&str>,
@@ -168,10 +179,20 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
     if paginas_documento(&doc, &bytes_efectivos).is_empty() {
         inyectar_pagina_huerfana(&mut doc);
     }
-    // Cifrado (v0.15, Paquete C): si el PDF trae /Encrypt se intenta
-    // abrirlo. Cada intento recarga el documento: descifrar con una
-    // contraseña incorrecta no toca nada, pero recargar es la forma
-    // segura de que un intento fallido no deje el documento a medias.
+    // Cifrado (v0.15, Paquete C; contrato v0.89, R137): si el PDF
+    // trae /Encrypt se intenta abrirlo SOLO con la contraseña
+    // indicada (usuario o propietario) o, si no se indicó ninguna,
+    // con la vacía como usuario. Nunca se adivinan contraseñas:
+    // hasta v0.88 se probaban "user"/"owner"/"password"/"test" y un
+    // PDF con clave "test" se abría sin pedirla; y la vacía como
+    // propietario abría sola un AES con propietario vacío aunque el
+    // usuario tuviera clave. Cada intento recarga el documento:
+    // descifrar con una contraseña incorrecta no toca nada, pero
+    // recargar es la forma segura de que un intento fallido no deje
+    // el documento a medias. Si no abre, error E006 y no hay
+    // conversión: antes se devolvía un documento vacío marcado y
+    // el CLI escribía un Word vacío con «OK» y salida 2,
+    // sobrescribiendo el destino si existía.
     let cifrado = doc.is_encrypted();
     // Lista de páginas (v0.26): se calcula una vez aquí y se reusa
     // abajo (totales, destinos, bucle); incluye el camino tolerante
@@ -180,84 +201,80 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
     let paginas_totales = paginas_doc.len();
     let mut cifrado_abierto = false;
     if cifrado {
-        let mut candidatos: Vec<String> = Vec::new();
-        if let Some(pw) = contrasena {
-            candidatos.push(pw.to_string());
-        }
-        for pw in ["", "user", "owner", "password", "test"] {
-            candidatos.push(pw.to_string());
-        }
-        for pw in &candidatos {
-            if let Ok(mut intento) = Document::load_mem(&bytes_efectivos) {
-                // (v0.44) AES-256 (V=5): lopdf no lo descifra; usa el
-                // módulo propio. El resto (RC4 V=1/2) sigue por lopdf.
-                let abierto = if crate::pdf_entrada_cifrado_aes::es_v5(&intento) {
-                    crate::pdf_entrada_cifrado_aes::descifrar_documento_aes(&mut intento, pw)
-                        .is_ok()
-                } else {
-                    intento.decrypt(pw).is_ok()
-                };
-                if abierto {
-                    doc = intento;
-                    cifrado_abierto = true;
-                    break;
+        // La contraseña indicada vale como usuario o como
+        // propietario; sin indicación solo se prueba la vacía como
+        // usuario (el documento se abre sin contraseña por diseño).
+        let (pw, permitir_propietario) = match contrasena {
+            Some(pw) => (pw, true),
+            None => ("", false),
+        };
+        if let Ok(mut intento) = Document::load_mem(&bytes_efectivos) {
+            // (v0.44) AES-256 (V=5): lopdf no lo descifra; usa el
+            // módulo propio. El resto (RC4 V=1/2) sigue por lopdf
+            // para la clave de usuario y, si la contraseña se
+            // indicó, por la recuperación de propietario propia
+            // (v0.89: lopdf no autentica la clave de propietario
+            // RC4 y hasta v0.88 no abría).
+            let abierto = if crate::pdf_entrada_cifrado_aes::es_v5(&intento) {
+                crate::pdf_entrada_cifrado_aes::descifrar_documento_aes(
+                    &mut intento,
+                    pw,
+                    permitir_propietario,
+                )
+                .is_ok()
+            } else if intento.decrypt(pw).is_ok() {
+                true
+            } else if permitir_propietario {
+                match Document::load_mem(&bytes_efectivos) {
+                    Ok(mut intento_propietario) => {
+                        let abierto = recuperar_usuario_rc4(&intento_propietario, pw)
+                            .map(|usuario| intento_propietario.decrypt(&usuario).is_ok())
+                            .unwrap_or(false);
+                        if abierto {
+                            intento = intento_propietario;
+                        }
+                        abierto
+                    }
+                    Err(_) => false,
                 }
+            } else {
+                false
+            };
+            if abierto {
+                doc = intento;
+                cifrado_abierto = true;
             }
         }
         if !cifrado_abierto {
-            // Sin contraseña no se puede leer nada: se devuelve el
-            // documento vacío pero marcado, para que el reporte avise
-            // con claridad en vez de salir un Word vacío en silencio
-            // (como pasaba hasta la v0.14: el 005 salía LIMPIO).
-            // (v0.34) El fallo queda en el log con su código E006:
-            // la conversión "termina" con un Word vacío, pero el
-            // motivo ya no depende solo del reporte.
-            // (v0.44) El mensaje distingue los dos casos: si el
-            // usuario indicó una contraseña con --password y no abrió
-            // el archivo, se dice así; si no dio ninguna, se dice que
-            // hace falta la contraseña.
+            // (v0.89, R137) Sin clave válida no hay conversión:
+            // error E006 de verdad, antes de escribir ningún .docx
+            // (el destino no se crea ni se sobrescribe). El mensaje
+            // distingue si la contraseña indicada no abrió el
+            // archivo o si hace falta indicarla.
             let mensaje_e006 = if contrasena.is_some() {
-                "el PDF está cifrado y la contraseña indicada con --password no lo abrió (tampoco las contraseñas conocidas); el documento Word quedará vacío"
+                "el PDF está cifrado y la contraseña indicada con --password no lo abrió (ni como usuario ni como propietario); no se escribió ningún Word"
             } else {
-                "el PDF está cifrado y ninguna contraseña (las conocidas) lo abrió: hace falta la contraseña; el documento Word quedará vacío"
+                "el PDF está cifrado y hace falta la contraseña (--password); no se escribió ningún Word"
             };
             log_error(
                 Some(CodigoError::CifradoSinContrasena),
                 "cifrado",
                 mensaje_e006,
             );
-            return Ok(PdfLeido {
-                paginas: Vec::new(),
-                fuentes_mapeadas: Vec::new(),
-                etiquetado: false,
-                elementos_estructura: 0,
-                idioma: None,
-                imagenes_con_descripcion: 0,
-                sombreados_aproximados: 0,
-                modos_fusion: 0,
-                mascaras_suavizado: 0,
-                tamano_fuente_reserva: Vec::new(),
-                metadatos: MetadatosPdf::default(),
-                cifrado: true,
-                cifrado_sin_contrasena: true,
-                cifrado_contrasena_indicada: contrasena.is_some(),
-                cifrado_abierto: false,
-                paginas_totales,
-                campos: Vec::new(),
-                capas: Vec::new(),
-                contenido_oculto: 0,
-                adjuntos: Vec::new(),
-                destinos_paginas: Vec::new(),
-                indice_marcadores: Vec::new(),
-                dibujos_agrupados: 0,
-                racimos_dibujos: 0,
-                etiquetas_pagina: Vec::new(),
-                tiene_javascript: detectar_javascript(&doc),
-                reparado_xref: reparado_completo,
-                objetos_recuperados,
-            });
+            return Err(ErrorNwish::nuevo(
+                CodigoError::CifradoSinContrasena,
+                mensaje_e006,
+            )
+            .con_contexto("cifrado")
+            .a_box());
         }
     }
+    // Censo independiente (v0.91, R140): denominador del
+    // verificador levantado del árbol de páginas y de los flujos
+    // crudos, ya descifrado el documento y ANTES de extraer
+    // ninguna página, para que lo que la extracción pierda no
+    // desaparezca también del denominador.
+    let censo = censar_documento(&doc, &paginas_doc, bytes);
     // Capas OCG (v0.15, Paquete C): su visibilidad se lee una vez
     // del catálogo y se pasa a cada página.
     let (ocg_visible, capas) = leer_visibilidad_ocg(&doc);
@@ -272,8 +289,11 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
     // navegación del Word, sin índice visible inventado.
     let indice_marcadores = leer_indice_marcadores(&doc, &paginas_por_id, &destinos);
     let mut paginas = Vec::new();
+    // Presupuesto global de memoria (v0.95, R150): lo generado por
+    // las páginas anteriores cuenta contra la cota de documento.
+    let mut presupuesto: (usize, usize, usize) = (0, 0, 0);
     for (num, id_pagina) in paginas_doc.iter() {
-        let pagina = leer_pagina(&doc, *num, *id_pagina, &ocg_visible, &paginas_por_id, &destinos, config)
+        let pagina = leer_pagina(&doc, *num, *id_pagina, &ocg_visible, &paginas_por_id, &destinos, config, presupuesto)
             .map_err(|e| {
                 // (v0.34) El fallo de una página lleva su contexto:
                 // antes el error subía sin decir en qué página falló.
@@ -286,9 +306,29 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
                 );
                 en.a_box()
             })?;
+        presupuesto.0 += pagina.fragmentos.len()
+            + pagina.imagenes.len()
+            + pagina.reglas_horizontales.len()
+            + pagina.reglas_verticales.len()
+            + pagina.rellenos.len()
+            + pagina.lineas_finas.len()
+            + pagina.degradados.len()
+            + pagina.dibujos.len()
+            + pagina
+                .dibujos
+                .iter()
+                .map(|d| d.polilineas.iter().map(|p| p.len()).sum::<usize>())
+                .sum::<usize>();
+        presupuesto.2 += pagina.imagenes.iter().map(|i| i.datos.len()).sum::<usize>();
+        presupuesto.1 += pagina.fragmentos.iter().map(|f| f.texto.len()).sum::<usize>();
         paginas.push(pagina);
     }
     let contenido_oculto = paginas.iter().map(|p| p.contenido_oculto).sum();
+    // Artefactos de todo el documento (v0.87, R135).
+    let mut artefactos = ConteosArtefacto::default();
+    for p in &paginas {
+        artefactos.sumar(&p.artefactos);
+    }
     // Páginas con campos de formulario (v0.15): se marcan para que la
     // reconstrucción no les ponga el marcador de página vacía.
     let campos = leer_campos(&doc);
@@ -386,6 +426,8 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
             lang: None,
             campo_formulario: Some(campo.nombre.clone()),
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         });
     }
     // Árbol de estructura (v0.14, Paquete B): si el PDF está etiquetado,
@@ -503,13 +545,12 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
         tamano_fuente_reserva,
         metadatos,
         cifrado,
-        cifrado_sin_contrasena: false,
-        cifrado_contrasena_indicada: false,
         cifrado_abierto,
         paginas_totales,
         campos,
         capas,
         contenido_oculto,
+        artefactos,
         adjuntos: leer_adjuntos(&doc),
         destinos_paginas,
         indice_marcadores,
@@ -519,6 +560,7 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
         tiene_javascript,
         reparado_xref: reparado_completo,
         objetos_recuperados,
+        censo,
     };
     // /Length corto con carga estricta exitosa (v0.17): la carga no
     // falló, así que la reparación completa no se disparó, pero una
@@ -556,6 +598,14 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
                             || p.tiene_campos
                     });
                     if recupero {
+                        // (v0.91, R140) El censo que manda es el
+                        // del archivo original, no el del reparado:
+                        // la reparación puede dejar legible (vacío)
+                        // un flujo que en el original no se podía
+                        // descomprimir, y el denominador perdería
+                        // la pérdida. Si la reparación recuperó
+                        // fragmentos, la página no cuenta perdida.
+                        reparado.censo = resultado.censo.clone();
                         reparado.reparado_xref = true;
                         reparado.objetos_recuperados = n_objetos;
                         return Ok(reparado);
@@ -574,4 +624,185 @@ pub(crate) fn leer_pdf_con_contrasena_interno(
         }
     }
     Ok(resultado)
+}
+
+/// Relleno estándar de contraseñas del manejador de seguridad
+/// (ISO 32000, §7.6.3.3): la contraseña se completa a 32 bytes con
+/// esta constante.
+const RELLENO_CLAVE: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+];
+
+/// Recupera la contraseña de usuario (rellenada a 32 bytes) desde
+/// la de propietario en el manejador estándar RC4 (V=1/2, R=2/3),
+/// algoritmo de autenticación de propietario de ISO 32000
+/// §7.6.3.3: la clave de propietario sale de MD5 de la contraseña
+/// rellenada (50 vueltas más si R>=3) y con ella se descifra /O
+/// con RC4 (en R>=3, 20 pasadas con la clave XOR 19..0). lopdf
+/// solo autentica la clave de usuario, así que hasta v0.88 la de
+/// propietario RC4 no abría (hallazgo lateral de la auditoría
+/// v0.86). El resultado se pasa a `Document::decrypt`, que lo
+/// valida contra /U: si la contraseña de propietario era
+/// incorrecta, lo recuperado es basura y la validación falla.
+/// `None` si el diccionario no es RC4 R=2/3 o falta /O.
+pub(crate) fn recuperar_usuario_rc4(doc: &Document, contrasena: &str) -> Option<Vec<u8>> {
+    let dict = doc.get_encrypted().ok()?;
+    let v = dict.get(b"V").and_then(|o| o.as_i64()).unwrap_or(0);
+    let r = dict.get(b"R").and_then(|o| o.as_i64()).unwrap_or(0);
+    if !(1..=2).contains(&v) || !(2..=3).contains(&r) {
+        return None;
+    }
+    let bits = dict.get(b"Length").and_then(|o| o.as_i64()).unwrap_or(40);
+    let largo_clave = (bits / 8) as usize;
+    if !(5..=16).contains(&largo_clave) {
+        return None;
+    }
+    let o = dict.get(b"O").ok()?.as_str().ok()?;
+    if o.len() != 32 {
+        return None;
+    }
+    let mut rellenada = [0u8; 32];
+    let pw = contrasena.as_bytes();
+    let n = pw.len().min(32);
+    rellenada[..n].copy_from_slice(&pw[..n]);
+    rellenada[n..].copy_from_slice(&RELLENO_CLAVE[..32 - n]);
+    let mut dig = md5(&rellenada);
+    if r >= 3 {
+        for _ in 0..50 {
+            dig = md5(&dig[..largo_clave]);
+        }
+    }
+    let clave = &dig[..largo_clave];
+    let mut datos = o.to_vec();
+    if r == 2 {
+        datos = rc4(clave, &datos);
+    } else {
+        for i in (0..=19u8).rev() {
+            let clave_i: Vec<u8> = clave.iter().map(|b| b ^ i).collect();
+            datos = rc4(&clave_i, &datos);
+        }
+    }
+    Some(datos)
+}
+
+/// RC4 (KSA + PRGA) propio: lopdf trae el suyo pero no lo expone,
+/// y no se añade una dependencia por 20 líneas.
+pub(crate) fn rc4(clave: &[u8], datos: &[u8]) -> Vec<u8> {
+    let mut s: [u8; 256] = [0; 256];
+    for (i, v) in s.iter_mut().enumerate() {
+        *v = i as u8;
+    }
+    let mut j = 0usize;
+    for i in 0..256 {
+        j = (j + s[i] as usize + clave[i % clave.len()] as usize) % 256;
+        s.swap(i, j);
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    datos
+        .iter()
+        .map(|b| {
+            i = (i + 1) % 256;
+            j = (j + s[i] as usize) % 256;
+            s.swap(i, j);
+            b ^ s[(s[i] as usize + s[j] as usize) % 256]
+        })
+        .collect()
+}
+
+/// MD5 (RFC 1321) propio, por la misma razón que el RC4: hace
+/// falta para la clave de propietario y el motor no trae la
+/// dependencia. Solo se usa sobre contraseñas rellenadas (32
+/// bytes) y resúmenes cortos, nunca como seguridad nueva: es el
+/// algoritmo que manda el formato PDF RC4.
+pub(crate) fn md5(datos: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut mensaje = datos.to_vec();
+    let bits = (datos.len() as u64) * 8;
+    mensaje.push(0x80);
+    while mensaje.len() % 64 != 56 {
+        mensaje.push(0);
+    }
+    mensaje.extend_from_slice(&bits.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
+        (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
+    for trozo in mensaje.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([
+                trozo[i * 4],
+                trozo[i * 4 + 1],
+                trozo[i * 4 + 2],
+                trozo[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let suma = a
+                .wrapping_add(f)
+                .wrapping_add(K[i])
+                .wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(suma.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut salida = [0u8; 16];
+    salida[0..4].copy_from_slice(&a0.to_le_bytes());
+    salida[4..8].copy_from_slice(&b0.to_le_bytes());
+    salida[8..12].copy_from_slice(&c0.to_le_bytes());
+    salida[12..16].copy_from_slice(&d0.to_le_bytes());
+    salida
+}
+
+#[cfg(test)]
+mod pruebas_cifrado {
+    use super::*;
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{:02x}", x)).collect()
+    }
+
+    #[test]
+    fn md5_vectores_conocidos() {
+        assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            hex(&md5(b"The quick brown fox jumps over the lazy dog")),
+            "9e107d9d372bb6826bd81d3542a419d6"
+        );
+    }
+
+    #[test]
+    fn rc4_vector_conocido() {
+        assert_eq!(hex(&rc4(b"Key", b"Plaintext")), "bbf316e8d940af0ad3");
+        assert_eq!(hex(&rc4(b"Wiki", b"pedia")), "1021bf0420");
+    }
 }

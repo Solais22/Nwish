@@ -26,7 +26,7 @@
 
 use crate::documento_logico::{ParteRepetida, SegmentoRepetido};
 use crate::lineas::{Corrida, VertAlign};
-use crate::pdf_entrada::{Fragmento, PaginaExtraida};
+use crate::pdf_entrada::{ClaseArtefacto, Fragmento, PaginaExtraida};
 use crate::reconstruccion_figuras::es_marca_produccion;
 use std::collections::HashMap;
 
@@ -364,6 +364,23 @@ fn zona_de(y: f32, alto: f32) -> Option<Zona> {
     }
 }
 
+/// Zona de una línea (v0.87, R135): si el productor la declaró
+/// encabezado o pie con `/Artifact << /Subtype /Header|/Footer >>`,
+/// esa declaración manda sobre la posición — un encabezado
+/// profundo (bajo la zona de 60 pt) o un pie alto ya no quedan
+/// fuera del detector por geometría. Sin marca, la zona es la de
+/// siempre por y.
+fn zona_linea(frags: &[&Fragmento], y: f32, alto: f32) -> Option<Zona> {
+    for f in frags {
+        match f.artefacto {
+            Some(ClaseArtefacto::Encabezado) => return Some(Zona::Encabezado),
+            Some(ClaseArtefacto::Pie) => return Some(Zona::Pie),
+            _ => {}
+        }
+    }
+    zona_de(y, alto)
+}
+
 /// Una aparición de una línea de zona en una página.
 struct Ocurrencia {
     zona: Zona,
@@ -575,7 +592,9 @@ pub(crate) fn detectar_repetidos(paginas: &[PaginaExtraida]) -> RepetidosDetecta
             .fragmentos
             .iter()
             .enumerate()
-            .filter(|(i, _)| !es_slug[*i])
+            // (v0.87, R135) Lo declarado encabezado/pie no es marca
+            // de producción aunque traiga fecha, hora y página.
+            .filter(|(i, f)| !es_slug[*i] || f.artefacto.is_some())
             .map(|(i, f)| (i, f.clone()))
             .collect();
         for linea in agrupar_lineas_idx(&limpios) {
@@ -596,7 +615,7 @@ pub(crate) fn detectar_repetidos(paginas: &[PaginaExtraida]) -> RepetidosDetecta
             if plantilla.chars().count() > 300 {
                 continue;
             }
-            let Some(zona) = zona_de(linea.y, pagina.alto_pt) else {
+            let Some(zona) = zona_linea(&frags, linea.y, pagina.alto_pt) else {
                 continue;
             };
             let x0 = frags.first().map(|f| f.x).unwrap_or(0.0);
@@ -835,15 +854,15 @@ pub(crate) fn marcar_repetidos(
     let limpios: Vec<(usize, Fragmento)> = fragmentos
         .iter()
         .enumerate()
-        .filter(|(i, _)| !es_slug[*i])
+        .filter(|(i, f)| !es_slug[*i] || f.artefacto.is_some())
         .map(|(i, f)| (i, f.clone()))
         .collect();
     let par = pagina.numero % 2 == 0;
     for linea in agrupar_lineas_idx(&limpios) {
-        let Some(zona) = zona_de(linea.y, pagina.alto_pt) else {
+        let frags: Vec<&Fragmento> = linea.fragmentos.iter().map(|(_, f)| f).collect();
+        let Some(zona) = zona_linea(&frags, linea.y, pagina.alto_pt) else {
             continue;
         };
-        let frags: Vec<&Fragmento> = linea.fragmentos.iter().map(|(_, f)| f).collect();
         let (texto, _) = unir_linea(&frags);
         let x0 = frags.first().map(|f| f.x).unwrap_or(0.0);
         let x1 = frags.last().map(|f| f.x + f.ancho).unwrap_or(0.0);
@@ -907,6 +926,8 @@ mod pruebas_encabezado_pie {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -925,6 +946,7 @@ mod pruebas_encabezado_pie {
             imagenes_fallidas: vec![],
             texto_rotado: false,
             contenido_truncado: false,
+            cota_memoria: false,
             uso_fuente_defecto: false,
             glifos_sin_decodificar: 0,
             reglas_horizontales: vec![],
@@ -938,6 +960,7 @@ mod pruebas_encabezado_pie {
             anotaciones: vec![],
             fuentes_mapeadas: vec![],
             contenido_oculto: 0,
+            artefactos: Default::default(),
             destinos_enlace: vec![],
             dibujos_agrupados: 0,
             racimos_dibujos: 0,
@@ -1177,6 +1200,33 @@ mod pruebas_encabezado_pie {
         let rep = detectar_repetidos(&paginas);
         assert!(rep.encabezado.is_empty());
         assert!(rep.pie.is_empty());
+    }
+
+    #[test]
+    fn r135_encabezado_declarado_profundo_se_detecta() {
+        // (v0.87, R135) Encabezado declarado por el productor a
+        // y=120, fuera de la zona de 60 pt de carta: la declaración
+        // manda sobre la posición y se levanta a la parte header.
+        // Sin marca, la misma línea es cuerpo (r33_en_carta).
+        let paginas: Vec<PaginaExtraida> = (1..=3)
+            .map(|n| {
+                let mut enc = fragmento("Informe anual de resultados", 72.0, 120.0, 11.0, 200.0);
+                enc.artefacto = Some(ClaseArtefacto::Encabezado);
+                pagina(
+                    n,
+                    vec![
+                        enc,
+                        fragmento(&format!("Cuerpo {}", n), 72.0, 260.0, 12.0, 120.0),
+                    ],
+                )
+            })
+            .collect();
+        let rep = detectar_repetidos(&paginas);
+        assert_eq!(rep.encabezado.len(), 1);
+        assert!(rep.pie.is_empty());
+        let mascara = marcar_repetidos(&paginas[0].fragmentos, &paginas[0], &rep);
+        assert!(mascara[0]);
+        assert!(!mascara[1]);
     }
 
     #[test]

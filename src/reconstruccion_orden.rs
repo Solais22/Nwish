@@ -228,14 +228,14 @@ pub(crate) fn tabla_en_rotados(
                 x: r.y,
                 y0: h - r.x1,
                 y1: h - r.x0,
-            });
+             color: r.color, grosor_pt: r.grosor_pt });
         }
         for r in &pagina.reglas_verticales {
             reglas.push(ReglaHorizontal {
                 y: h - r.x,
                 x0: r.y0,
                 x1: r.y1,
-            });
+             color: r.color, grosor_pt: r.grosor_pt });
         }
     } else {
         for r in &pagina.reglas_horizontales {
@@ -243,14 +243,14 @@ pub(crate) fn tabla_en_rotados(
                 x: w - r.y,
                 y0: r.x0,
                 y1: r.x1,
-            });
+             color: r.color, grosor_pt: r.grosor_pt });
         }
         for r in &pagina.reglas_verticales {
             reglas.push(ReglaHorizontal {
                 y: r.x,
                 x0: w - r.y1,
                 x1: w - r.y0,
-            });
+             color: r.color, grosor_pt: r.grosor_pt });
         }
     }
     // Guarda de bordes: al menos una regla horizontal y una vertical
@@ -463,11 +463,17 @@ pub(crate) fn reconstruir_rotados(
         let geo_grupo = {
             let x_base = frags.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
             let tam = frags.iter().map(|f| f.tamano).fold(0.0f32, f32::max);
-            // El ancho del fragmento es su extensión en x (≈0 en
-            // rotado): el largo corre en y entre arranques, más el
-            // largo estimado del fragmento del extremo (caracteres
-            // × tamaño × 0,46, la media de una serif).
-            let largo_est = |f: &Fragmento| f.texto.chars().count() as f32 * f.tamano * 0.46;
+            // (v0.94, R146) El ancho del fragmento es su largo
+            // medido en la dirección de lectura (el intérprete ya
+            // no lo reduce a la extensión en x); solo si no viene
+            // medido se estima por caracteres × tamaño × 0,46.
+            let largo_est = |f: &Fragmento| {
+                if f.ancho > 1.0 {
+                    f.ancho
+                } else {
+                    f.texto.chars().count() as f32 * f.tamano * 0.46
+                }
+            };
             let (y_top, y_bot) = if angulo == 90.0 {
                 let ultimo = frags
                     .iter()
@@ -556,15 +562,18 @@ pub(crate) fn reconstruir_rotados(
             config,
             tamano_cuerpo_pagina(&lineas, true),
         );
-        // (v0.71, R56) Regla general: «el texto rotado que vive
-        // entero en el margen lateral no es un párrafo del flujo: es
-        // un sello lateral, y sale como cuadro anclado girado en su
-        // sitio». Guardas: geometría lateral dada (fiel, sin
-        // /Rotate), no escritura vertical, una sola línea, y la caja
-        // entera fuera del cuerpo (a la izquierda del margen
-        // izquierdo o a la derecha del derecho). El rotado dentro
-        // del cuerpo (rótulos de figura) sigue horizontal: límite
-        // declarado, no se mueve a ciegas.
+        // (v0.71, R56; v0.94, R146) Regla general: «el texto
+        // girado de un renglón no es un párrafo del flujo: es un
+        // rótulo/sello y sale como cuadro anclado girado en su
+        // sitio, en el margen o dentro del cuerpo». Qué pasa —
+        // solo el sello lateral conservaba la rotación y el
+        // rótulo girado del cuerpo (eje de figura) salía párrafo
+        // horizontal; por qué — la guarda exigía la caja entera
+        // fuera del cuerpo. Guardas que quedan: fiel sin /Rotate
+        // (geometría dada), no escritura vertical, una sola línea
+        // y ángulo de verdad ±90° (un diagonal no se fuerza a
+        // 90: sigue horizontal, límite declarado). En limpio no
+        // hay geometría y el girado sigue párrafo editable.
         let (x_base, tam_grupo, y_top, y_bot) = geo_grupo;
         let alto_caja = (tam_grupo * 1.1).max(6.0);
         let x_caja = if angulo == 90.0 {
@@ -572,12 +581,13 @@ pub(crate) fn reconstruir_rotados(
         } else {
             x_base
         };
-        let es_lateral = !es_vertical
-            && lineas.len() == 1
-            && lateral.is_some_and(|(ancho_pag, m_izq, m_der)| {
-                x_caja + alto_caja <= m_izq - 2.0 || x_caja >= ancho_pag - m_der + 2.0
-            });
-        if es_lateral
+        let angulo_recto = lineas.iter().all(|l| {
+            l.fragmentos
+                .iter()
+                .all(|f| (f.angulo.abs() - 90.0).abs() <= 10.0)
+        });
+        let es_girado = !es_vertical && lineas.len() == 1 && angulo_recto && lateral.is_some();
+        if es_girado
             && paras
                 .iter()
                 .all(|(b, _)| matches!(b, Bloque::Parrafo { .. }))
@@ -615,6 +625,7 @@ pub(crate) fn reconstruir_rotados(
                     ancla_parrafo: false,
                     anclado: true,
                     espacio_antes_pt: 0.0,
+                    radio_pt: 0.0,
                 },
                 y0,
             ));
@@ -831,6 +842,8 @@ pub(crate) fn procesar_pie(
                         lang: linea.fragmentos.first().and_then(|f| f.lang.clone()),
                         campo_formulario: None,
                         de_ocr: false,
+                        artefacto: None,
+                        glifos_x: Vec::new(),
                     }];
                 }
             }
@@ -885,6 +898,8 @@ mod pruebas_r56 {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -913,7 +928,9 @@ mod pruebas_r56 {
                 assert!(*anclado);
                 assert_eq!(*rotacion_grados, 270.0);
                 assert!(*x_pt < 54.0, "x={x_pt}");
-                assert!((*y_pt - 348.4).abs() < 1.0, "y={y_pt}");
+                // (v0.94, R146) Largo medido (ancho=260), no estimado
+                // por caracteres: y_top = 560 - 260 = 300.
+                assert!((*y_pt - 300.0).abs() < 1.0, "y={y_pt}");
                 assert!(*ancho_pt > 200.0);
                 assert_eq!(parrafos.len(), 1);
             }
@@ -922,9 +939,9 @@ mod pruebas_r56 {
     }
 
     #[test]
-    fn rotado_dentro_del_cuerpo_sigue_horizontal() {
-        // Mismo sello pero dentro del cuerpo (x=200): no se mueve a
-        // ciegas, sigue como párrafo horizontal.
+    fn r146_rotado_dentro_del_cuerpo_conserva_rotacion() {
+        // (v0.94, R146) Mismo rótulo dentro del cuerpo (x=200):
+        // sale cuadro girado en su sitio, no párrafo horizontal.
         let mut estado = EstadoListas::default();
         let bloques = reconstruir_rotados(
             &[frag(200.0, 90.0)],
@@ -932,11 +949,41 @@ mod pruebas_r56 {
             &Config::default(),
             Some((612.0, 54.0, 54.0)),
         );
-        assert!(
-            bloques
-                .iter()
-                .all(|(b, _)| matches!(b, Bloque::Parrafo { .. })),
-            "el rotado del cuerpo no debe girarse: {bloques:?}"
+        assert_eq!(bloques.len(), 1);
+        match &bloques[0].0 {
+            Bloque::CuadroTexto {
+                x_pt,
+                rotacion_grados,
+                anclado,
+                ..
+            } => {
+                assert!(*anclado);
+                assert_eq!(*rotacion_grados, 270.0);
+                assert!((*x_pt - 178.0).abs() < 1.0, "x={x_pt}");
+            }
+            otro => panic!("se esperaba cuadro girado, salió {otro:?}"),
+        }
+        // Sin geometría (limpio) sigue párrafo editable, y un
+        // diagonal (45°) no se fuerza a 90°.
+        let mut estado = EstadoListas::default();
+        let bloques = reconstruir_rotados(
+            &[frag(200.0, 90.0)],
+            &mut estado,
+            &Config::default(),
+            None,
         );
+        assert!(bloques
+            .iter()
+            .all(|(b, _)| matches!(b, Bloque::Parrafo { .. })));
+        let mut estado = EstadoListas::default();
+        let bloques = reconstruir_rotados(
+            &[frag(200.0, 45.0)],
+            &mut estado,
+            &Config::default(),
+            Some((612.0, 54.0, 54.0)),
+        );
+        assert!(bloques
+            .iter()
+            .all(|(b, _)| matches!(b, Bloque::Parrafo { .. })));
     }
 }

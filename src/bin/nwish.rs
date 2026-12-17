@@ -22,7 +22,10 @@
 //!
 //! Códigos de salida (v0.34, PDF a Word):
 //!   0 = conversión completada sin avisos
-//!   1 = PDF corrupto o no convertible (o error al leer/escribir archivos)
+//!   1 = PDF corrupto o no convertible (o error al leer/escribir
+//!       archivos); incluye E006: cifrado sin contraseña o con
+//!       contraseña incorrecta (v0.89: no se crea ni se sobrescribe
+//!       el .docx destino; antes salía un Word vacío con 2)
 //!   2 = conversión completada con avisos (revisa el reporte)
 //!   3 = uso incorrecto (faltan argumentos)
 //! Antes de la v0.34 el uso incorrecto salía con 2 y cualquier
@@ -360,7 +363,11 @@ fn pdf_a_word(args: &[String]) {
                     &format!("{}: {}", en.codigo.titulo(), en.detalle),
                 );
             }
-            eprintln!("PDF corrupto: {}", en);
+            if en.codigo == nwish::registro_logs::CodigoError::CifradoSinContrasena {
+                eprintln!("No se convirtió: {}", en);
+            } else {
+                eprintln!("PDF corrupto: {}", en);
+            }
             exit(1);
         }
     }

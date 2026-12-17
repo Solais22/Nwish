@@ -12,8 +12,8 @@ use crate::reconstruccion_parrafos::{lineas_a_parrafos, tamano_cuerpo_pagina};
 use crate::reconstruccion_parrafos::{fondo_valido_para_texto, sombreado_de_area, texto_y_color};
 use crate::config::{Config, ModoSalida};
 use crate::documento_logico::{
-    AlineacionCelda, Bloque, Celda, DocumentoSalida, Medio, ParrafoTexto,
-    ReporteReconstruccion, VMerge,
+    AlineacionCelda, Bloque, BordeMedido, BordesMedidos, Celda, DocumentoSalida, Medio,
+    ParrafoTexto, ReporteReconstruccion, VMerge,
 };
 use crate::pdf_entrada::FormatoImagen;
 use crate::pdf_entrada::Fragmento;
@@ -1441,6 +1441,2376 @@ fn depurar_region(motivo: &str, region: &[Linea]) {
     );
 }
 
+/// (v0.97, R152) Columnas usadas por la región: racimos de inicios de
+/// segmento y sus fusiones (débiles, borde derecho, solape, encabezado
+/// contenido). Extraído verbatim de `region_a_tabla` sin cambio de
+/// comportamiento; None = menos de dos columnas, región rechazada.
+fn columnas_usadas_region(
+    region: &[Linea],
+    config: &Config,
+) -> Option<(Vec<f32>, Vec<usize>, Vec<f32>, Vec<f32>)> {
+// Columnas usadas por la región: inicios de segmento de TODAS sus líneas
+// (no solo inicios de línea: la tercera columna de una tabla casi nunca
+// inicia una línea). Se agrupan con tolerancia amplia porque una misma
+// columna puede tener el texto ligeramente desplazado (p. ej. "#" a 77.8
+// y los números a 81.8).
+let mut inicios_segmento: Vec<f32> = Vec::new();
+for linea in region {
+    for (x, _) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+        inicios_segmento.push(x);
+    }
+}
+let mut usadas = racimos(inicios_segmento, 6.0);
+if usadas.len() < 2 {
+    depurar_region("ninguna:usadas-menor-2", region);
+    return None;
+}
+// Fusiona racimos débiles en uno fuerte cercano: las palabras del
+// encabezado, centradas, empiezan desplazadas respecto a los datos
+// y crean columnas fantasma (p. ej. "LENGUAJE" a 297 frente a los
+// datos a 318.5). Un racimo con poco soporte (aparece en 1-2 líneas)
+// que está a menos de 28 pt de otro con 3× su soporte es el mismo
+// comienzo de columna desplazado, no una columna real.
+let mut soporte = vec![0usize; usadas.len()];
+for linea in region {
+    let mut vistos = vec![false; usadas.len()];
+    for (x, _) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+        if let Some(k) = usadas.iter().position(|c| (x - *c).abs() <= 6.0) {
+            vistos[k] = true;
+        }
+    }
+    for (k, v) in vistos.iter().enumerate() {
+        if *v {
+            soporte[k] += 1;
+        }
+    }
+}
+fusionar_debiles(&mut usadas, &mut soporte);
+// Fusiona racimos por borde derecho compartido (v0.11): una
+// columna de números alineados a la derecha tiene inicios
+// distintos (150, 5, 1000) pero el mismo borde derecho. Dos
+// columnas distintas casi nunca comparten el borde derecho dentro
+// de 6 pt: es la misma columna, no dos. Se usa la mediana de los
+// bordes derechos de los segmentos que empiezan en cada racimo.
+loop {
+    let mut derechos: Vec<Vec<f32>> = vec![Vec::new(); usadas.len()];
+    for linea in region {
+        for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+            let k = racimo_cercano(&usadas, x_ini);
+            let fin = frags
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max);
+            derechos[k].push(fin);
+        }
+    }
+    let mut medianas: Vec<Option<f32>> = Vec::with_capacity(usadas.len());
+    for mut v in derechos {
+        if v.is_empty() {
+            medianas.push(None);
+        } else {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            medianas.push(Some(v[v.len() / 2]));
+        }
+    }
+    // Par con bordes derechos más cercanos cuyos inicios estén
+    // cerca (una columna de números no mide más de ~60 pt).
+    let mut mejor: Option<(usize, usize)> = None;
+    let mut mejor_d = f32::INFINITY;
+    for i in 0..usadas.len() {
+        let Some(mi) = medianas[i] else { continue };
+        for j in i + 1..usadas.len() {
+            let Some(mj) = medianas[j] else { continue };
+            let d = (mi - mj).abs();
+            let di = (usadas[i] - usadas[j]).abs();
+            if d <= 6.0 && di <= 60.0 && d < mejor_d {
+                mejor = Some((i, j));
+                mejor_d = d;
+            }
+        }
+    }
+    match mejor {
+        None => break,
+        Some((i, j)) => {
+            let si = soporte[i] as f32;
+            let sj = soporte[j] as f32;
+            usadas[j] = (usadas[j] * sj + usadas[i] * si) / (sj + si);
+            soporte[j] += soporte[i];
+            usadas.remove(i);
+            soporte.remove(i);
+        }
+    }
+}
+// El encabezado centrado de la columna fusionada puede quedar como
+// racimo débil: una segunda pasada lo une a su columna fuerte.
+fusionar_debiles(&mut usadas, &mut soporte);
+// Fusiona racimos débiles por solape de intervalo (v0.11): el
+// encabezado de una columna, centrado o alineado a la izquierda,
+// empieza desplazado respecto a los datos (p. ej. "Importe" a 200
+// frente a los números a 220-244) pero su intervalo [inicio, fin]
+// solapa el de su columna. Dos columnas distintas no se solapan:
+// sus textos están separados por un hueco. Se elige la columna
+// con mayor solape.
+let mut inicios: Vec<f32> = vec![f32::MAX; usadas.len()];
+let mut fines: Vec<f32> = vec![0.0; usadas.len()];
+for linea in region {
+    for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+        let k = racimo_cercano(&usadas, x_ini);
+        inicios[k] = inicios[k].min(x_ini);
+        let fin = frags
+            .iter()
+            .map(|f| f.x + f.ancho)
+            .fold(0.0f32, f32::max);
+        fines[k] = fines[k].max(fin);
+    }
+}
+// (v0.45, R2a) Encabezado centrado contenido: un racimo DÉBIL
+// (soporte ≤2 líneas) cuyo intervalo completo [inicio, fin] está
+// CONTENIDO en el intervalo de una columna fuerte es el encabezado
+// de esa columna, no una columna nueva: se fusiona con ella sin
+// importar la distancia. El «NOMBRE» centrado del padrón, [396,
+// 465], vive dentro de la columna de nombres [211, 493], a 185 pt
+// de su inicio: ni la fusión por cercanía (28 pt) ni la de solape
+// (60 pt) lo alcanzan, y la columna se partía en dos. Si varias
+// columnas fuertes lo contienen, se elige la de intervalo más
+// estrecho (la más específica); a igualdad, la más cercana en x.
+// Basta el contenido CASI total (≥75% de su ancho) con el centro
+// dentro: el encabezado centrado puede sobresalir unos puntos del
+// intervalo de los datos de su página (en la última del padrón
+// «NOMBRE» termina 6,2 pt más allá del nombre más largo de la
+// página) sin dejar de ser el encabezado de esa columna. (v0.46,
+// R2: el 80% dejaba fuera el único fantasma que quedó, p. 174 del
+// padrón: el nombre más largo termina en 450,2 y el solape del
+// encabezado es 78,5%; el centro dentro y el guarda 3× siguen
+// discriminando contra columnas vecinas.)
+loop {
+    let mut fusion: Option<(usize, usize)> = None;
+    for i in 0..usadas.len() {
+        if soporte[i] > 2 {
+            continue;
+        }
+        let mut mejor: Option<(usize, f32, f32)> = None;
+        for j in 0..usadas.len() {
+            if i == j || soporte[j] < 3 * soporte[i].max(1) {
+                continue;
+            }
+            let ancho_i = fines[i] - inicios[i];
+            let solape_ij = fines[i].min(fines[j]) - inicios[i].max(inicios[j]);
+            let centro_i = (inicios[i] + fines[i]) / 2.0;
+            if solape_ij >= 0.75 * ancho_i.max(1.0)
+                && centro_i >= inicios[j]
+                && centro_i <= fines[j]
+            {
+                let ancho = fines[j] - inicios[j];
+                let dist = (usadas[i] - usadas[j]).abs();
+                let es_mejor = match mejor {
+                    None => true,
+                    Some((_, am, dm)) => {
+                        ancho < am - 1.0 || ((ancho - am).abs() <= 1.0 && dist < dm)
+                    }
+                };
+                if es_mejor {
+                    mejor = Some((j, ancho, dist));
+                }
+            }
+        }
+        if let Some((j, _, _)) = mejor {
+            fusion = Some((i, j));
+            break;
+        }
+    }
+    match fusion {
+        None => break,
+        Some((i, j)) => {
+            let si = soporte[i] as f32;
+            let sj = soporte[j] as f32;
+            usadas[j] = (usadas[j] * sj + usadas[i] * si) / (sj + si);
+            soporte[j] += soporte[i];
+            inicios[j] = inicios[j].min(inicios[i]);
+            fines[j] = fines[j].max(fines[i]);
+            usadas.remove(i);
+            soporte.remove(i);
+            inicios.remove(i);
+            fines.remove(i);
+        }
+    }
+}
+loop {
+    let mut fusion: Option<(usize, usize)> = None;
+    for i in 0..usadas.len() {
+        // (v0.45) Un racimo FUERTE también se fusiona por solape,
+        // pero solo por solape casi total (≥80% de su ancho) y con
+        // centros cercanos: los valores del expediente del padrón
+        // se parten en dos racimos fuertes por su distinta longitud
+        // («86 T.E.» frente a «90 C») y la columna se partía en
+        // dos. Un solape parcial entre columnas distintas no basta.
+        let ancho_i = fines[i] - inicios[i];
+        let fuerte = soporte[i] > 2;
+        let centro_i = (inicios[i] + fines[i]) / 2.0;
+        let mut mejor: Option<(usize, f32)> = None;
+        for j in 0..usadas.len() {
+            if i == j {
+                continue;
+            }
+            // (v0.46, R1) Dos racimos FUERTES son la misma columna
+            // centrada con valores de distinta longitud cuando sus
+            // intervalos se solapan ≥80% del más estrecho y sus
+            // centros coinciden (≤6 pt): el expediente del padrón
+            // se partía en «58»/«58.1» (soportes 17/19, centros
+            // 711,55) y el guarda 3× lo bloqueaba; en p. 727 los
+            // soportes son 7/23 (ratio 3,29) y el guarda lo sigue
+            // bloqueando, así que la proporción NO discrimina: lo
+            // que identifica la columna es la coincidencia de
+            // centros con solape casi total. El umbral de borde
+            // derecho en función de la fuente no lo arregla (las
+            // diferencias llegan a 21,3 pt, más de 2 dígitos). La
+            // coincidencia de centros distingue este caso de una
+            // columna estrecha anidada en el intervalo de una
+            // ancha, cuyos centros difieren.
+            let comparable = fuerte && soporte[j] > 2;
+            if !comparable && soporte[j] < 3 * soporte[i].max(1) {
+                continue;
+            }
+            let solape = fines[i].min(fines[j]) - inicios[i].max(inicios[j]);
+            let di = (usadas[i] - usadas[j]).abs();
+            let ancho_j = fines[j] - inicios[j];
+            let vale = if comparable {
+                let centro_j = (inicios[j] + fines[j]) / 2.0;
+                solape >= 0.8 * ancho_i.min(ancho_j).max(1.0)
+                    && (centro_i - centro_j).abs() <= 6.0
+                    && di <= 60.0
+            } else if fuerte {
+                solape >= 0.8 * ancho_i.max(1.0) && di <= 60.0
+            } else {
+                solape >= 8.0 && di <= 60.0
+            };
+            if vale && mejor.map(|(_, m)| solape > m).unwrap_or(true) {
+                mejor = Some((j, solape));
+            }
+        }
+        if let Some((j, _)) = mejor {
+            fusion = Some((i, j));
+            break;
+        }
+    }
+    match fusion {
+        None => break,
+        Some((i, j)) => {
+            let si = soporte[i] as f32;
+            let sj = soporte[j] as f32;
+            usadas[j] = (usadas[j] * sj + usadas[i] * si) / (sj + si);
+            soporte[j] += soporte[i];
+            inicios[j] = inicios[j].min(inicios[i]);
+            fines[j] = fines[j].max(fines[i]);
+            usadas.remove(i);
+            soporte.remove(i);
+            inicios.remove(i);
+            fines.remove(i);
+        }
+    }
+}
+fusionar_debiles(&mut usadas, &mut soporte);
+// (v0.47, WD) Tras las fusiones, los intervalos por columna se
+// recalculan y los racimos se ordenan de izquierda a derecha:
+// fusionar_debiles no actualiza inicios/fines (quedan
+// desalineados con los racimos) y el promedio ponderado puede
+// dejar los racimos desordenados, y todo lo que sigue (límites
+// entre columnas, columna de un segmento) supone racimos
+// ordenados. Sin esto, en unas páginas la columna de periodo
+// salía antes que la de campos y en otras al revés.
+{
+    let mut inicios2: Vec<f32> = vec![f32::MAX; usadas.len()];
+    let mut fines2: Vec<f32> = vec![0.0; usadas.len()];
+    for linea in region {
+        for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+            let k = racimo_cercano(&usadas, x_ini);
+            inicios2[k] = inicios2[k].min(x_ini);
+            let fin = frags
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max);
+            fines2[k] = fines2[k].max(fin);
+        }
+    }
+    inicios = inicios2;
+    fines = fines2;
+    let mut orden: Vec<usize> = (0..usadas.len()).collect();
+    orden.sort_by(|a, b| {
+        usadas[*a]
+            .partial_cmp(&usadas[*b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    usadas = orden.iter().map(|k| usadas[*k]).collect();
+    soporte = orden.iter().map(|k| soporte[*k]).collect();
+    inicios = orden.iter().map(|k| inicios[*k]).collect();
+    fines = orden.iter().map(|k| fines[*k]).collect();
+}
+if usadas.len() < 2 {
+    depurar_region("ninguna:usadas-menor-2-tras-fusion", region);
+    return None;
+}
+    Some((usadas, soporte, inicios, fines))
+}
+
+/// (v0.97, R152) Borde exterior de la tabla por encadenamiento de
+/// reglas verticales (antes clausura dentro de `region_a_tabla`;
+/// cuerpo verbatim, parámetros explícitos).
+fn cadena_exterior_tabla(
+    reglas_v: &[crate::pdf_entrada::ReglaVertical],
+    y_primera: f32,
+    y_ultima: f32,
+    desde: f32,
+    hacia_izquierda: bool,
+) -> Option<f32> {
+    let mut actual_x = desde;
+    let mut prev_vano: Option<(f32, f32)> = None;
+    let mut encontrada: Option<f32> = None;
+    loop {
+        let mut mejor: Option<(f32, f32, f32)> = None;
+        for r in reglas_v {
+            if !(r.y0 >= y_primera - 40.0 && r.y1 <= y_ultima + 40.0) {
+                continue;
+            }
+            let paso = if hacia_izquierda {
+                actual_x - r.x
+            } else {
+                r.x - actual_x
+            };
+            if paso <= 0.0 || paso > 80.0 {
+                continue;
+            }
+            if let Some((py0, py1)) = prev_vano {
+                let sol = (r.y1.min(py1) - r.y0.max(py0)).max(0.0);
+                let corto = (r.y1 - r.y0).min(py1 - py0).max(1.0);
+                if sol < 0.5 * corto {
+                    continue;
+                }
+            }
+            let es_mejor = match mejor {
+                None => true,
+                Some((m, _, _)) => {
+                    if hacia_izquierda {
+                        r.x > m
+                    } else {
+                        r.x < m
+                    }
+                }
+            };
+            if es_mejor {
+                mejor = Some((r.x, r.y0, r.y1));
+            }
+        }
+        match mejor {
+            None => break,
+            Some((x, y0, y1)) => {
+                encontrada = Some(x);
+                actual_x = x;
+                prev_vano = Some((y0, y1));
+            }
+        }
+    }
+    encontrada
+}
+
+/// (v0.97, R152) Resultado de medir la rejilla dibujada de una región:
+/// columnas ya fusionadas con la rejilla, bordes verticales únicos y
+/// columnas exteriores vacías detectadas.
+struct RejillaRegion {
+    usadas: Vec<f32>,
+    soporte: Vec<usize>,
+    inicios: Vec<f32>,
+    fines: Vec<f32>,
+    xs_borde_unicos: Vec<f32>,
+    bordes_rejilla: Option<Vec<f32>>,
+    vacia_izq: bool,
+    vacia_der: bool,
+    x0_tabla: f32,
+    x1_tabla: f32,
+    y_primera: f32,
+    y_ultima: f32,
+}
+
+/// (v0.97, R152) Bordes verticales dibujados, fusión por celda de la
+/// rejilla, columnas desde la rejilla (R143) y columna exterior vacía
+/// (R2b). Extraído verbatim de `region_a_tabla`.
+#[allow(clippy::too_many_arguments)]
+fn rejilla_dibujada_region(
+    region: &[Linea],
+    reglas: &[crate::pdf_entrada::ReglaHorizontal],
+    reglas_v: &[crate::pdf_entrada::ReglaVertical],
+    config: &Config,
+    mut usadas: Vec<f32>,
+    mut soporte: Vec<usize>,
+    mut inicios: Vec<f32>,
+    mut fines: Vec<f32>,
+) -> RejillaRegion {
+// Filas por los bordes dibujados (reglas horizontales) si los hay:
+// cada banda entre dos bordes es una fila. Sin bordes, por hueco
+// vertical (v0.1).
+let x0_tabla = usadas[0];
+let x1_tabla = region
+    .iter()
+    .flat_map(|l| l.fragmentos.iter().map(|f| f.x + f.ancho))
+    .fold(0.0f32, f32::max);
+let y_primera = region.first().map(|l| l.y).unwrap_or(0.0);
+let y_ultima = region.last().map(|l| l.y).unwrap_or(0.0);
+// Posiciones x de los bordes verticales dibujados en la tabla
+// (se calculan aquí, antes de partir las filas, porque R2b los
+// necesita para detectar la columna exterior vacía). El margen es
+// amplio (±80 pt): el borde exterior de la tabla queda fuera del
+// texto (la celda tiene respiro y el texto puede ir centrado), y
+// la selección por cercanía elige el borde real y no la línea de
+// fondo de la página.
+// Cada borde puede venir dibujado varias veces con pequeños
+// desplazamientos: Word dibuja el borde de la celda y el de la
+// tabla (0.5 pt), y el rectángulo de relleno del encabezado aporta
+// sus bordes (5-6 pt dentro de la celda). Esas líneas extra no son
+// bordes de columna: se agrupan las x cercanas (cadena de huecos
+// <= 6 pt) y de cada racimo se queda la x con mayor cobertura
+// vertical dentro de la tabla — el borde real se dibuja en cada
+// fila, mientras que el del relleno solo cubre el encabezado.
+let mut xs_borde: Vec<(f32, f32, f32)> = Vec::new();
+for r in reglas_v {
+    if r.x >= x0_tabla - 80.0
+        && r.x <= x1_tabla + 80.0
+        && r.y1 >= y_primera - 5.0
+        && r.y0 <= y_ultima + 5.0
+    {
+        xs_borde.push((r.x, r.y0, r.y1));
+    }
+}
+xs_borde.sort_by(|a, b| {
+    a.0.partial_cmp(&b.0)
+        .unwrap_or(std::cmp::Ordering::Equal)
+});
+let mut xs_borde_unicos: Vec<f32> = Vec::new();
+let mut i = 0;
+while i < xs_borde.len() {
+    let mut j = i + 1;
+    while j < xs_borde.len() && (xs_borde[j].0 - xs_borde[j - 1].0).abs() <= 6.0 {
+        j += 1;
+    }
+    // Representante del racimo: la x con mayor cobertura total
+    // (las líneas duplicadas a 0.5 pt se suman).
+    let mut mejor_x = xs_borde[i].0;
+    let mut mejor_cob = -1.0f32;
+    for k in i..j {
+        let mut cob = 0.0f32;
+        for m in i..j {
+            if (xs_borde[m].0 - xs_borde[k].0).abs() <= 0.6 {
+                cob += (xs_borde[m].2 - xs_borde[m].1).max(0.0);
+            }
+        }
+        if cob > mejor_cob {
+            mejor_cob = cob;
+            mejor_x = xs_borde[k].0;
+        }
+    }
+    xs_borde_unicos.push(mejor_x);
+    i = j;
+}
+// (v0.47, WD) Fusión por celda de la rejilla dibujada: dos
+// racimos de inicios que caen dentro de la misma celda de la
+// rejilla vertical dibujada son la misma columna, no dos: el
+// encabezado centrado de una columna estrecha y sus valores
+// centrados empiezan desplazados (la boleta: «PERIODO DE
+// EVALUACIÓN» a 23,8 y los marcadores «1er/2do/3er» a 30,2
+// caen en la misma celda de 22 pt, y el punto medio entre
+// ambos partía la columna siguiente). Solo dentro de la
+// rejilla dibujada (al menos 3 verticales que cubren la mitad
+// de la altura de la región, y ambos racimos entre la primera
+// y la última): sin reglas, dos columnas vecinas no tienen
+// nada que las separe y la fusión las uniría todas. Y solo si
+// los intervalos de texto de ambos racimos SE SOLAPAN y sus
+// centros están CERCA (a 15 pt como mucho): el encabezado
+// centrado y sus valores se desplazan pocos puntos dentro de
+// una columna estrecha, mientras que dos columnas distintas
+// empiezan al menos a una columna de distancia (la estelar:
+// dos columnas a 124 pt, con intervalos solapados por un
+// segmento largo que invade la vecina, se fusionaban). Sin el
+// límite de distancia, la fusión unía columnas vecinas sin
+// regla entre sus centros (Cosmos: la tabla estelar perdía
+// una columna, «Plutón» y «Quaoar» se volvían una sola
+// celda).
+{
+    let alto_region = (y_ultima - y_primera).max(1.0);
+    let mut reglas_rejilla: Vec<f32> = Vec::new();
+    for x in &xs_borde_unicos {
+        let cob = reglas_v
+            .iter()
+            .filter(|r| (r.x - *x).abs() <= 6.0)
+            .map(|r| (r.y1 - r.y0).max(0.0))
+            .fold(0.0f32, f32::max);
+        if cob >= 0.5 * alto_region {
+            reglas_rejilla.push(*x);
+        }
+    }
+    if reglas_rejilla.len() >= 3 {
+        let x_ini_rejilla = reglas_rejilla[0];
+        let x_fin_rejilla = *reglas_rejilla.last().unwrap();
+        loop {
+            let mut fusion: Option<(usize, usize)> = None;
+            for k in 0..usadas.len().saturating_sub(1) {
+                if usadas[k] < x_ini_rejilla - 3.0
+                    || usadas[k + 1] > x_fin_rejilla + 3.0
+                {
+                    continue;
+                }
+                let separa = reglas_rejilla.iter().any(|x| {
+                    *x > usadas[k] + 3.0 && *x < usadas[k + 1] - 3.0
+                });
+                let solapa = inicios[k + 1] < fines[k];
+                let cerca = usadas[k + 1] - usadas[k] <= 15.0;
+                if !separa && solapa && cerca {
+                    fusion = Some((k, k + 1));
+                    break;
+                }
+            }
+            match fusion {
+                None => break,
+                Some((a, b)) => {
+                    let sa = soporte[a] as f32;
+                    let sb = soporte[b] as f32;
+                    usadas[b] =
+                        (usadas[b] * sb + usadas[a] * sa) / (sa + sb).max(1.0);
+                    soporte[b] += soporte[a];
+                    inicios[b] = inicios[b].min(inicios[a]);
+                    fines[b] = fines[b].max(fines[a]);
+                    usadas.remove(a);
+                    soporte.remove(a);
+                    inicios.remove(a);
+                    fines.remove(a);
+                }
+            }
+        }
+    }
+}
+// (v0.92, R143) Columnas desde la rejilla dibujada: qué pasa —
+// el encabezado centrado en su celda combinada empieza desplazado
+// de los datos y crea una columna fantasma (la tabla salía con
+// una columna de más, el encabezado en la fantasma con span y
+// los datos corridos); por qué — las columnas se inferían solo
+// de los inicios de texto, ignorando las verticales dibujadas.
+// Si la rejilla vertical dibujada es clara (al menos 3 bordes
+// con cobertura de la mitad de la región, separados >=12 pt,
+// abarcando el texto, con al menos 2 niveles horizontales que
+// cubren el 40% del ancho, y sin inventar columnas: como mucho
+// una más que los racimos de texto, la exterior vacía), las
+// columnas SON las celdas de la rejilla: los racimos que caen
+// en la misma celda se fusionan (el encabezado centrado y sus
+// datos) y los límites entre columnas son los bordes dibujados,
+// no los puntos medios entre inicios. Guarda contra colapsar
+// dos columnas reales cuya vertical casi no se dibuja (celdas
+// combinadas en casi todas las filas): en cada celda de la
+// rejilla puede haber como mucho un racimo fuerte (soporte
+// >=3 líneas); los demás han de ser débiles (el encabezado).
+let mut bordes_rejilla: Option<Vec<f32>> = None;
+{
+    let alto_region = (y_ultima - y_primera).max(1.0);
+    let cobertura_v = |bx: f32| -> f32 {
+        let mut segs: Vec<(f32, f32)> = reglas_v
+            .iter()
+            .filter(|r| (r.x - bx).abs() <= 3.0)
+            .map(|r| (r.y0.max(y_primera), r.y1.min(y_ultima)))
+            .filter(|(a, b)| b > a)
+            .collect();
+        segs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let (mut cubierto, mut cur0, mut cur1) = (0.0f32, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (a, b) in segs {
+            if a <= cur1 {
+                cur1 = cur1.max(b);
+            } else {
+                if cur1 > cur0 {
+                    cubierto += cur1 - cur0;
+                }
+                cur0 = a;
+                cur1 = b;
+            }
+        }
+        if cur1 > cur0 {
+            cubierto += cur1 - cur0;
+        }
+        cubierto / alto_region
+    };
+    // Candidatas: las verticales dentro del tramo de las reglas
+    // horizontales de la tabla (el borde exterior puede quedar
+    // a más de 80 pt del último texto si la última columna es
+    // ancha y su texto corto: xs_borde_unicos no lo veía y la
+    // rejilla se descartaba entera).
+    let (mut hx0, mut hx1) = (f32::INFINITY, 0.0f32);
+    for r in reglas {
+        if r.y >= y_primera - 40.0
+            && r.y <= y_ultima + 40.0
+            && r.x1 - r.x0 >= 40.0
+            && r.x0 <= x1_tabla
+            && r.x1 >= x0_tabla
+        {
+            hx0 = hx0.min(r.x0);
+            hx1 = hx1.max(r.x1);
+        }
+    }
+    let mut xs_cand: Vec<f32> = if hx0.is_finite() {
+        reglas_v
+            .iter()
+            .filter(|r| {
+                r.x >= hx0 - 6.0
+                    && r.x <= hx1 + 6.0
+                    && r.y1 >= y_primera - 5.0
+                    && r.y0 <= y_ultima + 5.0
+            })
+            .map(|r| r.x)
+            .collect()
+    } else {
+        xs_borde_unicos.clone()
+    };
+    xs_cand.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // Racimos de x cercanas (<=6 pt: borde duplicado de celda y
+    // de tabla, arista del relleno), representante el de mayor
+    // cobertura, como en xs_borde_unicos.
+    let mut cand: Vec<f32> = Vec::new();
+    let mut i = 0;
+    while i < xs_cand.len() {
+        let mut j = i + 1;
+        while j < xs_cand.len() && xs_cand[j] - xs_cand[j - 1] <= 6.0 {
+            j += 1;
+        }
+        let mejor = xs_cand[i..j]
+            .iter()
+            .copied()
+            .max_by(|a, b| {
+                cobertura_v(*a)
+                    .partial_cmp(&cobertura_v(*b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap();
+        if cobertura_v(mejor) >= 0.5 {
+            cand.push(mejor);
+        }
+        i = j;
+    }
+    let min_texto = region
+        .iter()
+        .flat_map(|l| segmentos_de_linea(l, config.hueco_segmento_min_pt))
+        .map(|(x, _)| x)
+        .fold(f32::INFINITY, f32::min);
+    // Niveles horizontales que cubren el 40% del ancho de la
+    // rejilla candidata: una rejilla de tabla los tiene; unas
+    // verticales sueltas de una figura, no necesariamente.
+    let niveles_h = if cand.len() >= 2 {
+        let (gx0, gx1) = (cand[0], *cand.last().unwrap());
+        let mut por_nivel: Vec<(f32, Vec<(f32, f32)>)> = Vec::new();
+        for r in reglas {
+            if r.y < y_primera - 40.0 || r.y > y_ultima + 40.0 {
+                continue;
+            }
+            match por_nivel.iter_mut().find(|(y, _)| (r.y - *y).abs() <= 1.0) {
+                Some((_, segs)) => segs.push((r.x0, r.x1)),
+                None => por_nivel.push((r.y, vec![(r.x0, r.x1)])),
+            }
+        }
+        por_nivel
+            .iter()
+            .filter(|(_, segs)| {
+                let mut segs: Vec<(f32, f32)> = segs
+                    .iter()
+                    .map(|(a, b)| (a.max(gx0), b.min(gx1)))
+                    .filter(|(a, b)| b > a)
+                    .collect();
+                segs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                let (mut cubierto, mut cur0, mut cur1) =
+                    (0.0f32, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for (a, b) in segs {
+                    if a <= cur1 {
+                        cur1 = cur1.max(b);
+                    } else {
+                        if cur1 > cur0 {
+                            cubierto += cur1 - cur0;
+                        }
+                        cur0 = a;
+                        cur1 = b;
+                    }
+                }
+                if cur1 > cur0 {
+                    cubierto += cur1 - cur0;
+                }
+                cubierto >= 0.4 * (gx1 - gx0).max(1.0)
+            })
+            .count()
+    } else {
+        0
+    };
+    let ncols_rejilla = cand.len().saturating_sub(1);
+    let mut vale = cand.len() >= 3
+        && ncols_rejilla >= 2
+        && ncols_rejilla <= usadas.len() + 1
+        && niveles_h >= 2
+        && cand[0] <= min_texto + 3.0
+        && *cand.last().unwrap() >= x1_tabla - 3.0
+        && cand.windows(2).all(|w| w[1] - w[0] >= 12.0)
+        && usadas
+            .iter()
+            .all(|u| *u >= cand[0] - 3.0 && *u <= *cand.last().unwrap() + 3.0);
+    if vale {
+        // Un solo racimo fuerte por celda de la rejilla y al
+        // menos dos celdas con racimo (ver guarda arriba).
+        let mut fuertes = vec![0usize; ncols_rejilla];
+        let mut con_racimo = vec![false; ncols_rejilla];
+        for (k, u) in usadas.iter().enumerate() {
+            let col = cand[1..].iter().filter(|bx| *u >= **bx).count();
+            let col = col.min(ncols_rejilla - 1);
+            con_racimo[col] = true;
+            if soporte[k] >= 3 {
+                fuertes[col] += 1;
+            }
+        }
+        vale = fuertes.iter().all(|n| *n <= 1)
+            && con_racimo.iter().filter(|c| **c).count() >= 2;
+        if vale {
+            let mut nuevas_usadas = vec![0.0f32; ncols_rejilla];
+            let mut nuevo_soporte = vec![0usize; ncols_rejilla];
+            let mut nuevos_inicios = vec![f32::MAX; ncols_rejilla];
+            let mut nuevos_fines = vec![0.0f32; ncols_rejilla];
+            for (k, u) in usadas.iter().enumerate() {
+                let col = cand[1..].iter().filter(|bx| *u >= **bx).count();
+                let col = col.min(ncols_rejilla - 1);
+                nuevas_usadas[col] += *u * soporte[k].max(1) as f32;
+                nuevo_soporte[col] += soporte[k];
+                nuevos_inicios[col] = nuevos_inicios[col].min(inicios[k]);
+                nuevos_fines[col] = nuevos_fines[col].max(fines[k]);
+            }
+            for col in 0..ncols_rejilla {
+                if nuevo_soporte[col] > 0 {
+                    nuevas_usadas[col] /= nuevo_soporte[col] as f32;
+                } else {
+                    // Columna de la rejilla sin texto (la exterior
+                    // vacía de R2b, ya dentro de la rejilla).
+                    nuevas_usadas[col] = cand[col] + 6.0;
+                    nuevos_inicios[col] = cand[col] + 6.0;
+                    nuevos_fines[col] = cand[col + 1] - 6.0;
+                }
+            }
+            usadas = nuevas_usadas;
+            soporte = nuevo_soporte;
+            inicios = nuevos_inicios;
+            fines = nuevos_fines;
+            bordes_rejilla = Some(cand);
+        }
+    }
+}
+// (v0.45, R2b) Borde exterior por encadenamiento y columna
+// exterior vacía. El borde exterior de la tabla es la regla
+// vertical dibujada MÁS EXTERIOR dentro del rango de la tabla, no
+// la más cercana al primer racimo: desde el primer texto se avanza
+// hacia fuera en pasos de como mucho 80 pt (la misma cercanía que
+// usa el resto de bordes), solo por reglas contenidas en la altura
+// de la tabla (una línea de fondo de página, que la cruza entera,
+// no cuenta) y que solapan en vertical con la regla anterior (una
+// regla de otra tabla vecina, con otro vano, corta la cadena). En
+// el padrón la regla en 36,6 queda a 104 pt del primer texto y se
+// alcanza en dos pasos (141 → 84,6 → 36,6) en vez de quedarse fuera
+// por el tope de 80 pt. Si entre ese borde exterior y el primer
+// texto hay una regla interior que comparte el vano vertical de
+// las demás reglas de la tabla y no corta ningún texto, es el
+// borde derecho de una columna exterior VACÍA (la A del padrón,
+// 48 pt, sin texto en ninguna fila): se inserta un racimo sin
+// texto en esa regla, y la tabla gana la columna vacía (la rejilla
+// queda 48/123/443/119 en vez de 171/443/119). Sin la inserción,
+// el borde exterior seguiría siendo el correcto (36,6) pero la
+// primera columna absorbería la vacía.
+let cadena_exterior = |desde: f32, hacia_izquierda: bool| {
+    cadena_exterior_tabla(reglas_v, y_primera, y_ultima, desde, hacia_izquierda)
+};
+// ¿Comparte esta regla su vano vertical con otra regla de la
+// tabla? Una regla de la rejilla dibujada comparte su vano con
+// las demás (en el padrón, las 5 reglas del encabezado miden lo
+// mismo); una línea suelta en el margen, no.
+let comparte_vano = |x_regla: f32| -> bool {
+    let propios: Vec<(f32, f32)> = reglas_v
+        .iter()
+        .filter(|r| (r.x - x_regla).abs() <= 3.0)
+        .map(|r| (r.y0, r.y1))
+        .collect();
+    if propios.is_empty() {
+        return false;
+    }
+    reglas_v.iter().any(|r| {
+        (r.x - x_regla).abs() > 3.0
+            && r.x >= x0_tabla - 80.0
+            && r.x <= x1_tabla + 80.0
+            && propios
+                .iter()
+                .any(|(y0, y1)| (r.y0 - y0).abs() <= 3.0 && (r.y1 - y1).abs() <= 3.0)
+    })
+};
+let min_texto = region
+    .iter()
+    .flat_map(|l| segmentos_de_linea(l, config.hueco_segmento_min_pt))
+    .map(|(x, _)| x)
+    .fold(f32::INFINITY, f32::min);
+// Columna vacía a la izquierda.
+let mut vacia_izq = false;
+let izq_cercano = xs_borde_unicos
+    .iter()
+    .filter(|x| **x <= usadas[0])
+    .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+    .copied();
+if let (Some(exterior), Some(interior)) = (
+    cadena_exterior(usadas[0], true),
+    izq_cercano.filter(|x| usadas[0] - *x <= 80.0),
+) {
+    // (v0.92, R143) Con rejilla dibujada la columna vacía ya es
+    // una celda de la rejilla: no se inserta otra.
+    if bordes_rejilla.is_none()
+        && exterior < interior - 1.0
+        && interior - exterior >= 12.0
+        && interior <= min_texto - 4.0
+        && comparte_vano(interior)
+    {
+        usadas.insert(0, interior);
+        soporte.insert(0, 0);
+        vacia_izq = true;
+    }
+}
+// Columna vacía a la derecha (simétrica).
+let mut vacia_der = false;
+let der_cercano = xs_borde_unicos
+    .iter()
+    .filter(|x| **x >= x1_tabla)
+    .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+    .copied();
+if let (Some(exterior), Some(interior)) = (
+    cadena_exterior(x1_tabla, false),
+    der_cercano.filter(|x| *x - x1_tabla <= 80.0),
+) {
+    if bordes_rejilla.is_none()
+        && exterior > interior + 1.0
+        && exterior - interior >= 12.0
+        && interior >= x1_tabla + 4.0
+        && comparte_vano(interior)
+    {
+        usadas.push(interior);
+        soporte.push(0);
+        vacia_der = true;
+    }
+}
+// El primer racimo puede haber cambiado (columna vacía): el
+// borde izquierdo de la tabla se mide desde él.
+let x0_tabla = usadas[0];
+    RejillaRegion {
+        usadas,
+        soporte,
+        inicios,
+        fines,
+        xs_borde_unicos,
+        bordes_rejilla,
+        vacia_izq,
+        vacia_der,
+        x0_tabla,
+        x1_tabla,
+        y_primera,
+        y_ultima,
+    }
+}
+
+/// (v0.97, R152) Columna de un segmento por su inicio (antes clausura
+/// dentro de `region_a_tabla`; cuerpo verbatim).
+fn columna_de_inicio_tabla(limites_col: &[f32], x: f32) -> usize {
+    limites_col.iter().filter(|&&l| x >= l).count()
+}
+
+/// (v0.97, R152) Filas y celdas ya construidas de una región.
+struct FilasRegion<'a> {
+    limites_unicos: Vec<f32>,
+    limites_col: Vec<f32>,
+    encabezado: Option<Vec<Celda>>,
+    encabezado_y: Option<f32>,
+    filas: Vec<Vec<Celda>>,
+    filas_y: Vec<f32>,
+    filas_lineas: Vec<Vec<&'a Linea>>,
+    rangos_fila: Vec<(f32, f32)>,
+    tiene_encabezado: bool,
+}
+
+/// (v0.97, R152) Límites de fila y de columna, partido en filas y
+/// construcción de celdas (encabezado incluido). Extraído verbatim de
+/// `region_a_tabla`; None = sin filas, región rechazada.
+#[allow(clippy::too_many_arguments)]
+fn filas_y_celdas_region<'a>(
+    region: &'a [Linea],
+    reglas: &[crate::pdf_entrada::ReglaHorizontal],
+    config: &Config,
+    usadas: &[f32],
+    inicios: &[f32],
+    fines: &[f32],
+    vacia_izq: bool,
+    vacia_der: bool,
+    bordes_rejilla: &Option<Vec<f32>>,
+    x0_tabla: f32,
+    x1_tabla: f32,
+    y_primera: f32,
+    y_ultima: f32,
+    muestras_interlineado: &mut Vec<(f32, f32)>,
+) -> Option<FilasRegion<'a>> {
+// Límites de fila por los bordes dibujados: se agrupan las reglas por
+// su y (tolerancia 1 pt) y se suma la cobertura de todos los
+// segmentos de ese nivel. Los bordes de Skia/Chrome se dibujan celda
+// a celda (un segmento por celda), así que ningún segmento solo cubre
+// la tabla, pero juntos sí. Un borde puede ser parcial: una celda
+// fusionada verticalmente no tiene borde interno, así que el borde
+// entre sus dos filas solo cubre las demás columnas (p. ej. 58%).
+let mut por_nivel: Vec<(f32, Vec<(f32, f32)>)> = Vec::new();
+for r in reglas {
+    if r.y < y_primera - 40.0 || r.y > y_ultima + 40.0 {
+        continue;
+    }
+    match por_nivel.iter_mut().find(|(y, _)| (r.y - *y).abs() <= 1.0) {
+        Some((_, segs)) => segs.push((r.x0, r.x1)),
+        None => por_nivel.push((r.y, vec![(r.x0, r.x1)])),
+    }
+}
+let mut limites: Vec<f32> = Vec::new();
+for (y, mut segs) in por_nivel {
+    segs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // Unión de los segmentos recortados a la tabla.
+    let mut cubierto = 0.0f32;
+    let mut cur0 = f32::NEG_INFINITY;
+    let mut cur1 = f32::NEG_INFINITY;
+    for (a, b) in segs {
+        let a = a.max(x0_tabla);
+        let b = b.min(x1_tabla);
+        if b <= a {
+            continue;
+        }
+        if a <= cur1 {
+            cur1 = cur1.max(b);
+        } else {
+            if cur1 > cur0 {
+                cubierto += cur1 - cur0;
+            }
+            cur0 = a;
+            cur1 = b;
+        }
+    }
+    if cur1 > cur0 {
+        cubierto += cur1 - cur0;
+    }
+    let cubre = cubierto / (x1_tabla - x0_tabla).max(1.0);
+    if cubre >= 0.4 {
+        limites.push(y);
+    }
+}
+limites.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+let mut limites_unicos: Vec<f32> = Vec::new();
+for y in limites {
+    if limites_unicos
+        .last()
+        .map(|p| (y - *p).abs() > 1.0)
+        .unwrap_or(true)
+    {
+        limites_unicos.push(y);
+    }
+}
+
+// Columna de un segmento por su inicio: las columnas ocupan
+// intervalos partidos por el punto medio entre dos inicios
+// consecutivos. Se asigna el SEGMENTO entero (palabras contiguas)
+// por su inicio, no cada fragmento por su centro: el texto de una
+// columna ancha cruza el punto medio (p. ej. "Anli Karyme" dentro
+// de "Carballido Ordoñez Anli Karyme", que empieza a 114.1) y
+// asignar por fragmento lo mandaba a la columna siguiente. El
+// inicio de un segmento siempre cae dentro de su columna (el borde
+// real está a la derecha del punto medio), y un encabezado centrado
+// también empieza a la derecha del punto medio de su columna.
+// Se define antes de partir las bandas en filas (v0.13): el
+// partido de filas por columnas la necesita.
+let mut limites_col: Vec<f32> = (0..usadas.len().saturating_sub(1))
+    .map(|k| (usadas[k] + usadas[k + 1]) / 2.0)
+    .collect();
+// (v0.45, R2b) Límite junto a una columna exterior VACÍA: el
+// punto medio entre centros corta por la mitad el encabezado
+// centrado de la primera columna con texto («NÚMERO» empieza en
+// 112,9 y el límite caía en ~113, así que el encabezado se
+// asignaba a la columna vacía, el ancla dejaba de disparar y toda
+// la banda salía como una sola fila: la tabla de la p. 1 del
+// padrón se degradaba a párrafos). Junto a una columna vacía el
+// límite va entre su regla y el primer texto real (a la izquierda)
+// o el último texto real (a la derecha), no entre centros:
+// `inicios`/`fines` son de los racimos con texto, sin la vacía.
+if vacia_izq && !limites_col.is_empty() && !inicios.is_empty() {
+    limites_col[0] = (usadas[0] + inicios[0]) / 2.0;
+}
+if vacia_der && !limites_col.is_empty() && !fines.is_empty() {
+    let n = limites_col.len();
+    limites_col[n - 1] =
+        (fines[fines.len() - 1] + *usadas.last().unwrap_or(&0.0)) / 2.0;
+}
+// (v0.92, R143) Con rejilla dibujada, el límite entre columnas
+// es el borde vertical dibujado, no el punto medio entre
+// inicios: un encabezado centrado empieza a la derecha del
+// punto medio de su columna y caía en la siguiente.
+if let Some(cand) = &bordes_rejilla {
+    limites_col = cand[1..cand.len() - 1].to_vec();
+}
+// (v0.45, R2b) Columna ancla del partido de filas: la primera
+// columna CON texto, no la 0: con una columna exterior vacía (la A
+// del padrón) ningún segmento cae en la 0 y el ancla nunca
+// disparaba: toda la banda salía como una sola fila y la tabla se
+// degradaba a párrafos. Sin columna vacía el ancla sigue siendo
+// la 0, como antes.
+let col_ancla = region
+    .iter()
+    .flat_map(|l| segmentos_de_linea(l, config.hueco_segmento_min_pt))
+    .map(|(x, _)| columna_de_inicio_tabla(&limites_col, x))
+    .min()
+    .unwrap_or(0);
+
+let mut filas_lineas: Vec<Vec<&Linea>> = Vec::new();
+// Rango vertical (y0, y1) de cada fila de `filas_lineas` (paralelo):
+// en el camino con bordes, la banda entre dos límites; sin bordes,
+// la banda de sus líneas. Sirve para asignar el sombreado de la
+// celda desde los rellenos del PDF.
+let mut rangos_fila: Vec<(f32, f32)> = Vec::new();
+if limites_unicos.len() >= 2 {
+    let nb = limites_unicos.len() - 1;
+    let mut por_banda: Vec<Vec<&Linea>> = vec![Vec::new(); nb];
+    for linea in region {
+        let mut banda = 0usize;
+        for (k, lim) in limites_unicos.iter().enumerate() {
+            if *lim <= linea.y + 0.5 {
+                banda = k;
+            }
+        }
+        if banda >= nb {
+            banda = nb - 1;
+        }
+        por_banda[banda].push(linea);
+    }
+    // Dentro de cada banda, la línea base principal es la de la
+    // sub-línea con más segmentos. Una sub-línea 0.3-1.5 pt POR ENCIMA
+    // de esa base es la continuación de una celda fusionada de la fila
+    // anterior (su texto está centrado entre dos filas).
+    for (_k, banda) in por_banda.into_iter().enumerate() {
+        if banda.is_empty() {
+            continue;
+        }
+        let max_segs = banda
+            .iter()
+            .map(|l| segmentos_de_linea(l, config.hueco_segmento_min_pt).len())
+            .max()
+            .unwrap_or(0);
+        let base = banda
+            .iter()
+            .filter(|l| segmentos_de_linea(l, config.hueco_segmento_min_pt).len() == max_segs)
+            .map(|l| l.y)
+            .fold(f32::INFINITY, f32::min);
+        let mut arriba: Vec<&Linea> = Vec::new();
+        let mut aqui: Vec<&Linea> = Vec::new();
+        for l in banda {
+            if l.y < base - 0.3 && l.y >= base - 1.5 {
+                arriba.push(l);
+            } else {
+                aqui.push(l);
+            }
+        }
+        if !arriba.is_empty() {
+            if let Some(ult) = filas_lineas.last_mut() {
+                ult.extend(arriba);
+            } else {
+                aqui.splice(0..0, arriba);
+            }
+        }
+        if !aqui.is_empty() {
+            // v0.13: una banda puede tener varias filas lógicas.
+            // Las tablas booktabs de LaTeX solo tienen 3 reglas
+            // (arriba, medio, abajo) para 6 filas: antes toda la
+            // banda de datos salía como UNA fila (la Tabla 1 del
+            // arXiv 2501.05722v1: 2 filas en vez de 6). Se parten
+            // las líneas de la banda en filas por columnas. Una
+            // línea abre fila nueva si choca con la fila actual,
+            // no es continuación estricta (texto envuelto: sus
+            // columnas son subconjunto estricto de la fila) y trae
+            // un segmento en la columna ancla cuando la fila actual
+            // ya tiene uno: la columna ancla es la primera con
+            // texto (la hora en el programa del simposio, el número
+            // en las tablas del arXiv). Sin el ancla, el título de una
+            // conferencia ("“Dos momentos...") que empieza POR
+            // ENCIMA de su hora ("09:45") se partía en su propia
+            // fila; y con un umbral de hueco se partían las celdas
+            // envueltas (la línea envuelta y la fila siguiente
+            // miden lo mismo, 19.8 pt a 8.5 pt). Dos líneas
+            // complementarias (sin columnas en común, como las dos
+            // del encabezado) son la misma fila.
+            let mut inicio_fila = 0usize;
+            let mut cols_fila: HashSet<usize> = HashSet::new();
+            for (idx, linea) in aqui.iter().enumerate() {
+                let cols: HashSet<usize> = segmentos_de_linea(linea, config.hueco_segmento_min_pt)
+                    .into_iter()
+                    .map(|(x, _)| columna_de_inicio_tabla(&limites_col, x))
+                    .collect();
+                let choca = !cols.is_disjoint(&cols_fila);
+                let subconjunto_estricto = !cols.is_empty()
+                    && cols.is_subset(&cols_fila)
+                    && cols.len() < cols_fila.len();
+                // (v0.47, WD) La fila actual tiene que llevar
+                // ya un segmento fuera de la columna ancla para
+                // que la línea siguiente abra fila nueva: si la
+                // fila solo lleva la columna ancla, la línea es
+                // la continuación envuelta de esa celda, no otra
+                // fila (la boleta: «PROMEDIO» y «FINAL» son dos
+                // renglones de la misma celda envuelta, a 5,4 pt,
+                // y salían como dos filas). Una fila nueva real
+                // llega con la fila anterior ya completa en sus
+                // demás columnas; el caso de dos filas seguidas
+                // con solo la columna ancla en una banda sin
+                // reglas no se da en tablas con bordes, que es
+                // donde vive este partido.
+                let fila_con_otras_columnas =
+                    cols_fila.iter().any(|c| *c != col_ancla);
+                let nueva_fila = idx > inicio_fila
+                    && choca
+                    && !subconjunto_estricto
+                    && cols.contains(&col_ancla)
+                    && cols_fila.contains(&col_ancla)
+                    && fila_con_otras_columnas;
+                if nueva_fila {
+                    // (v0.43, padrón) El rango de la fila es el de
+                    // SUS líneas (±6 pt, como en el camino sin
+                    // bordes), no el de toda la banda: una banda
+                    // con varias filas lógicas (p. ej. la tabla
+                    // del padrón: solo 2 reglas horizontales, la
+                    // banda del encabezado, para 38 filas) daba a
+                    // todas las filas el rango de la banda y el
+                    // sombreado se medía contra el relleno del
+                    // encabezado: todas las celdas de datos salían
+                    // grises aunque en el PDF son blancas.
+                    rangos_fila.push(rango_de_fila(&aqui[inicio_fila..idx]));
+                    filas_lineas.push(aqui[inicio_fila..idx].to_vec());
+                    inicio_fila = idx;
+                    cols_fila.clear();
+                }
+                cols_fila.extend(cols);
+            }
+            rangos_fila.push(rango_de_fila(&aqui[inicio_fila..]));
+            filas_lineas.push(aqui[inicio_fila..].to_vec());
+        }
+    }
+} else {
+    // Umbral de corte de fila por estadísticas: el hueco típico de la
+    // región (su mediana) es el paso entre renglones de la tabla; un
+    // hueco mayor es otra fila. El umbral fijo de 1.6×tam mediano
+    // colapsaba las tablas densas (paso 14.25 pt con fuente de 11 pt).
+    let mut huecos: Vec<f32> = region
+        .windows(2)
+        .map(|w| w[1].y - w[0].y)
+        .collect();
+    huecos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mediana_hueco = huecos.get(huecos.len() / 2).copied().unwrap_or(0.0);
+    let mut tamanos: Vec<f32> = region.iter().map(|l| l.tamano).collect();
+    tamanos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let tam_mediano = tamanos[tamanos.len() / 2].max(6.0);
+    let umbral_fila = (1.08 * tam_mediano).max(0.70 * mediana_hueco).max(4.0);
+    let mut actual: Vec<&Linea> = Vec::new();
+    for linea in region {
+        if let Some(prev) = actual.last() {
+            if linea.y - prev.y > umbral_fila {
+                let y0 = actual.first().map(|l| l.y).unwrap_or(0.0) - 6.0;
+                let y1 = actual
+                    .last()
+                    .map(|l| l.y + l.tamano)
+                    .unwrap_or(0.0)
+                    + 6.0;
+                rangos_fila.push((y0, y1));
+                filas_lineas.push(std::mem::take(&mut actual));
+            }
+        }
+        actual.push(linea);
+    }
+    if !actual.is_empty() {
+        let y0 = actual.first().map(|l| l.y).unwrap_or(0.0) - 6.0;
+        let y1 = actual.last().map(|l| l.y + l.tamano).unwrap_or(0.0) + 6.0;
+        rangos_fila.push((y0, y1));
+        filas_lineas.push(actual);
+    }
+}
+if filas_lineas.is_empty() {
+    depurar_region("ninguna:filas-lineas-vacias", region);
+    return None;
+}
+
+// La primera fila es el encabezado si su primera línea tiene 2+ segmentos.
+let primera_linea = filas_lineas[0][0];
+let segs_primera = segmentos_de_linea(primera_linea, config.hueco_segmento_min_pt);
+let tiene_encabezado = segs_primera.len() >= 2;
+let resto_filas: &[Vec<&Linea>] = if tiene_encabezado {
+    &filas_lineas[1..]
+} else {
+    &filas_lineas
+};
+depurar_region(
+    &format!(
+        "filas: n_filas_lineas={} tiene_encabezado={} segs_primera={} n_resto={} limites={}",
+        filas_lineas.len(),
+        tiene_encabezado,
+        segs_primera.len(),
+        resto_filas.len(),
+        limites_unicos.len()
+    ),
+    region,
+);
+if resto_filas.is_empty() && !tiene_encabezado {
+    depurar_region("ninguna:resto-vacio-sin-encabezado", region);
+    return None;
+}
+
+// Columna de un segmento por su inicio (definida arriba, antes de
+// partir las bandas en filas).
+
+// Construye celdas: por cada fila y columna, las líneas de esa columna.
+// Además mide el interlineado real del PDF: el hueco entre dos líneas
+// seguidas de una misma celda (6-30 pt) es el interlineado del
+// documento; se registra con el tamaño de fuente para la mediana.
+let mut construir_fila = |lineas_fila: &[&Linea]| -> Vec<Celda> {
+    let mut celdas: Vec<Celda> = vec![Celda::vacia(); usadas.len()];
+    let mut ultima_y: Vec<Option<f32>> = vec![None; usadas.len()];
+    for linea in lineas_fila {
+        // Fragmentos de la línea repartidos por columna: el segmento
+        // entero va a la columna de su inicio (ver columna_de_inicio).
+        let mut por_col: Vec<Vec<Fragmento>> = vec![Vec::new(); usadas.len()];
+        for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+            let col = columna_de_inicio_tabla(&limites_col, x_ini);
+            por_col[col].extend(frags);
+        }
+        for (ci, frags) in por_col.iter().enumerate() {
+            if frags.is_empty() {
+                continue;
+            }
+            if let Some(y0) = ultima_y[ci] {
+                let hueco = linea.y - y0;
+                if (6.0..=30.0).contains(&hueco) && linea.tamano >= 6.0 {
+                    muestras_interlineado.push((hueco, linea.tamano));
+                }
+            }
+            ultima_y[ci] = Some(linea.y);
+            let fin_x = frags
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max);
+            celdas[ci].fin_x = celdas[ci].fin_x.max(fin_x);
+            let sub = Linea {
+                fragmentos: frags.clone(),
+                x: frags[0].x,
+                y: linea.y,
+                tamano: linea.tamano,
+                capitular: None,
+            };
+            let x0_linea = frags
+                .iter()
+                .map(|f| f.x)
+                .fold(f32::INFINITY, f32::min);
+            celdas[ci].lineas.push(sub.corridas(config));
+            celdas[ci].lineas_x.push((x0_linea, fin_x));
+            celdas[ci].lineas_y.push(linea.y);
+        }
+    }
+    celdas
+};
+
+let encabezado = if tiene_encabezado {
+    Some(construir_fila(&filas_lineas[0]))
+} else {
+    None
+};
+let encabezado_y = if tiene_encabezado {
+    Some(filas_lineas[0][0].y)
+} else {
+    None
+};
+let mut filas: Vec<Vec<Celda>> = Vec::new();
+let mut filas_y: Vec<f32> = Vec::new();
+for lineas_fila in resto_filas {
+    if lineas_fila.is_empty() {
+        continue;
+    }
+    filas_y.push(lineas_fila[0].y);
+    filas.push(construir_fila(lineas_fila));
+}
+if filas.is_empty() {
+    depurar_region("ninguna:filas-vacias", region);
+    return None;
+}
+    Some(FilasRegion {
+        limites_unicos,
+        limites_col,
+        encabezado,
+        encabezado_y,
+        filas,
+        filas_y,
+        filas_lineas,
+        rangos_fila,
+        tiene_encabezado,
+    })
+}
+
+/// (v0.97, R152) Rechazo por texto duplicado en dos columnas y celdas
+/// combinadas horizontales (gridSpan) y verticales (vMerge). Extraído
+/// verbatim de `region_a_tabla`; None = texto corrido duplicado,
+/// región rechazada. Devuelve la extensión del texto por columna.
+#[allow(clippy::too_many_arguments)]
+fn combinadas_region(
+    region: &[Linea],
+    reglas: &[crate::pdf_entrada::ReglaHorizontal],
+    reglas_v: &[crate::pdf_entrada::ReglaVertical],
+    config: &Config,
+    usadas: &[f32],
+    limites_col: &[f32],
+    xs_borde_unicos: &[f32],
+    bordes_rejilla: &Option<Vec<f32>>,
+    encabezado: &mut Option<Vec<Celda>>,
+    encabezado_y: Option<f32>,
+    filas: &mut Vec<Vec<Celda>>,
+    filas_y: &[f32],
+) -> Option<(Vec<f32>, Vec<f32>)> {
+// v0.13: una "tabla" cuyas filas repiten el mismo texto largo en
+// dos celdas es texto corrido a dos columnas, no una tabla. El
+// artículo 2501.05722v1, sección 2.3, salía como tabla 11×2 con el
+// párrafo duplicado en ambas columnas (el Word traía 85 palabras
+// de más). Se degrada a párrafos, donde el texto sale una sola vez.
+// El umbral (>25 caracteres) evita falsos positivos: en una tabla
+// real las celdas de una fila dicen cosas distintas; los valores
+// cortos repetidos ("Sí", "0") son normales y no cuentan.
+{
+    let texto_celda = |celdas: &[Celda]| -> Vec<String> {
+        celdas
+            .iter()
+            .map(|c| {
+                c.lineas
+                    .iter()
+                    .flatten()
+                    .map(|corrida| corrida.texto.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    };
+    let fila_duplicada = |textos: &[String]| -> bool {
+        let largos: Vec<&str> = textos
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| t.chars().count() > 25)
+            .collect();
+        for i in 0..largos.len() {
+            for j in i + 1..largos.len() {
+                if largos[i] == largos[j] {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let mut filas_totales = 0usize;
+    let mut filas_duplicadas = 0usize;
+    if let Some(enc) = &encabezado {
+        filas_totales += 1;
+        if fila_duplicada(&texto_celda(enc)) {
+            filas_duplicadas += 1;
+        }
+    }
+    for fila in filas.iter() {
+        filas_totales += 1;
+        if fila_duplicada(&texto_celda(fila)) {
+            filas_duplicadas += 1;
+        }
+    }
+    if filas_totales >= 2 && filas_duplicadas * 2 > filas_totales {
+        depurar_region(
+            &format!(
+                "ninguna:filas-duplicadas totales={} duplicadas={}",
+                filas_totales, filas_duplicadas
+            ),
+            region,
+        );
+        return None;
+    }
+}
+
+// Extensión del texto por columna (para anchos y para gridSpan):
+// el segmento entero va a la columna de su inicio.
+let mut min_inicio: Vec<f32> = vec![f32::MAX; usadas.len()];
+let mut max_fin: Vec<f32> = vec![0.0; usadas.len()];
+for linea in region {
+    for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
+        let col = columna_de_inicio_tabla(&limites_col, x_ini);
+        for frag in &frags {
+            min_inicio[col] = min_inicio[col].min(frag.x);
+            max_fin[col] = max_fin[col].max(frag.x + frag.ancho);
+        }
+    }
+}
+
+// Celdas combinadas horizontales (gridSpan): una celda cuyo texto se
+// extiende sobre la columna siguiente, que está vacía en esa fila, o
+// entre cuyas columnas no hay borde vertical dibujado que cubra la
+// fila (el texto corto de una celda fusionada no llega a delatarla).
+// Las posiciones x de los bordes verticales dibujados
+// (`xs_borde_unicos`) se calcularon arriba, antes de partir las
+// filas, porque R2b las necesita para la columna exterior vacía.
+// ¿Hay borde vertical dibujado entre las columnas a y b (originales)
+// que cubra la línea base y? None = no se puede saber (tabla sin
+// bordes dibujados); Some(true/false) = hay/no hay borde.
+// (v0.45, R2c) El borde se busca a partir del fin del texto DE
+// ESTA FILA (`fin_fila`), no del máximo de toda la tabla: con el
+// máximo global el rango [max_fin[a]−4, min_inicio[b]+4] salía
+// vacío ([489, 400] en el padrón, porque el nombre más largo
+// termina en 493 y la columna fantasma empieza en 396) y
+// `por_borde` no disparaba nunca, así que el nombre corto no
+// abarcaba la columna vecina vacía aunque no hubiera ningún borde
+// dibujado entre ambas.
+let hay_borde_entre = |_a: usize, b: usize, y: f32, fin_fila: f32| -> Option<bool> {
+    if xs_borde_unicos.is_empty() {
+        return None;
+    }
+    let lo = fin_fila - 4.0;
+    let hi = min_inicio[b] + 4.0;
+    let bx = xs_borde_unicos
+        .iter()
+        .find(|x| **x >= lo && **x <= hi)?;
+    Some(
+        reglas_v
+            .iter()
+            .any(|r| (r.x - bx).abs() <= 3.0 && r.y0 <= y + 2.0 && r.y1 >= y - 2.0),
+    )
+};
+let mut filas_con_y: Vec<(&mut Vec<Celda>, f32)> = Vec::new();
+for (fila, y) in filas.iter_mut().zip(filas_y.iter()) {
+    filas_con_y.push((fila, *y));
+}
+if let (Some(enc), Some(y)) = (encabezado.as_mut(), encabezado_y) {
+    filas_con_y.push((enc, y));
+}
+// (v0.92, R143) Sin vertical dibujada en la banda de la fila
+// entre dos columnas de la rejilla, son la misma celda: el
+// gridSpan se deriva de los bordes reales, no de la extensión
+// del texto. Vale en los dos sentidos: el texto centrado en su
+// celda combinada puede caer en la columna de la derecha (con
+// la vacía a su izquierda) o en la de la izquierda (vacía a su
+// derecha); antes solo se fusionaba hacia la derecha y solo si
+// el texto se extendía, así que el encabezado centrado perdía
+// el span y aparecían columnas fantasma.
+let sin_vertical_en_banda = |col_derecha: usize, y: f32| -> bool {
+    match &bordes_rejilla {
+        Some(cand) if col_derecha >= 1 && col_derecha < cand.len() => {
+            let bx = cand[col_derecha];
+            !reglas_v
+                .iter()
+                .any(|r| (r.x - bx).abs() <= 3.0 && r.y0 <= y + 2.0 && r.y1 >= y - 2.0)
+        }
+        _ => false,
+    }
+};
+for (fila, y_fila) in filas_con_y {
+    // Columna original de cada celda (la fila se acorta al fusionar).
+    let mut orig: Vec<usize> = (0..fila.len()).collect();
+    let mut i = 0;
+    while i + 1 < fila.len() {
+        let col_siguiente = orig[i + 1];
+        let por_extension = fila[i].tiene_texto()
+            && !fila[i + 1].tiene_texto()
+            && fila[i].fin_x > usadas[col_siguiente] + 4.0;
+        let por_borde = fila[i].tiene_texto()
+            && !fila[i + 1].tiene_texto()
+            && (matches!(
+                hay_borde_entre(orig[i], col_siguiente, y_fila, fila[i].fin_x),
+                Some(false)
+            ) || sin_vertical_en_banda(col_siguiente, y_fila));
+        if por_extension || por_borde {
+            fila[i].grid_span += fila[i + 1].grid_span;
+            fila.remove(i + 1);
+            orig.remove(i + 1);
+            // No se avanza i: la celda puede abarcar más columnas.
+        } else if !fila[i].tiene_texto()
+            && fila[i + 1].tiene_texto()
+            && sin_vertical_en_banda(col_siguiente, y_fila)
+        {
+            // La vacía de la izquierda y el texto de la derecha
+            // son la misma celda combinada: el texto pasa a la
+            // celda que empieza en la columna de la izquierda.
+            let derecha = fila.remove(i + 1);
+            orig.remove(i + 1);
+            fila[i].grid_span += derecha.grid_span;
+            fila[i].lineas = derecha.lineas;
+            fila[i].lineas_x = derecha.lineas_x;
+            fila[i].lineas_y = derecha.lineas_y;
+            fila[i].fin_x = derecha.fin_x;
+            // Puede abarcar también hacia la izquierda o la
+            // derecha: se reexamina desde la celda anterior.
+            i = i.saturating_sub(1);
+        } else {
+            i += 1;
+        }
+    }
+}
+// Celdas combinadas verticales (vMerge): una fila cuya celda está vacía
+// pero la de arriba tiene texto y la fila tiene contenido en otras
+// columnas (la celda de arriba abarca ambas filas).
+// (v0.92, R142) Qué pasa: «Total» de UNA línea sobre dos filas
+// salía sin vMerge, con la celda de abajo vacía y suelta; por
+// qué: la fusión exigía celda superior de 2+ líneas. La señal
+// real es la ausencia de regla horizontal dibujada sobre esa
+// columna entre las dos filas, cuando la regla SÍ cubre las
+// demás columnas (regla parcial): sin esa evidencia, una celda
+// vacía bajo un texto de una línea en una tabla sin rejilla es
+// solo una celda vacía y no se fusiona. La celda de 2+ líneas
+// conserva el camino de siempre. Las celdas se emparejan por su
+// columna real (inicio según gridSpan), no por su posición en
+// la fila: con un span en la fila de arriba, la posición ya no
+// es la columna.
+for r in 1..filas.len() {
+    if !filas[r].iter().any(|cel| cel.tiene_texto()) {
+        continue;
+    }
+    // (columna de inicio, índice de celda) de cada fila.
+    let inicios_de = |fila: &[Celda]| -> Vec<(usize, usize)> {
+        let mut col = 0usize;
+        let mut v = Vec::new();
+        for (idx, celda) in fila.iter().enumerate() {
+            v.push((col, idx));
+            col += celda.grid_span.max(1) as usize;
+        }
+        v
+    };
+    let arriba_idx = inicios_de(&filas[r - 1]);
+    let abajo_idx = inicios_de(&filas[r]);
+    for (col, c) in abajo_idx {
+        if filas[r][c].tiene_texto() {
+            continue;
+        }
+        let Some(&(_, ca)) = arriba_idx.iter().find(|(co, _)| *co == col) else {
+            continue;
+        };
+        if filas[r - 1][ca].grid_span != filas[r][c].grid_span {
+            continue;
+        }
+        // (v0.47, WD) La fusión vertical solo procede si la celda
+        // de arriba no está cerrada por abajo: si hay una regla
+        // horizontal dibujada entre las dos filas que cubra el
+        // vano de la celda, la celda de arriba termina ahí y la
+        // de abajo es otra celda vacía, no su continuación. Sin
+        // esta guarda, una celda de encabezado de 2 líneas (el
+        // nombre envuelto de un campo) se fusionaba hacia abajo
+        // por todas las filas de datos y su sombreado teñía toda
+        // la columna (la boleta: «SABERES Y PENSAMIENTO
+        // CIENTÍFICO» teñía de amarillo la columna entera; entre
+        // el encabezado y la fila 1er hay una regla dibujada que
+        // cierra la celda). Si la tabla no trae reglas dibujadas,
+        // la guarda no se aplica y la fusión sigue como antes.
+        let y_arriba = filas[r - 1][ca]
+            .lineas_y
+            .last()
+            .copied()
+            .unwrap_or(filas_y[r - 1]);
+        let (mut xmin, mut xmax) = (f32::INFINITY, 0.0f32);
+        for (x0, x1) in &filas[r - 1][ca].lineas_x {
+            xmin = xmin.min(*x0);
+            xmax = xmax.max(*x1);
+        }
+        // Vano de la columna según la rejilla dibujada, si la
+        // hay: la regla parcial se mide contra la columna, no
+        // contra el texto (un texto corto centrado deja hueco
+        // por el que la regla de la vecina parecería cerrarla).
+        let (vx0, vx1) = match &bordes_rejilla {
+            Some(cand) if col + 1 < cand.len() => {
+                let fin_col = col + filas[r][c].grid_span.max(1) as usize;
+                (cand[col], cand[fin_col.min(cand.len() - 1)])
+            }
+            _ if xmin.is_finite() => (xmin - 4.0, xmax + 4.0),
+            _ => (f32::INFINITY, 0.0),
+        };
+        let cerrada_por_abajo = vx0.is_finite()
+            && reglas.iter().any(|rg| {
+                rg.y > y_arriba
+                    && rg.y < filas_y[r]
+                    && rg.x1 >= vx0 + 4.0
+                    && rg.x0 <= vx1 - 4.0
+                    && rg.x1.min(vx1) - rg.x0.max(vx0) >= 0.5 * (vx1 - vx0).max(1.0)
+            });
+        if cerrada_por_abajo {
+            continue;
+        }
+        // (v0.92, R142) Evidencia para la celda de una línea: una
+        // regla horizontal entre las filas que cubre otra parte
+        // de la tabla pero no esta columna (regla parcial).
+        let regla_parcial = reglas.iter().any(|rg| {
+            rg.y > y_arriba
+                && rg.y < filas_y[r]
+                && (rg.x0 < vx0 - 4.0 || rg.x1 > vx1 + 4.0)
+                && rg.x1 - rg.x0 >= 40.0
+        });
+        match filas[r - 1][ca].v_merge {
+            VMerge::Continuacion => {
+                filas[r][c].v_merge = VMerge::Continuacion;
+            }
+            _ if filas[r - 1][ca].tiene_texto()
+                && (filas[r - 1][ca].lineas.len() >= 2 || regla_parcial) =>
+            {
+                filas[r - 1][ca].v_merge = VMerge::Inicio;
+                filas[r][c].v_merge = VMerge::Continuacion;
+            }
+            _ => {}
+        }
+    }
+}
+    Some((min_inicio, max_fin))
+}
+
+/// (v0.97, R152) Anchos de columna desde los bordes dibujados,
+/// sombreado y centrado de cada celda y alineación por columna.
+/// Extraído verbatim de `region_a_tabla`; devuelve (bordes, anchos).
+#[allow(clippy::too_many_arguments)]
+fn anchos_sombreado_alineacion_region(
+    reglas_v: &[crate::pdf_entrada::ReglaVertical],
+    rellenos: &[crate::pdf_entrada::Relleno],
+    degradados: &[crate::pdf_entrada::Degradado],
+    ancho_pagina: f32,
+    config: &Config,
+    usadas: &[f32],
+    x1_tabla: f32,
+    y_primera: f32,
+    y_ultima: f32,
+    bordes_rejilla: &Option<Vec<f32>>,
+    xs_borde_unicos: &[f32],
+    min_inicio: &[f32],
+    max_fin: &[f32],
+    encabezado: &mut Option<Vec<Celda>>,
+    filas: &mut Vec<Vec<Celda>>,
+    tiene_encabezado: bool,
+    rangos_fila: &[(f32, f32)],
+) -> (Vec<f32>, Vec<f32>) {
+// Anchos de columna: el borde entre dos columnas es la línea
+// vertical dibujada más cercana al hueco entre sus textos; el
+// borde exterior es la línea más exterior de la cadena (R2b, ver
+// arriba), no la más cercana al primer racimo. Si no hay línea
+// dibujada en ese hueco, el punto medio entre el final del texto
+// izquierdo y el inicio del derecho (con topes para no invadir la
+// columna siguiente). Así la columna queda tan ancha como sus
+// celdas reales: la línea de fondo de la página no cuenta (queda
+// fuera del texto por más de 80 pt).
+let mut bordes: Vec<f32> = Vec::new();
+match cadena_exterior_tabla(reglas_v, y_primera, y_ultima, usadas[0], true) {
+    Some(x) => bordes.push(x),
+    None => bordes.push((usadas[0] - 6.0).max(0.0)),
+}
+for i in 0..usadas.len() - 1 {
+    let medio = (max_fin[i] + min_inicio[i + 1]) / 2.0;
+    let cerca = xs_borde_unicos
+        .iter()
+        .filter(|x| **x >= max_fin[i] - 4.0 && **x <= min_inicio[i + 1] + 4.0)
+        .min_by(|a, b| {
+            (*a - medio)
+                .abs()
+                .partial_cmp(&(*b - medio).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .copied();
+    match cerca {
+        Some(x) => bordes.push(x),
+        None => {
+            let mut borde = medio;
+            let tope = min_inicio[i + 1] - 4.0;
+            if borde > tope {
+                borde = tope;
+            }
+            let minimo = usadas[i] + 12.0;
+            if borde < minimo {
+                borde = minimo;
+            }
+            bordes.push(borde);
+        }
+    }
+}
+match cadena_exterior_tabla(reglas_v, y_primera, y_ultima, x1_tabla, false) {
+    Some(x) => bordes.push(x),
+    _ => {
+        let mut derecha = max_fin[usadas.len() - 1] + 6.0;
+        let tope_derecho = ancho_pagina - 36.0;
+        if derecha > tope_derecho {
+            derecha = tope_derecho;
+        }
+        bordes.push(derecha);
+    }
+}
+
+// (v0.92, R143) Con rejilla dibujada, los bordes de columna
+// son los de la rejilla (el punto medio entre textos corría el
+// borde de la celda combinada: su texto centrado termina dentro
+// de la columna siguiente y el medio caía dentro de ella). Los
+// exteriores solo se ensanchan si la cadena de R2b encuentra un
+// borde claramente más fuera (columna exterior vacía cuya
+// vertical no cubría la mitad de la región).
+if let Some(cand) = &bordes_rejilla {
+    if cand.len() == bordes.len() {
+        let izq = bordes[0].min(cand[0]);
+        let der = bordes[bordes.len() - 1].max(*cand.last().unwrap());
+        bordes = cand.clone();
+        if izq < cand[0] - 12.0 {
+            bordes[0] = izq;
+        }
+        let n = bordes.len();
+        if der > cand[n - 1] + 12.0 {
+            bordes[n - 1] = der;
+        }
+    }
+}
+
+// (v0.47, WB-1) Columnas de pie: una columna cuya primera
+// celda con texto empieza por un pie de figura/tabla («Figura
+// 23.5. ...») es la columna del pie, no una columna de datos:
+// el pie fue absorbido por la región de la tabla y sus celdas
+// nunca llevan sombreado de celda. Su fondo ya lo da, una sola
+// vez, la forma anclada a su párrafo recortada a su tramo
+// medido (WA-1); el w:shd de la celda pinta TODA la celda (más
+// ancha y más alta que el pie: en la tabla estelar del Cosmos
+// la banda se extendía ~60 pt más allá del texto del pie y
+// ~47 pt por debajo, hasta el borde derecho). La primera celda
+// con texto de cada columna decide; se mira antes de asignar.
+let mut columnas_pie: Vec<bool> = vec![false; usadas.len()];
+{
+    let mut vista: Vec<bool> = vec![false; usadas.len()];
+    let mut revisar = |celdas: &[Celda]| {
+        let mut col = 0usize;
+        for celda in celdas {
+            let span = celda.grid_span.max(1) as usize;
+            if col < vista.len() && !vista[col] && celda.tiene_texto() {
+                vista[col] = true;
+                let primera: String = celda
+                    .lineas
+                    .iter()
+                    .map(|l| {
+                        l.iter()
+                            .map(|c| c.texto.as_str())
+                            .collect::<String>()
+                    })
+                    .find(|t| !t.trim().is_empty())
+                    .unwrap_or_default();
+                if es_inicio_pie(&primera) {
+                    for k in col..(col + span).min(columnas_pie.len()) {
+                        columnas_pie[k] = true;
+                    }
+                }
+            }
+            col += span;
+        }
+    };
+    if let Some(enc) = encabezado.as_ref() {
+        revisar(enc);
+    }
+    for fila in filas.iter() {
+        revisar(fila);
+    }
+}
+
+// Sombreado y centrado de cada celda, desde los rellenos reales del
+// PDF y la posición del texto en su celda. Solo se sombrea si un
+// relleno cubre al menos la mitad de la celda; si el PDF no trae
+// rellenos, la tabla no lleva fondo (nunca se inventa). Un
+// degradado de fondo se aproxima con su color dominante.
+// Devuelve el relleno candidato de la celda (≥50% de cobertura),
+// lo lleve o no como sombreado: R2 lo usa para las celdas vacías.
+let asignar = |celda: &mut Celda, col: usize, rango: (f32, f32)| -> Option<String> {
+    let span = celda.grid_span.max(1) as usize;
+    let cx0 = bordes.get(col).copied().unwrap_or(0.0);
+    let cx1 = bordes
+        .get(col + span)
+        .copied()
+        .unwrap_or(*bordes.last().unwrap_or(&0.0));
+    // Primero se unen las líneas envueltas de la celda, para que el
+    // centrado y el sombreado se midan sobre los párrafos reales.
+    unir_lineas_envueltas(celda, cx1 - cx0);
+    // (v0.43, padrón) El solape se mide contra la EXTENSIÓN DEL
+    // TEXTO de la celda (primera baseline − tamaño … última
+    // baseline + descendentes), no contra el rango acolchado de
+    // la fila (±6 pt): el acolchado diluía el ratio por debajo
+    // del 50% aunque el relleno cubriera todo el texto (el
+    // encabezado del padrón: relleno de 19,9 pt sobre un rango de
+    // 27,5 pt → 39% y se perdía su gris real). Sin líneas, el
+    // rango es la EXTENSIÓN DEL TEXTO DE LA FILA (la que pasa el
+    // llamador): una celda vacía comparte la banda de texto de
+    // sus hermanas, y contra el rango acolchado su ratio salía
+    // 0,39 y el candidato se perdía (R2).
+    let (y0, y1) = extension_texto_celda(celda).unwrap_or(rango);
+    let area = (cx1 - cx0).max(1.0) * (y1 - y0).max(1.0);
+    let mut mejor: Option<(f32, String)> = None;
+    for r in rellenos {
+        // (v0.42, punto 8) Como en el sombreado de párrafo: el
+        // fondo se mide con el rectángulo como se pintó, no con
+        // la caja recortada por el CropBox; si no, una celda
+        // cuyo texto vive por encima del borde visible perdía
+        // su fondo y su texto claro se oscurecía.
+        let (rx0, ry0, rx1, ry1) = rect_pintado_relleno(r);
+        let ix0 = rx0.max(cx0);
+        let ix1 = rx1.min(cx1);
+        let iy0 = ry0.max(y0);
+        let iy1 = ry1.min(y1);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            continue;
+        }
+        let solape = (ix1 - ix0) * (iy1 - iy0);
+        if mejor.as_ref().map(|(m, _)| solape > *m).unwrap_or(true) {
+            mejor = Some((solape, r.hex()));
+        }
+    }
+    // Devuelve el relleno candidato (≥50% de la celda) aunque la
+    // celda no lleve texto: el post-pase R2 lo usa para heredar el
+    // sombreado de la fila a la celda vacía.
+    // (v0.47, WB-1) Columna de pie: sin sombreado de celda ni
+    // candidato (para que R2 tampoco lo herede a las vecinas
+    // vacías): su fondo es la forma anclada al pie (WA-1).
+    // (v0.47, WB-3) La celda queda marcada como pie: el post-pase
+    // de texto claro no oscurece su texto (blanco sobre la forma).
+    let es_pie = col < columnas_pie.len() && columnas_pie[col];
+    celda.es_pie = es_pie;
+    let mut candidato: Option<String> = None;
+    if !es_pie {
+        if let Some((solape, hex)) = mejor {
+            if solape / area >= 0.5 {
+                candidato = Some(hex.clone());
+                // El relleno solo es fondo de la celda si la celda trae
+                // texto que se lea sobre él (v0.20): sin texto o con
+                // texto negro sobre azul, el rectángulo es el fondo de
+                // la figura de al lado, no de la celda.
+                let (hay_texto, color_texto) = texto_y_color(&celda.lineas);
+                if fondo_valido_para_texto(&hex, color_texto, hay_texto) {
+                    celda.sombreado = Some(hex);
+                }
+            }
+        }
+    }
+    // Sin relleno sólido, un degradado que cubra la celda se
+    // aproxima con su color dominante.
+    if !es_pie && celda.sombreado.is_none() {
+        if let Some(hex) = sombreado_de_area(cx0, y0, cx1, y1, degradados, config) {
+            if candidato.is_none() {
+                candidato = Some(hex.clone());
+            }
+            let (hay_texto, color_texto) = texto_y_color(&celda.lineas);
+            if fondo_valido_para_texto(&hex, color_texto, hay_texto) {
+                celda.sombreado = Some(hex);
+            }
+        }
+    }
+    // Centrado: todas las líneas con texto van centradas en la
+    // celda, es decir, con márgenes simétricos a izquierda y
+    // derecha (diferencia de 6 pt o menos) y sin empezar pegadas
+    // al borde izquierdo. La distancia al centro no basta: un
+    // nombre largo que llena su celda tiene el centro cerca del
+    // centro de la celda sin estar centrado.
+    let mut con_texto = 0usize;
+    let mut centradas = 0usize;
+    for (lx0, lx1) in &celda.lineas_x {
+        if *lx1 <= *lx0 {
+            continue;
+        }
+        con_texto += 1;
+        let margen_izq = lx0 - cx0;
+        let margen_der = cx1 - lx1;
+        if (margen_izq - margen_der).abs() <= 6.0 && margen_izq > 3.0 {
+            centradas += 1;
+        }
+    }
+    celda.centrado = con_texto > 0 && centradas == con_texto;
+    // (v0.49, W2) Celda de pie: su texto conserva su alineación
+    // y su sangría medidas en el PDF — nunca se centra (el
+    // centrado se mide contra la columna y la columna del pie es
+    // más estrecha que la forma de fondo que lo cubre: un texto
+    // casi simétrico en su columna sale centrado y, al escalar el
+    // escritor la tabla para que quepa en el área de texto, su
+    // primera letra empieza a la izquierda del borde de la forma
+    // y queda sobre blanco, invisible) y empieza donde empezaba
+    // respecto al borde izquierdo de su columna (la sangría
+    // medida: el inicio de la línea con texto más a la izquierda
+    // menos el borde izquierdo de la columna).
+    if es_pie {
+        celda.centrado = false;
+        let mut sangria = f32::MAX;
+        for (lx0, lx1) in &celda.lineas_x {
+            if *lx1 > *lx0 {
+                sangria = sangria.min(lx0 - cx0);
+            }
+        }
+        celda.sangria_izquierda_pt = if sangria == f32::MAX {
+            0.0
+        } else {
+            sangria.max(0.0)
+        };
+    }
+    candidato
+};
+if let Some(enc) = encabezado.as_mut() {
+    // (v0.45, R2) La celda vacía se mide contra la extensión del
+    // texto de su fila, no contra el rango acolchado (ver
+    // `extension_texto_fila`): sin esto el encabezado del padrón
+    // dejaba 740 huecos blancos en la columna vacía.
+    let rango = extension_texto_fila(enc).unwrap_or(rangos_fila[0]);
+    let mut col = 0usize;
+    let mut candidatos: Vec<Option<String>> = Vec::new();
+    for celda in enc.iter_mut() {
+        candidatos.push(asignar(celda, col, rango));
+        col += celda.grid_span.max(1) as usize;
+    }
+    heredar_sombreado_vacias(enc, &candidatos);
+}
+// (v0.45, WC) Encabezado con etiqueta centrada sobre varias
+// columnas: la etiqueta de una columna ancha va centrada sobre
+// la unión de su celda y las vecinas VACÍAS del encabezado (el
+// «NOMBRE» del padrón va centrado sobre la columna real, pero su
+// celda es la columna fantasma de 184 pt y en ella no centra;
+// su vecina izquierda del encabezado está vacía). Solo se prueba
+// la unión cuando la etiqueta NO centra en su propia celda (la
+// propia celda manda: «NÚMERO» ya centra y su vecina derecha
+// también está vacía, pero no debe descentrarse).
+if let Some(enc) = encabezado.as_mut() {
+    let mut cols: Vec<(f32, f32)> = Vec::new();
+    let mut col = 0usize;
+    for celda in enc.iter() {
+        let span = celda.grid_span.max(1) as usize;
+        let cx0 = bordes.get(col).copied().unwrap_or(0.0);
+        let cx1 = bordes
+            .get(col + span)
+            .copied()
+            .unwrap_or(*bordes.last().unwrap_or(&0.0));
+        cols.push((cx0, cx1));
+        col += span;
+    }
+    let tiene_texto: Vec<bool> = enc
+        .iter()
+        .map(|c| c.lineas_x.iter().any(|(lx0, lx1)| lx1 > lx0))
+        .collect();
+    for i in 0..enc.len() {
+        if enc[i].centrado || !tiene_texto[i] {
+            continue;
+        }
+        let mut ux0 = cols[i].0;
+        let mut ux1 = cols[i].1;
+        let mut j = i;
+        while j > 0 && !tiene_texto[j - 1] {
+            j -= 1;
+            ux0 = cols[j].0;
+        }
+        let mut k = i;
+        while k + 1 < enc.len() && !tiene_texto[k + 1] {
+            k += 1;
+            ux1 = cols[k].1;
+        }
+        if ux0 == cols[i].0 && ux1 == cols[i].1 {
+            continue; // sin vecinas vacías: ya se midió en su celda
+        }
+        let mut con = 0usize;
+        let mut centradas = 0usize;
+        for (lx0, lx1) in &enc[i].lineas_x {
+            if *lx1 <= *lx0 {
+                continue;
+            }
+            con += 1;
+            let margen_izq = lx0 - ux0;
+            let margen_der = ux1 - lx1;
+            if (margen_izq - margen_der).abs() <= 6.0 && margen_izq > 3.0 {
+                centradas += 1;
+            }
+        }
+        if con > 0 && centradas == con {
+            enc[i].centrado = true;
+        }
+    }
+}
+for (r, fila) in filas.iter_mut().enumerate() {
+    let idx_rango = if tiene_encabezado { r + 1 } else { r };
+    let rango_fila = rangos_fila.get(idx_rango).copied().unwrap_or((0.0, 0.0));
+    let rango = extension_texto_fila(fila).unwrap_or(rango_fila);
+    let mut col = 0usize;
+    let mut candidatos: Vec<Option<String>> = Vec::new();
+    for celda in fila.iter_mut() {
+        candidatos.push(asignar(celda, col, rango));
+        col += celda.grid_span.max(1) as usize;
+    }
+    heredar_sombreado_vacias(fila, &candidatos);
+}
+// Alineación por columna (v0.11): una columna de números alineados
+// a la derecha tiene el mismo borde derecho en todas sus filas
+// aunque los inicios varíen; una columna centrada, el mismo centro.
+// Se mide solo sobre las filas de datos: el encabezado tiene su
+// propia alineación (a menudo centrado o a la izquierda) y su borde
+// derecho no es el de la columna, así que contaminaría la medida.
+// Solo se consideran celdas de una columna: una celda fusionada no
+// dice nada de la alineación de su columna. Hacen falta al menos 2
+// líneas: una sola no establece alineación.
+let mut por_columna: Vec<Vec<(f32, f32)>> = vec![Vec::new(); usadas.len()];
+let mut recoger = |fila: &[Celda]| {
+    let mut col = 0usize;
+    for celda in fila {
+        if celda.grid_span <= 1 {
+            for (lx0, lx1) in &celda.lineas_x {
+                if *lx1 > *lx0 {
+                    por_columna[col].push((*lx0, *lx1));
+                }
+            }
+        }
+        col += celda.grid_span.max(1) as usize;
+    }
+};
+for fila in filas.iter() {
+    recoger(fila);
+}
+let mut alineacion_col: Vec<AlineacionCelda> =
+    vec![AlineacionCelda::Izquierda; usadas.len()];
+// (v0.45, WC) Columna definitivamente a la izquierda: todos los
+// inicios iguales (≤6 pt) pero los centros varían (>6 pt, los
+// anchos varían). Si inicios Y centros son iguales (todas las
+// líneas idénticas, p. ej. los números de 5 cifras de una sola
+// página), la medida es ambigua: no dice si la columna es de
+// izquierda o centrada, y el centrado por celda se conserva.
+let mut def_izq: Vec<bool> = vec![false; usadas.len()];
+for (ci, lineas) in por_columna.iter().enumerate() {
+    if lineas.len() < 2 {
+        continue;
+    }
+    let (mut min_ini, mut max_ini) = (f32::MAX, f32::MIN);
+    let (mut min_fin, mut max_fin) = (f32::MAX, f32::MIN);
+    let (mut min_cen, mut max_cen) = (f32::MAX, f32::MIN);
+    for (x0, x1) in lineas {
+        min_ini = min_ini.min(*x0);
+        max_ini = max_ini.max(*x0);
+        min_fin = min_fin.min(*x1);
+        max_fin = max_fin.max(*x1);
+        let c = (x0 + x1) / 2.0;
+        min_cen = min_cen.min(c);
+        max_cen = max_cen.max(c);
+    }
+    // Tolerancia 6 pt (la misma de la fusión por borde derecho):
+    // los anchos medidos varían unos puntos por los hombros de los
+    // glifos (p. ej. "1000" termina 5.8 pt antes que "150").
+    if max_fin - min_fin <= 6.0 && max_ini - min_ini > 6.0 {
+        alineacion_col[ci] = AlineacionCelda::Derecha;
+    } else if max_cen - min_cen <= 6.0 && max_ini - min_ini > 6.0 {
+        alineacion_col[ci] = AlineacionCelda::Centro;
+    }
+    if max_ini - min_ini <= 6.0 && max_cen - min_cen > 6.0 {
+        def_izq[ci] = true;
+    }
+}
+// La alineación por columna se escribe solo en las filas de datos:
+// el encabezado conserva su alineación propia (centrado o izquierda).
+// (v0.45, WC) Cuando la columna se midió como centrada o como
+// derecha, o definitivamente a la izquierda, la medida de la
+// columna manda sobre el centrado por celda: el centrado por
+// celda se mide contra la celda y una celda de nombre de una
+// columna (~172 pt) dentro de una columna de 184 pt sale
+// simétrica por casualidad y se centra, aunque la columna sea de
+// izquierda (el padrón: los nombres de una columna salían
+// centrados y los de span a la izquierda). Si la medida es
+// ambigua (todas las líneas idénticas) o la columna no se midió,
+// el centrado por celda se conserva (los números de 5 cifras de
+// una sola página son idénticos: no dicen si la columna centra).
+let escribir_alineacion = |fila: &mut [Celda]| {
+    let mut col = 0usize;
+    for celda in fila.iter_mut() {
+        if celda.grid_span <= 1 {
+            // (v0.49, W2) La celda de pie no toma la alineación
+            // de su columna: su texto se mide contra la forma de
+            // fondo que lo cubre, no contra la columna (ver
+            // `asignar`): queda a la izquierda, sin centrar.
+            if celda.es_pie {
+                celda.alineacion = AlineacionCelda::Izquierda;
+                celda.centrado = false;
+            } else {
+                celda.alineacion = alineacion_col[col];
+                if alineacion_col[col] == AlineacionCelda::Centro {
+                    celda.centrado = true;
+                } else if alineacion_col[col] == AlineacionCelda::Derecha || def_izq[col] {
+                    celda.centrado = false;
+                }
+            }
+        }
+        col += celda.grid_span.max(1) as usize;
+    }
+};
+for fila in filas.iter_mut() {
+    escribir_alineacion(fila);
+}
+
+let mut anchos: Vec<f32> = Vec::new();
+for w in bordes.windows(2) {
+    anchos.push((w[1] - w[0]).max(12.0));
+}
+    (bordes, anchos)
+}
+
+/// (v0.97, R152) Cierre de la tabla: rejilla real por orientación,
+/// bordes dominantes medidos, fila de título combinada, medidas por
+/// fila y bloque final. Extraído verbatim de `region_a_tabla`.
+#[allow(clippy::too_many_arguments)]
+fn cerrar_tabla_region(
+    region: &[Linea],
+    config: &Config,
+    reglas: &[crate::pdf_entrada::ReglaHorizontal],
+    reglas_v: &[crate::pdf_entrada::ReglaVertical],
+    titulo_candidato: Option<Linea>,
+    usadas: &[f32],
+    xs_borde_unicos: &[f32],
+    limites_unicos: &[f32],
+    y_primera: f32,
+    y_ultima: f32,
+    encabezado: Option<Vec<Celda>>,
+    filas: Vec<Vec<Celda>>,
+    filas_lineas: &[Vec<&Linea>],
+    bordes: &[f32],
+    anchos: Vec<f32>,
+) -> DestinoRegion {
+// Bordes: rejilla real solo si el PDF dibujó bordes horizontales
+// en al menos dos niveles (cada nivel ya cubre ≥40% del ancho)
+// Y bordes verticales que cubran al menos la mitad de la altura
+// de la tabla en al menos dos bordes de columna. Antes bastaba
+// cualquier línea dibujada en la zona para que TODA la tabla
+// llevara rejilla, y las tablas detectadas por alineación en las
+// diapositivas (una línea suelta de un diagrama, dos subrayados)
+// salían con cajitas grises inventadas. Sin rejilla dibujada, la
+// tabla sale sin bordes (como las firmas).
+let alto_tabla = (y_ultima - y_primera).max(1.0);
+let mut bordes_v_reales = 0usize;
+for &bx in xs_borde_unicos {
+    // Unión de los segmentos verticales cerca de bx, recortados
+    // a la altura de la tabla (los bordes se dibujan celda a
+    // celda: ningún segmento solo cubre la tabla, pero juntos sí).
+    let mut segs: Vec<(f32, f32)> = reglas_v
+        .iter()
+        .filter(|r| (r.x - bx).abs() <= 3.0)
+        .map(|r| (r.y0.max(y_primera), r.y1.min(y_ultima)))
+        .filter(|(a, b)| b > a)
+        .collect();
+    segs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut cubierto = 0.0f32;
+    let mut cur0 = f32::NEG_INFINITY;
+    let mut cur1 = f32::NEG_INFINITY;
+    for (a, b) in segs {
+        if a <= cur1 {
+            cur1 = cur1.max(b);
+        } else {
+            if cur1 > cur0 {
+                cubierto += cur1 - cur0;
+            }
+            cur0 = a;
+            cur1 = b;
+        }
+    }
+    if cur1 > cur0 {
+        cubierto += cur1 - cur0;
+    }
+    if cubierto / alto_tabla >= 0.5 {
+        bordes_v_reales += 1;
+    }
+}
+// (v0.92, R141) Rejilla por orientación: horizontales en al
+// menos dos niveles o verticales reales en al menos dos
+// bordes. Antes se exigían las dos orientaciones y una tabla
+// booktabs (solo horizontales) salía sin ningún borde; ahora
+// cada orientación dibujada sale con su borde medido y la no
+// dibujada sale none. Las guardas de arriba (niveles que cubren
+// el 40%, verticales que cubren la mitad) siguen evitando la
+// rejilla inventada en tablas por alineación.
+let rejilla_h = limites_unicos.len() >= 2;
+let rejilla_v = bordes_v_reales >= 2;
+let con_bordes = rejilla_h || rejilla_v;
+// Borde dominante medido por orientación (color y grosor de las
+// reglas dibujadas dentro de la tabla, ponderado por longitud):
+// la rejilla negra de 1 pt sale negra de 1 pt, no gris BFBFBF.
+let dominante = |muestras: Vec<((u8, u8, u8), f32, f32)>| -> Option<BordeMedido> {
+    let mut grupos: Vec<((u8, u8, u8), i32, f32)> = Vec::new();
+    for (color, grosor, peso) in muestras {
+        if grosor <= 0.0 || peso <= 0.0 {
+            continue;
+        }
+        let clave = (grosor * 4.0).round() as i32;
+        match grupos.iter_mut().find(|(c, g, _)| *c == color && *g == clave) {
+            Some((_, _, total)) => *total += peso,
+            None => grupos.push((color, clave, peso)),
+        }
+    }
+    grupos
+        .into_iter()
+        .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(color, clave, _)| BordeMedido {
+            color,
+            grosor_pt: clave as f32 / 4.0,
+        })
+};
+let (bx0, bx1) = (
+    bordes.first().copied().unwrap_or(0.0),
+    bordes.last().copied().unwrap_or(0.0),
+);
+let dominante_h = dominante(
+    reglas
+        .iter()
+        .filter(|r| r.y >= y_primera - 20.0 && r.y <= y_ultima + 20.0)
+        .filter_map(|r| {
+            let peso = r.x1.min(bx1) - r.x0.max(bx0);
+            match r.color {
+                Some(color) if peso > 0.0 => Some((color, r.grosor_pt, peso)),
+                _ => None,
+            }
+        })
+        .collect(),
+);
+let dominante_v = dominante(
+    reglas_v
+        .iter()
+        .filter(|r| r.x >= bx0 - 3.0 && r.x <= bx1 + 3.0)
+        .filter_map(|r| {
+            let peso = r.y1.min(y_ultima + 20.0) - r.y0.max(y_primera - 20.0);
+            match r.color {
+                Some(color) if peso > 0.0 => Some((color, r.grosor_pt, peso)),
+                _ => None,
+            }
+        })
+        .collect(),
+);
+let bordes_medidos = if dominante_h.is_none() && dominante_v.is_none() {
+    None
+} else {
+    Some(BordesMedidos {
+        // Orientación con rejilla pero sin color medido (aristas
+        // de rectángulos de fondo): hereda el medido de la otra.
+        // Orientación sin rejilla: None (sale sin borde).
+        horizontal: if rejilla_h {
+            dominante_h.or(dominante_v)
+        } else {
+            None
+        },
+        vertical: if rejilla_v {
+            dominante_v.or(dominante_h)
+        } else {
+            None
+        },
+    })
+};
+
+// Fila de título combinada: la línea candidata es el título de la
+// tabla si va justo antes de su primera fila (hueco de al menos 8
+// pt y como mucho 1.6× el paso de fila) y es claramente mayor que
+// el encabezado (1.3× su tamaño). En el simposio, "Conferencias
+// magistrales del Simposio" (14 pt) va 23.8 pt antes del
+// encabezado (8 pt) con paso de fila ~19.5 pt: se acepta. En
+// cambio, "Duración: 45 minutos…" (8 pt) antes de la tabla de
+// "Mesa de trabajo" no es mayor que su encabezado y se rechaza.
+let titulo = match titulo_candidato {
+    Some(cand) => {
+        let primera_y = filas_lineas[0][0].y;
+        let tam_primera = filas_lineas[0][0].tamano.max(6.0);
+        let mut huecos: Vec<f32> = filas_lineas
+            .windows(2)
+            .map(|w| w[1][0].y - w[0][0].y)
+            .filter(|h| *h > 0.0)
+            .collect();
+        huecos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let paso_fila = huecos
+            .get(huecos.len() / 2)
+            .copied()
+            .unwrap_or(tam_primera * 2.0);
+        let hueco_titulo = primera_y - cand.y;
+        // (v0.61, R16) Frontera de tabla: si una regla horizontal
+        // separa al candidato de la primera fila, el candidato
+        // está FUERA del borde de la tabla — es su título (un
+        // encabezado del documento), no una fila. El borde
+        // superior dibujado es la frontera: el título de «Pares
+        // de apriete» (oficio-1) y el de «Producción semanal»
+        // (oficio-3) quedan como párrafos Heading antes de la
+        // tabla en vez de tragarse como fila 0. Sin regla entre
+        // ambos, se mantiene el comportamiento anterior.
+        let fuera_por_regla = limites_unicos
+            .iter()
+            .any(|y| *y > cand.y && *y < primera_y);
+        if hueco_titulo >= 8.0
+            && hueco_titulo <= 1.6 * paso_fila
+            && cand.tamano >= 1.3 * tam_primera
+            && !fuera_por_regla
+        {
+            let x0 = cand
+                .fragmentos
+                .iter()
+                .map(|f| f.x)
+                .fold(f32::INFINITY, f32::min);
+            let x1 = cand
+                .fragmentos
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max);
+            let mut celda = Celda::vacia();
+            celda.lineas = vec![cand.corridas(config)];
+            celda.lineas_x = vec![(x0, x1)];
+            celda.lineas_y = vec![cand.y];
+            celda.fin_x = x1;
+            celda.grid_span = usadas.len() as u32;
+            celda.sin_bordes = true;
+            Some(vec![celda])
+        } else {
+            None
+        }
+    }
+    None => None,
+};
+
+// Medidas por fila para el relleno vertical medido (post-pase):
+// y de la primera baseline, nº de baselines distintas (renglones
+// de la celda más alta) y tamaño máximo de la fila. El paso entre
+// dos primeras baselines seguidas es la altura de la fila.
+let mut medidas_fila: Vec<(f32, u32, f32)> = Vec::new();
+for fila in filas_lineas {
+    if fila.is_empty() {
+        continue;
+    }
+    let y_primera = fila.iter().map(|l| l.y).fold(f32::INFINITY, f32::min);
+    let mut ys: Vec<f32> = fila.iter().map(|l| l.y).collect();
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut n = 0u32;
+    let mut ultima: Option<f32> = None;
+    for y in ys {
+        if ultima.map(|u| (y - u).abs() > 1.0).unwrap_or(true) {
+            n += 1;
+            ultima = Some(y);
+        }
+    }
+    let tam_max = fila
+        .iter()
+        .map(|l| l.tamano)
+        .fold(0.0f32, f32::max)
+        .max(6.0);
+    medidas_fila.push((y_primera, n.max(1), tam_max));
+}
+
+depurar_region(
+    &format!(
+        "tabla:filas={} encabezado={} con_bordes={}",
+        filas.len(),
+        encabezado.is_some(),
+        con_bordes
+    ),
+    region,
+);
+DestinoRegion::Tabla(Bloque::Tabla {
+    anchos_pt: anchos,
+    encabezado,
+    filas,
+    con_bordes,
+    bordes_medidos,
+    titulo,
+    medidas_fila,
+    // El relleno se calcula en el post-pase de `reconstruir`, cuando
+    // ya se conoce el interlineado global de las celdas.
+    relleno_vertical_pt: 0.0,
+    // Borde izquierdo medido (v0.41): el primer borde de columna;
+    // el comparador lo usa para la sangría de tabla (tblInd).
+    x_pt: bordes.first().copied(),
+    sangria_pt: 0.0,
+})
+}
+
 pub(crate) fn region_a_tabla(
     region: &[Linea],
     columnas: &[f32],
@@ -1495,306 +3865,12 @@ pub(crate) fn region_a_tabla(
         depurar_region("tabla:dos-columnas", region);
         return DestinoRegion::Tabla(tabla);
     }
-    // Columnas usadas por la región: inicios de segmento de TODAS sus líneas
-    // (no solo inicios de línea: la tercera columna de una tabla casi nunca
-    // inicia una línea). Se agrupan con tolerancia amplia porque una misma
-    // columna puede tener el texto ligeramente desplazado (p. ej. "#" a 77.8
-    // y los números a 81.8).
-    let mut inicios_segmento: Vec<f32> = Vec::new();
-    for linea in region {
-        for (x, _) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
-            inicios_segmento.push(x);
-        }
-    }
-    let mut usadas = racimos(inicios_segmento, 6.0);
-    if usadas.len() < 2 {
-        depurar_region("ninguna:usadas-menor-2", region);
+    // (v0.97, R152) Racimos de columnas y sus fusiones.
+    let Some((usadas, soporte, inicios, fines)) =
+        columnas_usadas_region(region, config)
+    else {
         return DestinoRegion::Ninguna;
-    }
-    // Fusiona racimos débiles en uno fuerte cercano: las palabras del
-    // encabezado, centradas, empiezan desplazadas respecto a los datos
-    // y crean columnas fantasma (p. ej. "LENGUAJE" a 297 frente a los
-    // datos a 318.5). Un racimo con poco soporte (aparece en 1-2 líneas)
-    // que está a menos de 28 pt de otro con 3× su soporte es el mismo
-    // comienzo de columna desplazado, no una columna real.
-    let mut soporte = vec![0usize; usadas.len()];
-    for linea in region {
-        let mut vistos = vec![false; usadas.len()];
-        for (x, _) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
-            if let Some(k) = usadas.iter().position(|c| (x - *c).abs() <= 6.0) {
-                vistos[k] = true;
-            }
-        }
-        for (k, v) in vistos.iter().enumerate() {
-            if *v {
-                soporte[k] += 1;
-            }
-        }
-    }
-    fusionar_debiles(&mut usadas, &mut soporte);
-    // Fusiona racimos por borde derecho compartido (v0.11): una
-    // columna de números alineados a la derecha tiene inicios
-    // distintos (150, 5, 1000) pero el mismo borde derecho. Dos
-    // columnas distintas casi nunca comparten el borde derecho dentro
-    // de 6 pt: es la misma columna, no dos. Se usa la mediana de los
-    // bordes derechos de los segmentos que empiezan en cada racimo.
-    loop {
-        let mut derechos: Vec<Vec<f32>> = vec![Vec::new(); usadas.len()];
-        for linea in region {
-            for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
-                let k = racimo_cercano(&usadas, x_ini);
-                let fin = frags
-                    .iter()
-                    .map(|f| f.x + f.ancho)
-                    .fold(0.0f32, f32::max);
-                derechos[k].push(fin);
-            }
-        }
-        let mut medianas: Vec<Option<f32>> = Vec::with_capacity(usadas.len());
-        for mut v in derechos {
-            if v.is_empty() {
-                medianas.push(None);
-            } else {
-                v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                medianas.push(Some(v[v.len() / 2]));
-            }
-        }
-        // Par con bordes derechos más cercanos cuyos inicios estén
-        // cerca (una columna de números no mide más de ~60 pt).
-        let mut mejor: Option<(usize, usize)> = None;
-        let mut mejor_d = f32::INFINITY;
-        for i in 0..usadas.len() {
-            let Some(mi) = medianas[i] else { continue };
-            for j in i + 1..usadas.len() {
-                let Some(mj) = medianas[j] else { continue };
-                let d = (mi - mj).abs();
-                let di = (usadas[i] - usadas[j]).abs();
-                if d <= 6.0 && di <= 60.0 && d < mejor_d {
-                    mejor = Some((i, j));
-                    mejor_d = d;
-                }
-            }
-        }
-        match mejor {
-            None => break,
-            Some((i, j)) => {
-                let si = soporte[i] as f32;
-                let sj = soporte[j] as f32;
-                usadas[j] = (usadas[j] * sj + usadas[i] * si) / (sj + si);
-                soporte[j] += soporte[i];
-                usadas.remove(i);
-                soporte.remove(i);
-            }
-        }
-    }
-    // El encabezado centrado de la columna fusionada puede quedar como
-    // racimo débil: una segunda pasada lo une a su columna fuerte.
-    fusionar_debiles(&mut usadas, &mut soporte);
-    // Fusiona racimos débiles por solape de intervalo (v0.11): el
-    // encabezado de una columna, centrado o alineado a la izquierda,
-    // empieza desplazado respecto a los datos (p. ej. "Importe" a 200
-    // frente a los números a 220-244) pero su intervalo [inicio, fin]
-    // solapa el de su columna. Dos columnas distintas no se solapan:
-    // sus textos están separados por un hueco. Se elige la columna
-    // con mayor solape.
-    let mut inicios: Vec<f32> = vec![f32::MAX; usadas.len()];
-    let mut fines: Vec<f32> = vec![0.0; usadas.len()];
-    for linea in region {
-        for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
-            let k = racimo_cercano(&usadas, x_ini);
-            inicios[k] = inicios[k].min(x_ini);
-            let fin = frags
-                .iter()
-                .map(|f| f.x + f.ancho)
-                .fold(0.0f32, f32::max);
-            fines[k] = fines[k].max(fin);
-        }
-    }
-    // (v0.45, R2a) Encabezado centrado contenido: un racimo DÉBIL
-    // (soporte ≤2 líneas) cuyo intervalo completo [inicio, fin] está
-    // CONTENIDO en el intervalo de una columna fuerte es el encabezado
-    // de esa columna, no una columna nueva: se fusiona con ella sin
-    // importar la distancia. El «NOMBRE» centrado del padrón, [396,
-    // 465], vive dentro de la columna de nombres [211, 493], a 185 pt
-    // de su inicio: ni la fusión por cercanía (28 pt) ni la de solape
-    // (60 pt) lo alcanzan, y la columna se partía en dos. Si varias
-    // columnas fuertes lo contienen, se elige la de intervalo más
-    // estrecho (la más específica); a igualdad, la más cercana en x.
-    // Basta el contenido CASI total (≥75% de su ancho) con el centro
-    // dentro: el encabezado centrado puede sobresalir unos puntos del
-    // intervalo de los datos de su página (en la última del padrón
-    // «NOMBRE» termina 6,2 pt más allá del nombre más largo de la
-    // página) sin dejar de ser el encabezado de esa columna. (v0.46,
-    // R2: el 80% dejaba fuera el único fantasma que quedó, p. 174 del
-    // padrón: el nombre más largo termina en 450,2 y el solape del
-    // encabezado es 78,5%; el centro dentro y el guarda 3× siguen
-    // discriminando contra columnas vecinas.)
-    loop {
-        let mut fusion: Option<(usize, usize)> = None;
-        for i in 0..usadas.len() {
-            if soporte[i] > 2 {
-                continue;
-            }
-            let mut mejor: Option<(usize, f32, f32)> = None;
-            for j in 0..usadas.len() {
-                if i == j || soporte[j] < 3 * soporte[i].max(1) {
-                    continue;
-                }
-                let ancho_i = fines[i] - inicios[i];
-                let solape_ij = fines[i].min(fines[j]) - inicios[i].max(inicios[j]);
-                let centro_i = (inicios[i] + fines[i]) / 2.0;
-                if solape_ij >= 0.75 * ancho_i.max(1.0)
-                    && centro_i >= inicios[j]
-                    && centro_i <= fines[j]
-                {
-                    let ancho = fines[j] - inicios[j];
-                    let dist = (usadas[i] - usadas[j]).abs();
-                    let es_mejor = match mejor {
-                        None => true,
-                        Some((_, am, dm)) => {
-                            ancho < am - 1.0 || ((ancho - am).abs() <= 1.0 && dist < dm)
-                        }
-                    };
-                    if es_mejor {
-                        mejor = Some((j, ancho, dist));
-                    }
-                }
-            }
-            if let Some((j, _, _)) = mejor {
-                fusion = Some((i, j));
-                break;
-            }
-        }
-        match fusion {
-            None => break,
-            Some((i, j)) => {
-                let si = soporte[i] as f32;
-                let sj = soporte[j] as f32;
-                usadas[j] = (usadas[j] * sj + usadas[i] * si) / (sj + si);
-                soporte[j] += soporte[i];
-                inicios[j] = inicios[j].min(inicios[i]);
-                fines[j] = fines[j].max(fines[i]);
-                usadas.remove(i);
-                soporte.remove(i);
-                inicios.remove(i);
-                fines.remove(i);
-            }
-        }
-    }
-    loop {
-        let mut fusion: Option<(usize, usize)> = None;
-        for i in 0..usadas.len() {
-            // (v0.45) Un racimo FUERTE también se fusiona por solape,
-            // pero solo por solape casi total (≥80% de su ancho) y con
-            // centros cercanos: los valores del expediente del padrón
-            // se parten en dos racimos fuertes por su distinta longitud
-            // («86 T.E.» frente a «90 C») y la columna se partía en
-            // dos. Un solape parcial entre columnas distintas no basta.
-            let ancho_i = fines[i] - inicios[i];
-            let fuerte = soporte[i] > 2;
-            let centro_i = (inicios[i] + fines[i]) / 2.0;
-            let mut mejor: Option<(usize, f32)> = None;
-            for j in 0..usadas.len() {
-                if i == j {
-                    continue;
-                }
-                // (v0.46, R1) Dos racimos FUERTES son la misma columna
-                // centrada con valores de distinta longitud cuando sus
-                // intervalos se solapan ≥80% del más estrecho y sus
-                // centros coinciden (≤6 pt): el expediente del padrón
-                // se partía en «58»/«58.1» (soportes 17/19, centros
-                // 711,55) y el guarda 3× lo bloqueaba; en p. 727 los
-                // soportes son 7/23 (ratio 3,29) y el guarda lo sigue
-                // bloqueando, así que la proporción NO discrimina: lo
-                // que identifica la columna es la coincidencia de
-                // centros con solape casi total. El umbral de borde
-                // derecho en función de la fuente no lo arregla (las
-                // diferencias llegan a 21,3 pt, más de 2 dígitos). La
-                // coincidencia de centros distingue este caso de una
-                // columna estrecha anidada en el intervalo de una
-                // ancha, cuyos centros difieren.
-                let comparable = fuerte && soporte[j] > 2;
-                if !comparable && soporte[j] < 3 * soporte[i].max(1) {
-                    continue;
-                }
-                let solape = fines[i].min(fines[j]) - inicios[i].max(inicios[j]);
-                let di = (usadas[i] - usadas[j]).abs();
-                let ancho_j = fines[j] - inicios[j];
-                let vale = if comparable {
-                    let centro_j = (inicios[j] + fines[j]) / 2.0;
-                    solape >= 0.8 * ancho_i.min(ancho_j).max(1.0)
-                        && (centro_i - centro_j).abs() <= 6.0
-                        && di <= 60.0
-                } else if fuerte {
-                    solape >= 0.8 * ancho_i.max(1.0) && di <= 60.0
-                } else {
-                    solape >= 8.0 && di <= 60.0
-                };
-                if vale && mejor.map(|(_, m)| solape > m).unwrap_or(true) {
-                    mejor = Some((j, solape));
-                }
-            }
-            if let Some((j, _)) = mejor {
-                fusion = Some((i, j));
-                break;
-            }
-        }
-        match fusion {
-            None => break,
-            Some((i, j)) => {
-                let si = soporte[i] as f32;
-                let sj = soporte[j] as f32;
-                usadas[j] = (usadas[j] * sj + usadas[i] * si) / (sj + si);
-                soporte[j] += soporte[i];
-                inicios[j] = inicios[j].min(inicios[i]);
-                fines[j] = fines[j].max(fines[i]);
-                usadas.remove(i);
-                soporte.remove(i);
-                inicios.remove(i);
-                fines.remove(i);
-            }
-        }
-    }
-    fusionar_debiles(&mut usadas, &mut soporte);
-    // (v0.47, WD) Tras las fusiones, los intervalos por columna se
-    // recalculan y los racimos se ordenan de izquierda a derecha:
-    // fusionar_debiles no actualiza inicios/fines (quedan
-    // desalineados con los racimos) y el promedio ponderado puede
-    // dejar los racimos desordenados, y todo lo que sigue (límites
-    // entre columnas, columna de un segmento) supone racimos
-    // ordenados. Sin esto, en unas páginas la columna de periodo
-    // salía antes que la de campos y en otras al revés.
-    {
-        let mut inicios2: Vec<f32> = vec![f32::MAX; usadas.len()];
-        let mut fines2: Vec<f32> = vec![0.0; usadas.len()];
-        for linea in region {
-            for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
-                let k = racimo_cercano(&usadas, x_ini);
-                inicios2[k] = inicios2[k].min(x_ini);
-                let fin = frags
-                    .iter()
-                    .map(|f| f.x + f.ancho)
-                    .fold(0.0f32, f32::max);
-                fines2[k] = fines2[k].max(fin);
-            }
-        }
-        inicios = inicios2;
-        fines = fines2;
-        let mut orden: Vec<usize> = (0..usadas.len()).collect();
-        orden.sort_by(|a, b| {
-            usadas[*a]
-                .partial_cmp(&usadas[*b])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        usadas = orden.iter().map(|k| usadas[*k]).collect();
-        soporte = orden.iter().map(|k| soporte[*k]).collect();
-        inicios = orden.iter().map(|k| inicios[*k]).collect();
-        fines = orden.iter().map(|k| fines[*k]).collect();
-    }
-    if usadas.len() < 2 {
-        depurar_region("ninguna:usadas-menor-2-tras-fusion", region);
-        return DestinoRegion::Ninguna;
-    }
+    };
     // (v0.47, WD, temporal) Columnas finales de la región, con
     // soporte e intervalo de texto, para diagnosticar columnas
     // fantasma (encabezados y renglones envueltos desplazados).
@@ -1875,1472 +3951,111 @@ pub(crate) fn region_a_tabla(
         return DestinoRegion::Ninguna;
     }
 
-    // Filas por los bordes dibujados (reglas horizontales) si los hay:
-    // cada banda entre dos bordes es una fila. Sin bordes, por hueco
-    // vertical (v0.1).
-    let x0_tabla = usadas[0];
-    let x1_tabla = region
-        .iter()
-        .flat_map(|l| l.fragmentos.iter().map(|f| f.x + f.ancho))
-        .fold(0.0f32, f32::max);
-    let y_primera = region.first().map(|l| l.y).unwrap_or(0.0);
-    let y_ultima = region.last().map(|l| l.y).unwrap_or(0.0);
-    // Posiciones x de los bordes verticales dibujados en la tabla
-    // (se calculan aquí, antes de partir las filas, porque R2b los
-    // necesita para detectar la columna exterior vacía). El margen es
-    // amplio (±80 pt): el borde exterior de la tabla queda fuera del
-    // texto (la celda tiene respiro y el texto puede ir centrado), y
-    // la selección por cercanía elige el borde real y no la línea de
-    // fondo de la página.
-    // Cada borde puede venir dibujado varias veces con pequeños
-    // desplazamientos: Word dibuja el borde de la celda y el de la
-    // tabla (0.5 pt), y el rectángulo de relleno del encabezado aporta
-    // sus bordes (5-6 pt dentro de la celda). Esas líneas extra no son
-    // bordes de columna: se agrupan las x cercanas (cadena de huecos
-    // <= 6 pt) y de cada racimo se queda la x con mayor cobertura
-    // vertical dentro de la tabla — el borde real se dibuja en cada
-    // fila, mientras que el del relleno solo cubre el encabezado.
-    let mut xs_borde: Vec<(f32, f32, f32)> = Vec::new();
-    for r in reglas_v {
-        if r.x >= x0_tabla - 80.0
-            && r.x <= x1_tabla + 80.0
-            && r.y1 >= y_primera - 5.0
-            && r.y0 <= y_ultima + 5.0
-        {
-            xs_borde.push((r.x, r.y0, r.y1));
-        }
-    }
-    xs_borde.sort_by(|a, b| {
-        a.0.partial_cmp(&b.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut xs_borde_unicos: Vec<f32> = Vec::new();
-    let mut i = 0;
-    while i < xs_borde.len() {
-        let mut j = i + 1;
-        while j < xs_borde.len() && (xs_borde[j].0 - xs_borde[j - 1].0).abs() <= 6.0 {
-            j += 1;
-        }
-        // Representante del racimo: la x con mayor cobertura total
-        // (las líneas duplicadas a 0.5 pt se suman).
-        let mut mejor_x = xs_borde[i].0;
-        let mut mejor_cob = -1.0f32;
-        for k in i..j {
-            let mut cob = 0.0f32;
-            for m in i..j {
-                if (xs_borde[m].0 - xs_borde[k].0).abs() <= 0.6 {
-                    cob += (xs_borde[m].2 - xs_borde[m].1).max(0.0);
-                }
-            }
-            if cob > mejor_cob {
-                mejor_cob = cob;
-                mejor_x = xs_borde[k].0;
-            }
-        }
-        xs_borde_unicos.push(mejor_x);
-        i = j;
-    }
-    // (v0.47, WD) Fusión por celda de la rejilla dibujada: dos
-    // racimos de inicios que caen dentro de la misma celda de la
-    // rejilla vertical dibujada son la misma columna, no dos: el
-    // encabezado centrado de una columna estrecha y sus valores
-    // centrados empiezan desplazados (la boleta: «PERIODO DE
-    // EVALUACIÓN» a 23,8 y los marcadores «1er/2do/3er» a 30,2
-    // caen en la misma celda de 22 pt, y el punto medio entre
-    // ambos partía la columna siguiente). Solo dentro de la
-    // rejilla dibujada (al menos 3 verticales que cubren la mitad
-    // de la altura de la región, y ambos racimos entre la primera
-    // y la última): sin reglas, dos columnas vecinas no tienen
-    // nada que las separe y la fusión las uniría todas. Y solo si
-    // los intervalos de texto de ambos racimos SE SOLAPAN y sus
-    // centros están CERCA (a 15 pt como mucho): el encabezado
-    // centrado y sus valores se desplazan pocos puntos dentro de
-    // una columna estrecha, mientras que dos columnas distintas
-    // empiezan al menos a una columna de distancia (la estelar:
-    // dos columnas a 124 pt, con intervalos solapados por un
-    // segmento largo que invade la vecina, se fusionaban). Sin el
-    // límite de distancia, la fusión unía columnas vecinas sin
-    // regla entre sus centros (Cosmos: la tabla estelar perdía
-    // una columna, «Plutón» y «Quaoar» se volvían una sola
-    // celda).
-    {
-        let alto_region = (y_ultima - y_primera).max(1.0);
-        let mut reglas_rejilla: Vec<f32> = Vec::new();
-        for x in &xs_borde_unicos {
-            let cob = reglas_v
-                .iter()
-                .filter(|r| (r.x - *x).abs() <= 6.0)
-                .map(|r| (r.y1 - r.y0).max(0.0))
-                .fold(0.0f32, f32::max);
-            if cob >= 0.5 * alto_region {
-                reglas_rejilla.push(*x);
-            }
-        }
-        if reglas_rejilla.len() >= 3 {
-            let x_ini_rejilla = reglas_rejilla[0];
-            let x_fin_rejilla = *reglas_rejilla.last().unwrap();
-            loop {
-                let mut fusion: Option<(usize, usize)> = None;
-                for k in 0..usadas.len().saturating_sub(1) {
-                    if usadas[k] < x_ini_rejilla - 3.0
-                        || usadas[k + 1] > x_fin_rejilla + 3.0
-                    {
-                        continue;
-                    }
-                    let separa = reglas_rejilla.iter().any(|x| {
-                        *x > usadas[k] + 3.0 && *x < usadas[k + 1] - 3.0
-                    });
-                    let solapa = inicios[k + 1] < fines[k];
-                    let cerca = usadas[k + 1] - usadas[k] <= 15.0;
-                    if !separa && solapa && cerca {
-                        fusion = Some((k, k + 1));
-                        break;
-                    }
-                }
-                match fusion {
-                    None => break,
-                    Some((a, b)) => {
-                        let sa = soporte[a] as f32;
-                        let sb = soporte[b] as f32;
-                        usadas[b] =
-                            (usadas[b] * sb + usadas[a] * sa) / (sa + sb).max(1.0);
-                        soporte[b] += soporte[a];
-                        inicios[b] = inicios[b].min(inicios[a]);
-                        fines[b] = fines[b].max(fines[a]);
-                        usadas.remove(a);
-                        soporte.remove(a);
-                        inicios.remove(a);
-                        fines.remove(a);
-                    }
-                }
-            }
-        }
-    }
-    // (v0.45, R2b) Borde exterior por encadenamiento y columna
-    // exterior vacía. El borde exterior de la tabla es la regla
-    // vertical dibujada MÁS EXTERIOR dentro del rango de la tabla, no
-    // la más cercana al primer racimo: desde el primer texto se avanza
-    // hacia fuera en pasos de como mucho 80 pt (la misma cercanía que
-    // usa el resto de bordes), solo por reglas contenidas en la altura
-    // de la tabla (una línea de fondo de página, que la cruza entera,
-    // no cuenta) y que solapan en vertical con la regla anterior (una
-    // regla de otra tabla vecina, con otro vano, corta la cadena). En
-    // el padrón la regla en 36,6 queda a 104 pt del primer texto y se
-    // alcanza en dos pasos (141 → 84,6 → 36,6) en vez de quedarse fuera
-    // por el tope de 80 pt. Si entre ese borde exterior y el primer
-    // texto hay una regla interior que comparte el vano vertical de
-    // las demás reglas de la tabla y no corta ningún texto, es el
-    // borde derecho de una columna exterior VACÍA (la A del padrón,
-    // 48 pt, sin texto en ninguna fila): se inserta un racimo sin
-    // texto en esa regla, y la tabla gana la columna vacía (la rejilla
-    // queda 48/123/443/119 en vez de 171/443/119). Sin la inserción,
-    // el borde exterior seguiría siendo el correcto (36,6) pero la
-    // primera columna absorbería la vacía.
-    let cadena_exterior = |desde: f32, hacia_izquierda: bool| -> Option<f32> {
-        let mut actual_x = desde;
-        let mut prev_vano: Option<(f32, f32)> = None;
-        let mut encontrada: Option<f32> = None;
-        loop {
-            let mut mejor: Option<(f32, f32, f32)> = None;
-            for r in reglas_v {
-                if !(r.y0 >= y_primera - 40.0 && r.y1 <= y_ultima + 40.0) {
-                    continue;
-                }
-                let paso = if hacia_izquierda {
-                    actual_x - r.x
-                } else {
-                    r.x - actual_x
-                };
-                if paso <= 0.0 || paso > 80.0 {
-                    continue;
-                }
-                if let Some((py0, py1)) = prev_vano {
-                    let sol = (r.y1.min(py1) - r.y0.max(py0)).max(0.0);
-                    let corto = (r.y1 - r.y0).min(py1 - py0).max(1.0);
-                    if sol < 0.5 * corto {
-                        continue;
-                    }
-                }
-                let es_mejor = match mejor {
-                    None => true,
-                    Some((m, _, _)) => {
-                        if hacia_izquierda {
-                            r.x > m
-                        } else {
-                            r.x < m
-                        }
-                    }
-                };
-                if es_mejor {
-                    mejor = Some((r.x, r.y0, r.y1));
-                }
-            }
-            match mejor {
-                None => break,
-                Some((x, y0, y1)) => {
-                    encontrada = Some(x);
-                    actual_x = x;
-                    prev_vano = Some((y0, y1));
-                }
-            }
-        }
-        encontrada
-    };
-    // ¿Comparte esta regla su vano vertical con otra regla de la
-    // tabla? Una regla de la rejilla dibujada comparte su vano con
-    // las demás (en el padrón, las 5 reglas del encabezado miden lo
-    // mismo); una línea suelta en el margen, no.
-    let comparte_vano = |x_regla: f32| -> bool {
-        let propios: Vec<(f32, f32)> = reglas_v
-            .iter()
-            .filter(|r| (r.x - x_regla).abs() <= 3.0)
-            .map(|r| (r.y0, r.y1))
-            .collect();
-        if propios.is_empty() {
-            return false;
-        }
-        reglas_v.iter().any(|r| {
-            (r.x - x_regla).abs() > 3.0
-                && r.x >= x0_tabla - 80.0
-                && r.x <= x1_tabla + 80.0
-                && propios
-                    .iter()
-                    .any(|(y0, y1)| (r.y0 - y0).abs() <= 3.0 && (r.y1 - y1).abs() <= 3.0)
-        })
-    };
-    let min_texto = region
-        .iter()
-        .flat_map(|l| segmentos_de_linea(l, config.hueco_segmento_min_pt))
-        .map(|(x, _)| x)
-        .fold(f32::INFINITY, f32::min);
-    // Columna vacía a la izquierda.
-    let mut vacia_izq = false;
-    let izq_cercano = xs_borde_unicos
-        .iter()
-        .filter(|x| **x <= usadas[0])
-        .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-        .copied();
-    if let (Some(exterior), Some(interior)) = (
-        cadena_exterior(usadas[0], true),
-        izq_cercano.filter(|x| usadas[0] - *x <= 80.0),
-    ) {
-        if exterior < interior - 1.0
-            && interior - exterior >= 12.0
-            && interior <= min_texto - 4.0
-            && comparte_vano(interior)
-        {
-            usadas.insert(0, interior);
-            soporte.insert(0, 0);
-            vacia_izq = true;
-        }
-    }
-    // Columna vacía a la derecha (simétrica).
-    let mut vacia_der = false;
-    let der_cercano = xs_borde_unicos
-        .iter()
-        .filter(|x| **x >= x1_tabla)
-        .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-        .copied();
-    if let (Some(exterior), Some(interior)) = (
-        cadena_exterior(x1_tabla, false),
-        der_cercano.filter(|x| *x - x1_tabla <= 80.0),
-    ) {
-        if exterior > interior + 1.0
-            && exterior - interior >= 12.0
-            && interior >= x1_tabla + 4.0
-            && comparte_vano(interior)
-        {
-            usadas.push(interior);
-            soporte.push(0);
-            vacia_der = true;
-        }
-    }
-    // El primer racimo puede haber cambiado (columna vacía): el
-    // borde izquierdo de la tabla se mide desde él.
-    let x0_tabla = usadas[0];
-    // Límites de fila por los bordes dibujados: se agrupan las reglas por
-    // su y (tolerancia 1 pt) y se suma la cobertura de todos los
-    // segmentos de ese nivel. Los bordes de Skia/Chrome se dibujan celda
-    // a celda (un segmento por celda), así que ningún segmento solo cubre
-    // la tabla, pero juntos sí. Un borde puede ser parcial: una celda
-    // fusionada verticalmente no tiene borde interno, así que el borde
-    // entre sus dos filas solo cubre las demás columnas (p. ej. 58%).
-    let mut por_nivel: Vec<(f32, Vec<(f32, f32)>)> = Vec::new();
-    for r in reglas {
-        if r.y < y_primera - 40.0 || r.y > y_ultima + 40.0 {
-            continue;
-        }
-        match por_nivel.iter_mut().find(|(y, _)| (r.y - *y).abs() <= 1.0) {
-            Some((_, segs)) => segs.push((r.x0, r.x1)),
-            None => por_nivel.push((r.y, vec![(r.x0, r.x1)])),
-        }
-    }
-    let mut limites: Vec<f32> = Vec::new();
-    for (y, mut segs) in por_nivel {
-        segs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        // Unión de los segmentos recortados a la tabla.
-        let mut cubierto = 0.0f32;
-        let mut cur0 = f32::NEG_INFINITY;
-        let mut cur1 = f32::NEG_INFINITY;
-        for (a, b) in segs {
-            let a = a.max(x0_tabla);
-            let b = b.min(x1_tabla);
-            if b <= a {
-                continue;
-            }
-            if a <= cur1 {
-                cur1 = cur1.max(b);
-            } else {
-                if cur1 > cur0 {
-                    cubierto += cur1 - cur0;
-                }
-                cur0 = a;
-                cur1 = b;
-            }
-        }
-        if cur1 > cur0 {
-            cubierto += cur1 - cur0;
-        }
-        let cubre = cubierto / (x1_tabla - x0_tabla).max(1.0);
-        if cubre >= 0.4 {
-            limites.push(y);
-        }
-    }
-    limites.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut limites_unicos: Vec<f32> = Vec::new();
-    for y in limites {
-        if limites_unicos
-            .last()
-            .map(|p| (y - *p).abs() > 1.0)
-            .unwrap_or(true)
-        {
-            limites_unicos.push(y);
-        }
-    }
-
-    // Columna de un segmento por su inicio: las columnas ocupan
-    // intervalos partidos por el punto medio entre dos inicios
-    // consecutivos. Se asigna el SEGMENTO entero (palabras contiguas)
-    // por su inicio, no cada fragmento por su centro: el texto de una
-    // columna ancha cruza el punto medio (p. ej. "Anli Karyme" dentro
-    // de "Carballido Ordoñez Anli Karyme", que empieza a 114.1) y
-    // asignar por fragmento lo mandaba a la columna siguiente. El
-    // inicio de un segmento siempre cae dentro de su columna (el borde
-    // real está a la derecha del punto medio), y un encabezado centrado
-    // también empieza a la derecha del punto medio de su columna.
-    // Se define antes de partir las bandas en filas (v0.13): el
-    // partido de filas por columnas la necesita.
-    let mut limites_col: Vec<f32> = (0..usadas.len().saturating_sub(1))
-        .map(|k| (usadas[k] + usadas[k + 1]) / 2.0)
-        .collect();
-    // (v0.45, R2b) Límite junto a una columna exterior VACÍA: el
-    // punto medio entre centros corta por la mitad el encabezado
-    // centrado de la primera columna con texto («NÚMERO» empieza en
-    // 112,9 y el límite caía en ~113, así que el encabezado se
-    // asignaba a la columna vacía, el ancla dejaba de disparar y toda
-    // la banda salía como una sola fila: la tabla de la p. 1 del
-    // padrón se degradaba a párrafos). Junto a una columna vacía el
-    // límite va entre su regla y el primer texto real (a la izquierda)
-    // o el último texto real (a la derecha), no entre centros:
-    // `inicios`/`fines` son de los racimos con texto, sin la vacía.
-    if vacia_izq && !limites_col.is_empty() && !inicios.is_empty() {
-        limites_col[0] = (usadas[0] + inicios[0]) / 2.0;
-    }
-    if vacia_der && !limites_col.is_empty() && !fines.is_empty() {
-        let n = limites_col.len();
-        limites_col[n - 1] =
-            (fines[fines.len() - 1] + *usadas.last().unwrap_or(&0.0)) / 2.0;
-    }
-    let columna_de_inicio = |x: f32| -> usize {
-        limites_col.iter().filter(|&&l| x >= l).count()
-    };
-    // (v0.45, R2b) Columna ancla del partido de filas: la primera
-    // columna CON texto, no la 0: con una columna exterior vacía (la A
-    // del padrón) ningún segmento cae en la 0 y el ancla nunca
-    // disparaba: toda la banda salía como una sola fila y la tabla se
-    // degradaba a párrafos. Sin columna vacía el ancla sigue siendo
-    // la 0, como antes.
-    let col_ancla = region
-        .iter()
-        .flat_map(|l| segmentos_de_linea(l, config.hueco_segmento_min_pt))
-        .map(|(x, _)| columna_de_inicio(x))
-        .min()
-        .unwrap_or(0);
-
-    let mut filas_lineas: Vec<Vec<&Linea>> = Vec::new();
-    // Rango vertical (y0, y1) de cada fila de `filas_lineas` (paralelo):
-    // en el camino con bordes, la banda entre dos límites; sin bordes,
-    // la banda de sus líneas. Sirve para asignar el sombreado de la
-    // celda desde los rellenos del PDF.
-    let mut rangos_fila: Vec<(f32, f32)> = Vec::new();
-    if limites_unicos.len() >= 2 {
-        let nb = limites_unicos.len() - 1;
-        let mut por_banda: Vec<Vec<&Linea>> = vec![Vec::new(); nb];
-        for linea in region {
-            let mut banda = 0usize;
-            for (k, lim) in limites_unicos.iter().enumerate() {
-                if *lim <= linea.y + 0.5 {
-                    banda = k;
-                }
-            }
-            if banda >= nb {
-                banda = nb - 1;
-            }
-            por_banda[banda].push(linea);
-        }
-        // Dentro de cada banda, la línea base principal es la de la
-        // sub-línea con más segmentos. Una sub-línea 0.3-1.5 pt POR ENCIMA
-        // de esa base es la continuación de una celda fusionada de la fila
-        // anterior (su texto está centrado entre dos filas).
-        for (_k, banda) in por_banda.into_iter().enumerate() {
-            if banda.is_empty() {
-                continue;
-            }
-            let max_segs = banda
-                .iter()
-                .map(|l| segmentos_de_linea(l, config.hueco_segmento_min_pt).len())
-                .max()
-                .unwrap_or(0);
-            let base = banda
-                .iter()
-                .filter(|l| segmentos_de_linea(l, config.hueco_segmento_min_pt).len() == max_segs)
-                .map(|l| l.y)
-                .fold(f32::INFINITY, f32::min);
-            let mut arriba: Vec<&Linea> = Vec::new();
-            let mut aqui: Vec<&Linea> = Vec::new();
-            for l in banda {
-                if l.y < base - 0.3 && l.y >= base - 1.5 {
-                    arriba.push(l);
-                } else {
-                    aqui.push(l);
-                }
-            }
-            if !arriba.is_empty() {
-                if let Some(ult) = filas_lineas.last_mut() {
-                    ult.extend(arriba);
-                } else {
-                    aqui.splice(0..0, arriba);
-                }
-            }
-            if !aqui.is_empty() {
-                // v0.13: una banda puede tener varias filas lógicas.
-                // Las tablas booktabs de LaTeX solo tienen 3 reglas
-                // (arriba, medio, abajo) para 6 filas: antes toda la
-                // banda de datos salía como UNA fila (la Tabla 1 del
-                // arXiv 2501.05722v1: 2 filas en vez de 6). Se parten
-                // las líneas de la banda en filas por columnas. Una
-                // línea abre fila nueva si choca con la fila actual,
-                // no es continuación estricta (texto envuelto: sus
-                // columnas son subconjunto estricto de la fila) y trae
-                // un segmento en la columna ancla cuando la fila actual
-                // ya tiene uno: la columna ancla es la primera con
-                // texto (la hora en el programa del simposio, el número
-                // en las tablas del arXiv). Sin el ancla, el título de una
-                // conferencia ("“Dos momentos...") que empieza POR
-                // ENCIMA de su hora ("09:45") se partía en su propia
-                // fila; y con un umbral de hueco se partían las celdas
-                // envueltas (la línea envuelta y la fila siguiente
-                // miden lo mismo, 19.8 pt a 8.5 pt). Dos líneas
-                // complementarias (sin columnas en común, como las dos
-                // del encabezado) son la misma fila.
-                let mut inicio_fila = 0usize;
-                let mut cols_fila: HashSet<usize> = HashSet::new();
-                for (idx, linea) in aqui.iter().enumerate() {
-                    let cols: HashSet<usize> = segmentos_de_linea(linea, config.hueco_segmento_min_pt)
-                        .into_iter()
-                        .map(|(x, _)| columna_de_inicio(x))
-                        .collect();
-                    let choca = !cols.is_disjoint(&cols_fila);
-                    let subconjunto_estricto = !cols.is_empty()
-                        && cols.is_subset(&cols_fila)
-                        && cols.len() < cols_fila.len();
-                    // (v0.47, WD) La fila actual tiene que llevar
-                    // ya un segmento fuera de la columna ancla para
-                    // que la línea siguiente abra fila nueva: si la
-                    // fila solo lleva la columna ancla, la línea es
-                    // la continuación envuelta de esa celda, no otra
-                    // fila (la boleta: «PROMEDIO» y «FINAL» son dos
-                    // renglones de la misma celda envuelta, a 5,4 pt,
-                    // y salían como dos filas). Una fila nueva real
-                    // llega con la fila anterior ya completa en sus
-                    // demás columnas; el caso de dos filas seguidas
-                    // con solo la columna ancla en una banda sin
-                    // reglas no se da en tablas con bordes, que es
-                    // donde vive este partido.
-                    let fila_con_otras_columnas =
-                        cols_fila.iter().any(|c| *c != col_ancla);
-                    let nueva_fila = idx > inicio_fila
-                        && choca
-                        && !subconjunto_estricto
-                        && cols.contains(&col_ancla)
-                        && cols_fila.contains(&col_ancla)
-                        && fila_con_otras_columnas;
-                    if nueva_fila {
-                        // (v0.43, padrón) El rango de la fila es el de
-                        // SUS líneas (±6 pt, como en el camino sin
-                        // bordes), no el de toda la banda: una banda
-                        // con varias filas lógicas (p. ej. la tabla
-                        // del padrón: solo 2 reglas horizontales, la
-                        // banda del encabezado, para 38 filas) daba a
-                        // todas las filas el rango de la banda y el
-                        // sombreado se medía contra el relleno del
-                        // encabezado: todas las celdas de datos salían
-                        // grises aunque en el PDF son blancas.
-                        rangos_fila.push(rango_de_fila(&aqui[inicio_fila..idx]));
-                        filas_lineas.push(aqui[inicio_fila..idx].to_vec());
-                        inicio_fila = idx;
-                        cols_fila.clear();
-                    }
-                    cols_fila.extend(cols);
-                }
-                rangos_fila.push(rango_de_fila(&aqui[inicio_fila..]));
-                filas_lineas.push(aqui[inicio_fila..].to_vec());
-            }
-        }
-    } else {
-        // Umbral de corte de fila por estadísticas: el hueco típico de la
-        // región (su mediana) es el paso entre renglones de la tabla; un
-        // hueco mayor es otra fila. El umbral fijo de 1.6×tam mediano
-        // colapsaba las tablas densas (paso 14.25 pt con fuente de 11 pt).
-        let mut huecos: Vec<f32> = region
-            .windows(2)
-            .map(|w| w[1].y - w[0].y)
-            .collect();
-        huecos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let mediana_hueco = huecos.get(huecos.len() / 2).copied().unwrap_or(0.0);
-        let mut tamanos: Vec<f32> = region.iter().map(|l| l.tamano).collect();
-        tamanos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let tam_mediano = tamanos[tamanos.len() / 2].max(6.0);
-        let umbral_fila = (1.08 * tam_mediano).max(0.70 * mediana_hueco).max(4.0);
-        let mut actual: Vec<&Linea> = Vec::new();
-        for linea in region {
-            if let Some(prev) = actual.last() {
-                if linea.y - prev.y > umbral_fila {
-                    let y0 = actual.first().map(|l| l.y).unwrap_or(0.0) - 6.0;
-                    let y1 = actual
-                        .last()
-                        .map(|l| l.y + l.tamano)
-                        .unwrap_or(0.0)
-                        + 6.0;
-                    rangos_fila.push((y0, y1));
-                    filas_lineas.push(std::mem::take(&mut actual));
-                }
-            }
-            actual.push(linea);
-        }
-        if !actual.is_empty() {
-            let y0 = actual.first().map(|l| l.y).unwrap_or(0.0) - 6.0;
-            let y1 = actual.last().map(|l| l.y + l.tamano).unwrap_or(0.0) + 6.0;
-            rangos_fila.push((y0, y1));
-            filas_lineas.push(actual);
-        }
-    }
-    if filas_lineas.is_empty() {
-        depurar_region("ninguna:filas-lineas-vacias", region);
-        return DestinoRegion::Ninguna;
-    }
-
-    // La primera fila es el encabezado si su primera línea tiene 2+ segmentos.
-    let primera_linea = filas_lineas[0][0];
-    let segs_primera = segmentos_de_linea(primera_linea, config.hueco_segmento_min_pt);
-    let tiene_encabezado = segs_primera.len() >= 2;
-    let resto_filas: &[Vec<&Linea>] = if tiene_encabezado {
-        &filas_lineas[1..]
-    } else {
-        &filas_lineas
-    };
-    depurar_region(
-        &format!(
-            "filas: n_filas_lineas={} tiene_encabezado={} segs_primera={} n_resto={} limites={}",
-            filas_lineas.len(),
-            tiene_encabezado,
-            segs_primera.len(),
-            resto_filas.len(),
-            limites_unicos.len()
-        ),
-        region,
+    // (v0.97, R152) Rejilla dibujada y columnas exteriores vacías.
+    let RejillaRegion {
+        usadas,
+        soporte: _soporte,
+        inicios,
+        fines,
+        xs_borde_unicos,
+        bordes_rejilla,
+        vacia_izq,
+        vacia_der,
+        x0_tabla,
+        x1_tabla,
+        y_primera,
+        y_ultima,
+    } = rejilla_dibujada_region(
+        region, reglas, reglas_v, config, usadas, soporte, inicios, fines,
     );
-    if resto_filas.is_empty() && !tiene_encabezado {
-        depurar_region("ninguna:resto-vacio-sin-encabezado", region);
-        return DestinoRegion::Ninguna;
-    }
-
-    // Columna de un segmento por su inicio (definida arriba, antes de
-    // partir las bandas en filas).
-
-    // Construye celdas: por cada fila y columna, las líneas de esa columna.
-    // Además mide el interlineado real del PDF: el hueco entre dos líneas
-    // seguidas de una misma celda (6-30 pt) es el interlineado del
-    // documento; se registra con el tamaño de fuente para la mediana.
-    let mut construir_fila = |lineas_fila: &[&Linea]| -> Vec<Celda> {
-        let mut celdas: Vec<Celda> = vec![Celda::vacia(); usadas.len()];
-        let mut ultima_y: Vec<Option<f32>> = vec![None; usadas.len()];
-        for linea in lineas_fila {
-            // Fragmentos de la línea repartidos por columna: el segmento
-            // entero va a la columna de su inicio (ver columna_de_inicio).
-            let mut por_col: Vec<Vec<Fragmento>> = vec![Vec::new(); usadas.len()];
-            for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
-                let col = columna_de_inicio(x_ini);
-                por_col[col].extend(frags);
-            }
-            for (ci, frags) in por_col.iter().enumerate() {
-                if frags.is_empty() {
-                    continue;
-                }
-                if let Some(y0) = ultima_y[ci] {
-                    let hueco = linea.y - y0;
-                    if (6.0..=30.0).contains(&hueco) && linea.tamano >= 6.0 {
-                        muestras_interlineado.push((hueco, linea.tamano));
-                    }
-                }
-                ultima_y[ci] = Some(linea.y);
-                let fin_x = frags
-                    .iter()
-                    .map(|f| f.x + f.ancho)
-                    .fold(0.0f32, f32::max);
-                celdas[ci].fin_x = celdas[ci].fin_x.max(fin_x);
-                let sub = Linea {
-                    fragmentos: frags.clone(),
-                    x: frags[0].x,
-                    y: linea.y,
-                    tamano: linea.tamano,
-                    capitular: None,
-                };
-                let x0_linea = frags
-                    .iter()
-                    .map(|f| f.x)
-                    .fold(f32::INFINITY, f32::min);
-                celdas[ci].lineas.push(sub.corridas(config));
-                celdas[ci].lineas_x.push((x0_linea, fin_x));
-                celdas[ci].lineas_y.push(linea.y);
-            }
-        }
-        celdas
-    };
-
-    let mut encabezado = if tiene_encabezado {
-        Some(construir_fila(&filas_lineas[0]))
-    } else {
-        None
-    };
-    let encabezado_y = if tiene_encabezado {
-        Some(filas_lineas[0][0].y)
-    } else {
-        None
-    };
-    let mut filas: Vec<Vec<Celda>> = Vec::new();
-    let mut filas_y: Vec<f32> = Vec::new();
-    for lineas_fila in resto_filas {
-        if lineas_fila.is_empty() {
-            continue;
-        }
-        filas_y.push(lineas_fila[0].y);
-        filas.push(construir_fila(lineas_fila));
-    }
-    if filas.is_empty() {
-        depurar_region("ninguna:filas-vacias", region);
-        return DestinoRegion::Ninguna;
-    }
-
-    // v0.13: una "tabla" cuyas filas repiten el mismo texto largo en
-    // dos celdas es texto corrido a dos columnas, no una tabla. El
-    // artículo 2501.05722v1, sección 2.3, salía como tabla 11×2 con el
-    // párrafo duplicado en ambas columnas (el Word traía 85 palabras
-    // de más). Se degrada a párrafos, donde el texto sale una sola vez.
-    // El umbral (>25 caracteres) evita falsos positivos: en una tabla
-    // real las celdas de una fila dicen cosas distintas; los valores
-    // cortos repetidos ("Sí", "0") son normales y no cuentan.
-    {
-        let texto_celda = |celdas: &[Celda]| -> Vec<String> {
-            celdas
-                .iter()
-                .map(|c| {
-                    c.lineas
-                        .iter()
-                        .flatten()
-                        .map(|corrida| corrida.texto.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .collect()
-        };
-        let fila_duplicada = |textos: &[String]| -> bool {
-            let largos: Vec<&str> = textos
-                .iter()
-                .map(|t| t.trim())
-                .filter(|t| t.chars().count() > 25)
-                .collect();
-            for i in 0..largos.len() {
-                for j in i + 1..largos.len() {
-                    if largos[i] == largos[j] {
-                        return true;
-                    }
-                }
-            }
-            false
-        };
-        let mut filas_totales = 0usize;
-        let mut filas_duplicadas = 0usize;
-        if let Some(enc) = &encabezado {
-            filas_totales += 1;
-            if fila_duplicada(&texto_celda(enc)) {
-                filas_duplicadas += 1;
-            }
-        }
-        for fila in &filas {
-            filas_totales += 1;
-            if fila_duplicada(&texto_celda(fila)) {
-                filas_duplicadas += 1;
-            }
-        }
-        if filas_totales >= 2 && filas_duplicadas * 2 > filas_totales {
-            depurar_region(
-                &format!(
-                    "ninguna:filas-duplicadas totales={} duplicadas={}",
-                    filas_totales, filas_duplicadas
-                ),
-                region,
-            );
-            return DestinoRegion::Ninguna;
-        }
-    }
-
-    // Extensión del texto por columna (para anchos y para gridSpan):
-    // el segmento entero va a la columna de su inicio.
-    let mut min_inicio: Vec<f32> = vec![f32::MAX; usadas.len()];
-    let mut max_fin: Vec<f32> = vec![0.0; usadas.len()];
-    for linea in region {
-        for (x_ini, frags) in segmentos_de_linea(linea, config.hueco_segmento_min_pt) {
-            let col = columna_de_inicio(x_ini);
-            for frag in &frags {
-                min_inicio[col] = min_inicio[col].min(frag.x);
-                max_fin[col] = max_fin[col].max(frag.x + frag.ancho);
-            }
-        }
-    }
-
-    // Celdas combinadas horizontales (gridSpan): una celda cuyo texto se
-    // extiende sobre la columna siguiente, que está vacía en esa fila, o
-    // entre cuyas columnas no hay borde vertical dibujado que cubra la
-    // fila (el texto corto de una celda fusionada no llega a delatarla).
-    // Las posiciones x de los bordes verticales dibujados
-    // (`xs_borde_unicos`) se calcularon arriba, antes de partir las
-    // filas, porque R2b las necesita para la columna exterior vacía.
-    // ¿Hay borde vertical dibujado entre las columnas a y b (originales)
-    // que cubra la línea base y? None = no se puede saber (tabla sin
-    // bordes dibujados); Some(true/false) = hay/no hay borde.
-    // (v0.45, R2c) El borde se busca a partir del fin del texto DE
-    // ESTA FILA (`fin_fila`), no del máximo de toda la tabla: con el
-    // máximo global el rango [max_fin[a]−4, min_inicio[b]+4] salía
-    // vacío ([489, 400] en el padrón, porque el nombre más largo
-    // termina en 493 y la columna fantasma empieza en 396) y
-    // `por_borde` no disparaba nunca, así que el nombre corto no
-    // abarcaba la columna vecina vacía aunque no hubiera ningún borde
-    // dibujado entre ambas.
-    let hay_borde_entre = |_a: usize, b: usize, y: f32, fin_fila: f32| -> Option<bool> {
-        if xs_borde_unicos.is_empty() {
-            return None;
-        }
-        let lo = fin_fila - 4.0;
-        let hi = min_inicio[b] + 4.0;
-        let bx = xs_borde_unicos
-            .iter()
-            .find(|x| **x >= lo && **x <= hi)?;
-        Some(
-            reglas_v
-                .iter()
-                .any(|r| (r.x - bx).abs() <= 3.0 && r.y0 <= y + 2.0 && r.y1 >= y - 2.0),
-        )
-    };
-    let mut filas_con_y: Vec<(&mut Vec<Celda>, f32)> = Vec::new();
-    for (fila, y) in filas.iter_mut().zip(filas_y.iter()) {
-        filas_con_y.push((fila, *y));
-    }
-    if let (Some(enc), Some(y)) = (encabezado.as_mut(), encabezado_y) {
-        filas_con_y.push((enc, y));
-    }
-    for (fila, y_fila) in filas_con_y {
-        // Columna original de cada celda (la fila se acorta al fusionar).
-        let mut orig: Vec<usize> = (0..fila.len()).collect();
-        let mut i = 0;
-        while i + 1 < fila.len() {
-            let col_siguiente = orig[i + 1];
-            let por_extension = fila[i].tiene_texto()
-                && !fila[i + 1].tiene_texto()
-                && fila[i].fin_x > usadas[col_siguiente] + 4.0;
-            let por_borde = fila[i].tiene_texto()
-                && !fila[i + 1].tiene_texto()
-                && matches!(
-                    hay_borde_entre(orig[i], col_siguiente, y_fila, fila[i].fin_x),
-                    Some(false)
-                );
-            if por_extension || por_borde {
-                fila[i].grid_span += 1;
-                fila.remove(i + 1);
-                orig.remove(i + 1);
-                // No se avanza i: la celda puede abarcar más columnas.
-            } else {
-                i += 1;
-            }
-        }
-    }
-    // Celdas combinadas verticales (vMerge): una fila cuya celda está vacía
-    // pero la de arriba tiene texto de 2+ líneas y la fila tiene contenido
-    // en otras columnas (la celda de arriba abarca ambas filas).
-    for r in 1..filas.len() {
-        let ncols = filas[r].len();
-        for c in 0..ncols {
-            if filas[r][c].tiene_texto() {
-                continue;
-            }
-            if !filas[r].iter().any(|cel| cel.tiene_texto()) {
-                continue;
-            }
-            if c >= filas[r - 1].len() {
-                continue;
-            }
-            // (v0.47, WD) La fusión vertical solo procede si la celda
-            // de arriba no está cerrada por abajo: si hay una regla
-            // horizontal dibujada entre las dos filas que cubra el
-            // vano de la celda, la celda de arriba termina ahí y la
-            // de abajo es otra celda vacía, no su continuación. Sin
-            // esta guarda, una celda de encabezado de 2 líneas (el
-            // nombre envuelto de un campo) se fusionaba hacia abajo
-            // por todas las filas de datos y su sombreado teñía toda
-            // la columna (la boleta: «SABERES Y PENSAMIENTO
-            // CIENTÍFICO» teñía de amarillo la columna entera; entre
-            // el encabezado y la fila 1er hay una regla dibujada que
-            // cierra la celda). Si la tabla no trae reglas dibujadas,
-            // la guarda no se aplica y la fusión sigue como antes.
-            let y_arriba = filas[r - 1][c]
-                .lineas_y
-                .last()
-                .copied()
-                .unwrap_or(filas_y[r - 1]);
-            let (mut xmin, mut xmax) = (f32::INFINITY, 0.0f32);
-            for (x0, x1) in &filas[r - 1][c].lineas_x {
-                xmin = xmin.min(*x0);
-                xmax = xmax.max(*x1);
-            }
-            let cerrada_por_abajo = xmin.is_finite()
-                && reglas.iter().any(|rg| {
-                    rg.y > y_arriba
-                        && rg.y < filas_y[r]
-                        && rg.x1 >= xmin - 4.0
-                        && rg.x0 <= xmax + 4.0
-                });
-            if cerrada_por_abajo {
-                continue;
-            }
-            match filas[r - 1][c].v_merge {
-                VMerge::Continuacion => {
-                    filas[r][c].v_merge = VMerge::Continuacion;
-                }
-                _ if filas[r - 1][c].tiene_texto() && filas[r - 1][c].lineas.len() >= 2 => {
-                    filas[r - 1][c].v_merge = VMerge::Inicio;
-                    filas[r][c].v_merge = VMerge::Continuacion;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Anchos de columna: el borde entre dos columnas es la línea
-    // vertical dibujada más cercana al hueco entre sus textos; el
-    // borde exterior es la línea más exterior de la cadena (R2b, ver
-    // arriba), no la más cercana al primer racimo. Si no hay línea
-    // dibujada en ese hueco, el punto medio entre el final del texto
-    // izquierdo y el inicio del derecho (con topes para no invadir la
-    // columna siguiente). Así la columna queda tan ancha como sus
-    // celdas reales: la línea de fondo de la página no cuenta (queda
-    // fuera del texto por más de 80 pt).
-    let mut bordes: Vec<f32> = Vec::new();
-    match cadena_exterior(usadas[0], true) {
-        Some(x) => bordes.push(x),
-        None => bordes.push((usadas[0] - 6.0).max(0.0)),
-    }
-    for i in 0..usadas.len() - 1 {
-        let medio = (max_fin[i] + min_inicio[i + 1]) / 2.0;
-        let cerca = xs_borde_unicos
-            .iter()
-            .filter(|x| **x >= max_fin[i] - 4.0 && **x <= min_inicio[i + 1] + 4.0)
-            .min_by(|a, b| {
-                (*a - medio)
-                    .abs()
-                    .partial_cmp(&(*b - medio).abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .copied();
-        match cerca {
-            Some(x) => bordes.push(x),
-            None => {
-                let mut borde = medio;
-                let tope = min_inicio[i + 1] - 4.0;
-                if borde > tope {
-                    borde = tope;
-                }
-                let minimo = usadas[i] + 12.0;
-                if borde < minimo {
-                    borde = minimo;
-                }
-                bordes.push(borde);
-            }
-        }
-    }
-    match cadena_exterior(x1_tabla, false) {
-        Some(x) => bordes.push(x),
-        _ => {
-            let mut derecha = max_fin[usadas.len() - 1] + 6.0;
-            let tope_derecho = ancho_pagina - 36.0;
-            if derecha > tope_derecho {
-                derecha = tope_derecho;
-            }
-            bordes.push(derecha);
-        }
-    }
-
-    // (v0.47, WB-1) Columnas de pie: una columna cuya primera
-    // celda con texto empieza por un pie de figura/tabla («Figura
-    // 23.5. ...») es la columna del pie, no una columna de datos:
-    // el pie fue absorbido por la región de la tabla y sus celdas
-    // nunca llevan sombreado de celda. Su fondo ya lo da, una sola
-    // vez, la forma anclada a su párrafo recortada a su tramo
-    // medido (WA-1); el w:shd de la celda pinta TODA la celda (más
-    // ancha y más alta que el pie: en la tabla estelar del Cosmos
-    // la banda se extendía ~60 pt más allá del texto del pie y
-    // ~47 pt por debajo, hasta el borde derecho). La primera celda
-    // con texto de cada columna decide; se mira antes de asignar.
-    let mut columnas_pie: Vec<bool> = vec![false; usadas.len()];
-    {
-        let mut vista: Vec<bool> = vec![false; usadas.len()];
-        let mut revisar = |celdas: &[Celda]| {
-            let mut col = 0usize;
-            for celda in celdas {
-                let span = celda.grid_span.max(1) as usize;
-                if col < vista.len() && !vista[col] && celda.tiene_texto() {
-                    vista[col] = true;
-                    let primera: String = celda
-                        .lineas
-                        .iter()
-                        .map(|l| {
-                            l.iter()
-                                .map(|c| c.texto.as_str())
-                                .collect::<String>()
-                        })
-                        .find(|t| !t.trim().is_empty())
-                        .unwrap_or_default();
-                    if es_inicio_pie(&primera) {
-                        for k in col..(col + span).min(columnas_pie.len()) {
-                            columnas_pie[k] = true;
-                        }
-                    }
-                }
-                col += span;
-            }
-        };
-        if let Some(enc) = encabezado.as_ref() {
-            revisar(enc);
-        }
-        for fila in filas.iter() {
-            revisar(fila);
-        }
-    }
-
-    // Sombreado y centrado de cada celda, desde los rellenos reales del
-    // PDF y la posición del texto en su celda. Solo se sombrea si un
-    // relleno cubre al menos la mitad de la celda; si el PDF no trae
-    // rellenos, la tabla no lleva fondo (nunca se inventa). Un
-    // degradado de fondo se aproxima con su color dominante.
-    // Devuelve el relleno candidato de la celda (≥50% de cobertura),
-    // lo lleve o no como sombreado: R2 lo usa para las celdas vacías.
-    let asignar = |celda: &mut Celda, col: usize, rango: (f32, f32)| -> Option<String> {
-        let span = celda.grid_span.max(1) as usize;
-        let cx0 = bordes.get(col).copied().unwrap_or(0.0);
-        let cx1 = bordes
-            .get(col + span)
-            .copied()
-            .unwrap_or(*bordes.last().unwrap_or(&0.0));
-        // Primero se unen las líneas envueltas de la celda, para que el
-        // centrado y el sombreado se midan sobre los párrafos reales.
-        unir_lineas_envueltas(celda, cx1 - cx0);
-        // (v0.43, padrón) El solape se mide contra la EXTENSIÓN DEL
-        // TEXTO de la celda (primera baseline − tamaño … última
-        // baseline + descendentes), no contra el rango acolchado de
-        // la fila (±6 pt): el acolchado diluía el ratio por debajo
-        // del 50% aunque el relleno cubriera todo el texto (el
-        // encabezado del padrón: relleno de 19,9 pt sobre un rango de
-        // 27,5 pt → 39% y se perdía su gris real). Sin líneas, el
-        // rango es la EXTENSIÓN DEL TEXTO DE LA FILA (la que pasa el
-        // llamador): una celda vacía comparte la banda de texto de
-        // sus hermanas, y contra el rango acolchado su ratio salía
-        // 0,39 y el candidato se perdía (R2).
-        let (y0, y1) = extension_texto_celda(celda).unwrap_or(rango);
-        let area = (cx1 - cx0).max(1.0) * (y1 - y0).max(1.0);
-        let mut mejor: Option<(f32, String)> = None;
-        for r in rellenos {
-            // (v0.42, punto 8) Como en el sombreado de párrafo: el
-            // fondo se mide con el rectángulo como se pintó, no con
-            // la caja recortada por el CropBox; si no, una celda
-            // cuyo texto vive por encima del borde visible perdía
-            // su fondo y su texto claro se oscurecía.
-            let (rx0, ry0, rx1, ry1) = rect_pintado_relleno(r);
-            let ix0 = rx0.max(cx0);
-            let ix1 = rx1.min(cx1);
-            let iy0 = ry0.max(y0);
-            let iy1 = ry1.min(y1);
-            if ix1 <= ix0 || iy1 <= iy0 {
-                continue;
-            }
-            let solape = (ix1 - ix0) * (iy1 - iy0);
-            if mejor.as_ref().map(|(m, _)| solape > *m).unwrap_or(true) {
-                mejor = Some((solape, r.hex()));
-            }
-        }
-        // Devuelve el relleno candidato (≥50% de la celda) aunque la
-        // celda no lleve texto: el post-pase R2 lo usa para heredar el
-        // sombreado de la fila a la celda vacía.
-        // (v0.47, WB-1) Columna de pie: sin sombreado de celda ni
-        // candidato (para que R2 tampoco lo herede a las vecinas
-        // vacías): su fondo es la forma anclada al pie (WA-1).
-        // (v0.47, WB-3) La celda queda marcada como pie: el post-pase
-        // de texto claro no oscurece su texto (blanco sobre la forma).
-        let es_pie = col < columnas_pie.len() && columnas_pie[col];
-        celda.es_pie = es_pie;
-        let mut candidato: Option<String> = None;
-        if !es_pie {
-            if let Some((solape, hex)) = mejor {
-                if solape / area >= 0.5 {
-                    candidato = Some(hex.clone());
-                    // El relleno solo es fondo de la celda si la celda trae
-                    // texto que se lea sobre él (v0.20): sin texto o con
-                    // texto negro sobre azul, el rectángulo es el fondo de
-                    // la figura de al lado, no de la celda.
-                    let (hay_texto, color_texto) = texto_y_color(&celda.lineas);
-                    if fondo_valido_para_texto(&hex, color_texto, hay_texto) {
-                        celda.sombreado = Some(hex);
-                    }
-                }
-            }
-        }
-        // Sin relleno sólido, un degradado que cubra la celda se
-        // aproxima con su color dominante.
-        if !es_pie && celda.sombreado.is_none() {
-            if let Some(hex) = sombreado_de_area(cx0, y0, cx1, y1, degradados, config) {
-                if candidato.is_none() {
-                    candidato = Some(hex.clone());
-                }
-                let (hay_texto, color_texto) = texto_y_color(&celda.lineas);
-                if fondo_valido_para_texto(&hex, color_texto, hay_texto) {
-                    celda.sombreado = Some(hex);
-                }
-            }
-        }
-        // Centrado: todas las líneas con texto van centradas en la
-        // celda, es decir, con márgenes simétricos a izquierda y
-        // derecha (diferencia de 6 pt o menos) y sin empezar pegadas
-        // al borde izquierdo. La distancia al centro no basta: un
-        // nombre largo que llena su celda tiene el centro cerca del
-        // centro de la celda sin estar centrado.
-        let mut con_texto = 0usize;
-        let mut centradas = 0usize;
-        for (lx0, lx1) in &celda.lineas_x {
-            if *lx1 <= *lx0 {
-                continue;
-            }
-            con_texto += 1;
-            let margen_izq = lx0 - cx0;
-            let margen_der = cx1 - lx1;
-            if (margen_izq - margen_der).abs() <= 6.0 && margen_izq > 3.0 {
-                centradas += 1;
-            }
-        }
-        celda.centrado = con_texto > 0 && centradas == con_texto;
-        // (v0.49, W2) Celda de pie: su texto conserva su alineación
-        // y su sangría medidas en el PDF — nunca se centra (el
-        // centrado se mide contra la columna y la columna del pie es
-        // más estrecha que la forma de fondo que lo cubre: un texto
-        // casi simétrico en su columna sale centrado y, al escalar el
-        // escritor la tabla para que quepa en el área de texto, su
-        // primera letra empieza a la izquierda del borde de la forma
-        // y queda sobre blanco, invisible) y empieza donde empezaba
-        // respecto al borde izquierdo de su columna (la sangría
-        // medida: el inicio de la línea con texto más a la izquierda
-        // menos el borde izquierdo de la columna).
-        if es_pie {
-            celda.centrado = false;
-            let mut sangria = f32::MAX;
-            for (lx0, lx1) in &celda.lineas_x {
-                if *lx1 > *lx0 {
-                    sangria = sangria.min(lx0 - cx0);
-                }
-            }
-            celda.sangria_izquierda_pt = if sangria == f32::MAX {
-                0.0
-            } else {
-                sangria.max(0.0)
-            };
-        }
-        candidato
-    };
-    if let Some(enc) = encabezado.as_mut() {
-        // (v0.45, R2) La celda vacía se mide contra la extensión del
-        // texto de su fila, no contra el rango acolchado (ver
-        // `extension_texto_fila`): sin esto el encabezado del padrón
-        // dejaba 740 huecos blancos en la columna vacía.
-        let rango = extension_texto_fila(enc).unwrap_or(rangos_fila[0]);
-        let mut col = 0usize;
-        let mut candidatos: Vec<Option<String>> = Vec::new();
-        for celda in enc.iter_mut() {
-            candidatos.push(asignar(celda, col, rango));
-            col += celda.grid_span.max(1) as usize;
-        }
-        heredar_sombreado_vacias(enc, &candidatos);
-    }
-    // (v0.45, WC) Encabezado con etiqueta centrada sobre varias
-    // columnas: la etiqueta de una columna ancha va centrada sobre
-    // la unión de su celda y las vecinas VACÍAS del encabezado (el
-    // «NOMBRE» del padrón va centrado sobre la columna real, pero su
-    // celda es la columna fantasma de 184 pt y en ella no centra;
-    // su vecina izquierda del encabezado está vacía). Solo se prueba
-    // la unión cuando la etiqueta NO centra en su propia celda (la
-    // propia celda manda: «NÚMERO» ya centra y su vecina derecha
-    // también está vacía, pero no debe descentrarse).
-    if let Some(enc) = encabezado.as_mut() {
-        let mut cols: Vec<(f32, f32)> = Vec::new();
-        let mut col = 0usize;
-        for celda in enc.iter() {
-            let span = celda.grid_span.max(1) as usize;
-            let cx0 = bordes.get(col).copied().unwrap_or(0.0);
-            let cx1 = bordes
-                .get(col + span)
-                .copied()
-                .unwrap_or(*bordes.last().unwrap_or(&0.0));
-            cols.push((cx0, cx1));
-            col += span;
-        }
-        let tiene_texto: Vec<bool> = enc
-            .iter()
-            .map(|c| c.lineas_x.iter().any(|(lx0, lx1)| lx1 > lx0))
-            .collect();
-        for i in 0..enc.len() {
-            if enc[i].centrado || !tiene_texto[i] {
-                continue;
-            }
-            let mut ux0 = cols[i].0;
-            let mut ux1 = cols[i].1;
-            let mut j = i;
-            while j > 0 && !tiene_texto[j - 1] {
-                j -= 1;
-                ux0 = cols[j].0;
-            }
-            let mut k = i;
-            while k + 1 < enc.len() && !tiene_texto[k + 1] {
-                k += 1;
-                ux1 = cols[k].1;
-            }
-            if ux0 == cols[i].0 && ux1 == cols[i].1 {
-                continue; // sin vecinas vacías: ya se midió en su celda
-            }
-            let mut con = 0usize;
-            let mut centradas = 0usize;
-            for (lx0, lx1) in &enc[i].lineas_x {
-                if *lx1 <= *lx0 {
-                    continue;
-                }
-                con += 1;
-                let margen_izq = lx0 - ux0;
-                let margen_der = ux1 - lx1;
-                if (margen_izq - margen_der).abs() <= 6.0 && margen_izq > 3.0 {
-                    centradas += 1;
-                }
-            }
-            if con > 0 && centradas == con {
-                enc[i].centrado = true;
-            }
-        }
-    }
-    for (r, fila) in filas.iter_mut().enumerate() {
-        let idx_rango = if tiene_encabezado { r + 1 } else { r };
-        let rango_fila = rangos_fila.get(idx_rango).copied().unwrap_or((0.0, 0.0));
-        let rango = extension_texto_fila(fila).unwrap_or(rango_fila);
-        let mut col = 0usize;
-        let mut candidatos: Vec<Option<String>> = Vec::new();
-        for celda in fila.iter_mut() {
-            candidatos.push(asignar(celda, col, rango));
-            col += celda.grid_span.max(1) as usize;
-        }
-        heredar_sombreado_vacias(fila, &candidatos);
-    }
-    // Alineación por columna (v0.11): una columna de números alineados
-    // a la derecha tiene el mismo borde derecho en todas sus filas
-    // aunque los inicios varíen; una columna centrada, el mismo centro.
-    // Se mide solo sobre las filas de datos: el encabezado tiene su
-    // propia alineación (a menudo centrado o a la izquierda) y su borde
-    // derecho no es el de la columna, así que contaminaría la medida.
-    // Solo se consideran celdas de una columna: una celda fusionada no
-    // dice nada de la alineación de su columna. Hacen falta al menos 2
-    // líneas: una sola no establece alineación.
-    let mut por_columna: Vec<Vec<(f32, f32)>> = vec![Vec::new(); usadas.len()];
-    let mut recoger = |fila: &[Celda]| {
-        let mut col = 0usize;
-        for celda in fila {
-            if celda.grid_span <= 1 {
-                for (lx0, lx1) in &celda.lineas_x {
-                    if *lx1 > *lx0 {
-                        por_columna[col].push((*lx0, *lx1));
-                    }
-                }
-            }
-            col += celda.grid_span.max(1) as usize;
-        }
-    };
-    for fila in filas.iter() {
-        recoger(fila);
-    }
-    let mut alineacion_col: Vec<AlineacionCelda> =
-        vec![AlineacionCelda::Izquierda; usadas.len()];
-    // (v0.45, WC) Columna definitivamente a la izquierda: todos los
-    // inicios iguales (≤6 pt) pero los centros varían (>6 pt, los
-    // anchos varían). Si inicios Y centros son iguales (todas las
-    // líneas idénticas, p. ej. los números de 5 cifras de una sola
-    // página), la medida es ambigua: no dice si la columna es de
-    // izquierda o centrada, y el centrado por celda se conserva.
-    let mut def_izq: Vec<bool> = vec![false; usadas.len()];
-    for (ci, lineas) in por_columna.iter().enumerate() {
-        if lineas.len() < 2 {
-            continue;
-        }
-        let (mut min_ini, mut max_ini) = (f32::MAX, f32::MIN);
-        let (mut min_fin, mut max_fin) = (f32::MAX, f32::MIN);
-        let (mut min_cen, mut max_cen) = (f32::MAX, f32::MIN);
-        for (x0, x1) in lineas {
-            min_ini = min_ini.min(*x0);
-            max_ini = max_ini.max(*x0);
-            min_fin = min_fin.min(*x1);
-            max_fin = max_fin.max(*x1);
-            let c = (x0 + x1) / 2.0;
-            min_cen = min_cen.min(c);
-            max_cen = max_cen.max(c);
-        }
-        // Tolerancia 6 pt (la misma de la fusión por borde derecho):
-        // los anchos medidos varían unos puntos por los hombros de los
-        // glifos (p. ej. "1000" termina 5.8 pt antes que "150").
-        if max_fin - min_fin <= 6.0 && max_ini - min_ini > 6.0 {
-            alineacion_col[ci] = AlineacionCelda::Derecha;
-        } else if max_cen - min_cen <= 6.0 && max_ini - min_ini > 6.0 {
-            alineacion_col[ci] = AlineacionCelda::Centro;
-        }
-        if max_ini - min_ini <= 6.0 && max_cen - min_cen > 6.0 {
-            def_izq[ci] = true;
-        }
-    }
-    // La alineación por columna se escribe solo en las filas de datos:
-    // el encabezado conserva su alineación propia (centrado o izquierda).
-    // (v0.45, WC) Cuando la columna se midió como centrada o como
-    // derecha, o definitivamente a la izquierda, la medida de la
-    // columna manda sobre el centrado por celda: el centrado por
-    // celda se mide contra la celda y una celda de nombre de una
-    // columna (~172 pt) dentro de una columna de 184 pt sale
-    // simétrica por casualidad y se centra, aunque la columna sea de
-    // izquierda (el padrón: los nombres de una columna salían
-    // centrados y los de span a la izquierda). Si la medida es
-    // ambigua (todas las líneas idénticas) o la columna no se midió,
-    // el centrado por celda se conserva (los números de 5 cifras de
-    // una sola página son idénticos: no dicen si la columna centra).
-    let escribir_alineacion = |fila: &mut [Celda]| {
-        let mut col = 0usize;
-        for celda in fila.iter_mut() {
-            if celda.grid_span <= 1 {
-                // (v0.49, W2) La celda de pie no toma la alineación
-                // de su columna: su texto se mide contra la forma de
-                // fondo que lo cubre, no contra la columna (ver
-                // `asignar`): queda a la izquierda, sin centrar.
-                if celda.es_pie {
-                    celda.alineacion = AlineacionCelda::Izquierda;
-                    celda.centrado = false;
-                } else {
-                    celda.alineacion = alineacion_col[col];
-                    if alineacion_col[col] == AlineacionCelda::Centro {
-                        celda.centrado = true;
-                    } else if alineacion_col[col] == AlineacionCelda::Derecha || def_izq[col] {
-                        celda.centrado = false;
-                    }
-                }
-            }
-            col += celda.grid_span.max(1) as usize;
-        }
-    };
-    for fila in filas.iter_mut() {
-        escribir_alineacion(fila);
-    }
-
-    let mut anchos: Vec<f32> = Vec::new();
-    for w in bordes.windows(2) {
-        anchos.push((w[1] - w[0]).max(12.0));
-    }
-
-    // Bordes: rejilla real solo si el PDF dibujó bordes horizontales
-    // en al menos dos niveles (cada nivel ya cubre ≥40% del ancho)
-    // Y bordes verticales que cubran al menos la mitad de la altura
-    // de la tabla en al menos dos bordes de columna. Antes bastaba
-    // cualquier línea dibujada en la zona para que TODA la tabla
-    // llevara rejilla, y las tablas detectadas por alineación en las
-    // diapositivas (una línea suelta de un diagrama, dos subrayados)
-    // salían con cajitas grises inventadas. Sin rejilla dibujada, la
-    // tabla sale sin bordes (como las firmas).
-    let alto_tabla = (y_ultima - y_primera).max(1.0);
-    let mut bordes_v_reales = 0usize;
-    for &bx in &xs_borde_unicos {
-        // Unión de los segmentos verticales cerca de bx, recortados
-        // a la altura de la tabla (los bordes se dibujan celda a
-        // celda: ningún segmento solo cubre la tabla, pero juntos sí).
-        let mut segs: Vec<(f32, f32)> = reglas_v
-            .iter()
-            .filter(|r| (r.x - bx).abs() <= 3.0)
-            .map(|r| (r.y0.max(y_primera), r.y1.min(y_ultima)))
-            .filter(|(a, b)| b > a)
-            .collect();
-        segs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut cubierto = 0.0f32;
-        let mut cur0 = f32::NEG_INFINITY;
-        let mut cur1 = f32::NEG_INFINITY;
-        for (a, b) in segs {
-            if a <= cur1 {
-                cur1 = cur1.max(b);
-            } else {
-                if cur1 > cur0 {
-                    cubierto += cur1 - cur0;
-                }
-                cur0 = a;
-                cur1 = b;
-            }
-        }
-        if cur1 > cur0 {
-            cubierto += cur1 - cur0;
-        }
-        if cubierto / alto_tabla >= 0.5 {
-            bordes_v_reales += 1;
-        }
-    }
-    let con_bordes = limites_unicos.len() >= 2 && bordes_v_reales >= 2;
-
-    // Fila de título combinada: la línea candidata es el título de la
-    // tabla si va justo antes de su primera fila (hueco de al menos 8
-    // pt y como mucho 1.6× el paso de fila) y es claramente mayor que
-    // el encabezado (1.3× su tamaño). En el simposio, "Conferencias
-    // magistrales del Simposio" (14 pt) va 23.8 pt antes del
-    // encabezado (8 pt) con paso de fila ~19.5 pt: se acepta. En
-    // cambio, "Duración: 45 minutos…" (8 pt) antes de la tabla de
-    // "Mesa de trabajo" no es mayor que su encabezado y se rechaza.
-    let titulo = match titulo_candidato {
-        Some(cand) => {
-            let primera_y = filas_lineas[0][0].y;
-            let tam_primera = filas_lineas[0][0].tamano.max(6.0);
-            let mut huecos: Vec<f32> = filas_lineas
-                .windows(2)
-                .map(|w| w[1][0].y - w[0][0].y)
-                .filter(|h| *h > 0.0)
-                .collect();
-            huecos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let paso_fila = huecos
-                .get(huecos.len() / 2)
-                .copied()
-                .unwrap_or(tam_primera * 2.0);
-            let hueco_titulo = primera_y - cand.y;
-            // (v0.61, R16) Frontera de tabla: si una regla horizontal
-            // separa al candidato de la primera fila, el candidato
-            // está FUERA del borde de la tabla — es su título (un
-            // encabezado del documento), no una fila. El borde
-            // superior dibujado es la frontera: el título de «Pares
-            // de apriete» (oficio-1) y el de «Producción semanal»
-            // (oficio-3) quedan como párrafos Heading antes de la
-            // tabla en vez de tragarse como fila 0. Sin regla entre
-            // ambos, se mantiene el comportamiento anterior.
-            let fuera_por_regla = limites_unicos
-                .iter()
-                .any(|y| *y > cand.y && *y < primera_y);
-            if hueco_titulo >= 8.0
-                && hueco_titulo <= 1.6 * paso_fila
-                && cand.tamano >= 1.3 * tam_primera
-                && !fuera_por_regla
-            {
-                let x0 = cand
-                    .fragmentos
-                    .iter()
-                    .map(|f| f.x)
-                    .fold(f32::INFINITY, f32::min);
-                let x1 = cand
-                    .fragmentos
-                    .iter()
-                    .map(|f| f.x + f.ancho)
-                    .fold(0.0f32, f32::max);
-                let mut celda = Celda::vacia();
-                celda.lineas = vec![cand.corridas(config)];
-                celda.lineas_x = vec![(x0, x1)];
-                celda.lineas_y = vec![cand.y];
-                celda.fin_x = x1;
-                celda.grid_span = usadas.len() as u32;
-                celda.sin_bordes = true;
-                Some(vec![celda])
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
-
-    // Medidas por fila para el relleno vertical medido (post-pase):
-    // y de la primera baseline, nº de baselines distintas (renglones
-    // de la celda más alta) y tamaño máximo de la fila. El paso entre
-    // dos primeras baselines seguidas es la altura de la fila.
-    let mut medidas_fila: Vec<(f32, u32, f32)> = Vec::new();
-    for fila in &filas_lineas {
-        if fila.is_empty() {
-            continue;
-        }
-        let y_primera = fila.iter().map(|l| l.y).fold(f32::INFINITY, f32::min);
-        let mut ys: Vec<f32> = fila.iter().map(|l| l.y).collect();
-        ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let mut n = 0u32;
-        let mut ultima: Option<f32> = None;
-        for y in ys {
-            if ultima.map(|u| (y - u).abs() > 1.0).unwrap_or(true) {
-                n += 1;
-                ultima = Some(y);
-            }
-        }
-        let tam_max = fila
-            .iter()
-            .map(|l| l.tamano)
-            .fold(0.0f32, f32::max)
-            .max(6.0);
-        medidas_fila.push((y_primera, n.max(1), tam_max));
-    }
-
-    depurar_region(
-        &format!(
-            "tabla:filas={} encabezado={} con_bordes={}",
-            filas.len(),
-            encabezado.is_some(),
-            con_bordes
-        ),
+    // (v0.97, R152) Filas y celdas de la región.
+    let Some(FilasRegion {
+        limites_unicos,
+        limites_col,
+        mut encabezado,
+        encabezado_y,
+        mut filas,
+        filas_y,
+        filas_lineas,
+        rangos_fila,
+        tiene_encabezado,
+    }) = filas_y_celdas_region(
         region,
+        reglas,
+        config,
+        &usadas,
+        &inicios,
+        &fines,
+        vacia_izq,
+        vacia_der,
+        &bordes_rejilla,
+        x0_tabla,
+        x1_tabla,
+        y_primera,
+        y_ultima,
+        muestras_interlineado,
+    )
+    else {
+        return DestinoRegion::Ninguna;
+    };
+
+    // (v0.97, R152) Texto duplicado y celdas combinadas.
+    let Some((min_inicio, max_fin)) = combinadas_region(
+        region,
+        reglas,
+        reglas_v,
+        config,
+        &usadas,
+        &limites_col,
+        &xs_borde_unicos,
+        &bordes_rejilla,
+        &mut encabezado,
+        encabezado_y,
+        &mut filas,
+        &filas_y,
+    ) else {
+        return DestinoRegion::Ninguna;
+    };
+
+    // (v0.97, R152) Anchos, sombreado y alineación.
+    let (bordes, anchos) = anchos_sombreado_alineacion_region(
+        reglas_v,
+        rellenos,
+        degradados,
+        ancho_pagina,
+        config,
+        &usadas,
+        x1_tabla,
+        y_primera,
+        y_ultima,
+        &bordes_rejilla,
+        &xs_borde_unicos,
+        &min_inicio,
+        &max_fin,
+        &mut encabezado,
+        &mut filas,
+        tiene_encabezado,
+        &rangos_fila,
     );
-    DestinoRegion::Tabla(Bloque::Tabla {
-        anchos_pt: anchos,
+
+    // (v0.97, R152) Cierre de la tabla.
+    cerrar_tabla_region(
+        region,
+        config,
+        reglas,
+        reglas_v,
+        titulo_candidato,
+        &usadas,
+        &xs_borde_unicos,
+        &limites_unicos,
+        y_primera,
+        y_ultima,
         encabezado,
         filas,
-        con_bordes,
-        titulo,
-        medidas_fila,
-        // El relleno se calcula en el post-pase de `reconstruir`, cuando
-        // ya se conoce el interlineado global de las celdas.
-        relleno_vertical_pt: 0.0,
-        // Borde izquierdo medido (v0.41): el primer borde de columna;
-        // el comparador lo usa para la sangría de tabla (tblInd).
-        x_pt: bordes.first().copied(),
-        sangria_pt: 0.0,
-    })
+        &filas_lineas,
+        &bordes,
+        anchos,
+    )
 }
 
 // ---- movido desde src/reconstruccion.rs (v0.41, punto 5) ----
@@ -4030,6 +4745,26 @@ pub(crate) fn comparte_base_fuera(
 /// devuelve el bloque y las claves de los fragmentos que hay que
 /// quitar del cuerpo. None si las líneas forman otra cosa (tabla).
 #[allow(clippy::too_many_arguments)]
+/// (v0.94, R145) Radio de esquina medido de un dibujo
+/// rectángulo redondeado (0 si esquinas vivas o no encaja): el
+/// cuadro de texto que lo sustituye conserva su radio.
+fn radio_de_dibujo(d: &crate::pdf_entrada::DibujoVectorial) -> f32 {
+    if d.polilineas.len() != 1 {
+        return 0.0;
+    }
+    let mut v = d.polilineas[0].clone();
+    if v.len() > 2
+        && (v[0].0 - v[v.len() - 1].0).abs() <= 0.05
+        && (v[0].1 - v[v.len() - 1].1).abs() <= 0.05
+    {
+        v.pop();
+        crate::pdf_entrada_dibujos::radio_esquina_medida(&v, d.ancho_pt, d.alto_pt)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    }
+}
+
 pub(crate) fn construir_cuadro(
     dentro: &[Linea],
     x_pt: f32,
@@ -4038,6 +4773,9 @@ pub(crate) fn construir_cuadro(
     alto_pt: f32,
     borde: Option<((u8, u8, u8), f32)>,
     relleno: Option<(u8, u8, u8)>,
+    // (v0.94, R145) Radio medido del rectángulo que encierra el
+    // texto (0 = esquinas vivas).
+    radio_pt: f32,
     estado: &mut EstadoListas,
     muestras_paso: &mut Vec<(f32, f32)>,
     muestras_despues: &mut Vec<(f32, f32)>,
@@ -4142,6 +4880,7 @@ pub(crate) fn construir_cuadro(
             ancla_parrafo: false,
             anclado: true,
             espacio_antes_pt: 0.0,
+            radio_pt,
         },
         claves,
     ))
@@ -4469,6 +5208,7 @@ pub(crate) fn detectar_cuadros_texto(
             d_alto,
             Some((d.color_trazo, d.grosor_pt)),
             d.color_relleno,
+            radio_de_dibujo(d),
             estado,
             muestras_paso,
             muestras_despues,
@@ -4566,6 +5306,18 @@ pub(crate) fn detectar_cuadros_texto(
             alto,
             None,
             Some(r.color),
+            pagina
+                .dibujos
+                .iter()
+                .find(|o| {
+                    let (ox0, oy0, ox1, oy1) = rect_pintado_dibujo(o);
+                    (ox0 - x0).abs() < 0.5
+                        && (oy0 - y0).abs() < 0.5
+                        && (ox1 - ox0 - ancho).abs() < 0.5
+                        && (oy1 - oy0 - alto).abs() < 0.5
+                })
+                .map(|o| radio_de_dibujo(o))
+                .unwrap_or(0.0),
             estado,
             muestras_paso,
             muestras_despues,
@@ -4631,6 +5383,8 @@ mod pruebas_cuadro_texto {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -4657,7 +5411,7 @@ mod pruebas_cuadro_texto {
         let mut m3 = Vec::new();
         let config = Config::default();
         let (bloque, _) = construir_cuadro(
-            &dentro, 10.0, 90.0, 40.0, 20.0, None, None, &mut estado, &mut m1, &mut m2, &mut m3,
+            &dentro, 10.0, 90.0, 40.0, 20.0, None, None, 0.0, &mut estado, &mut m1, &mut m2, &mut m3,
             &config,
         )
         .expect("el cuadro debe construirse");
@@ -4686,7 +5440,7 @@ mod pruebas_cuadro_texto {
         let mut m3 = Vec::new();
         let config = Config::default();
         let (bloque, _) = construir_cuadro(
-            &dentro, 10.0, 90.0, 40.0, 20.0, None, None, &mut estado, &mut m1, &mut m2, &mut m3,
+            &dentro, 10.0, 90.0, 40.0, 20.0, None, None, 0.0, &mut estado, &mut m1, &mut m2, &mut m3,
             &config,
         )
         .expect("el cuadro debe construirse");
@@ -4758,6 +5512,8 @@ mod pruebas_fondo_medido_v046 {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -5176,6 +5932,8 @@ mod pruebas_tablas_v045 {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -5244,39 +6002,39 @@ mod pruebas_tablas_v045 {
                 y: 211.0,
                 x0: 36.6,
                 x1: 770.6,
-            },
+             color: None, grosor_pt: 0.0 },
             ReglaHorizontal {
                 y: 231.0,
                 x0: 36.6,
                 x1: 770.6,
-            },
+             color: None, grosor_pt: 0.0 },
         ];
         let reglas_v = vec![
             ReglaVertical {
                 x: 36.6,
                 y0: 211.2,
                 y1: 231.1,
-            },
+             color: None, grosor_pt: 0.0 },
             ReglaVertical {
                 x: 84.6,
                 y0: 211.2,
                 y1: 231.1,
-            },
+             color: None, grosor_pt: 0.0 },
             ReglaVertical {
                 x: 207.7,
                 y0: 211.2,
                 y1: 231.1,
-            },
+             color: None, grosor_pt: 0.0 },
             ReglaVertical {
                 x: 651.0,
                 y0: 211.2,
                 y1: 231.1,
-            },
+             color: None, grosor_pt: 0.0 },
             ReglaVertical {
                 x: 770.6,
                 y0: 211.2,
                 y1: 231.1,
-            },
+             color: None, grosor_pt: 0.0 },
         ];
         let rellenos = vec![Relleno {
             x0: 36.6,
@@ -5763,29 +6521,29 @@ mod pruebas_tablas_v045 {
                 y: 80.0,
                 x0: 52.3,
                 x1: 575.4,
-            },
+             color: None, grosor_pt: 0.0 },
             ReglaHorizontal {
                 y: 125.0,
                 x0: 52.3,
                 x1: 575.4,
-            },
+             color: None, grosor_pt: 0.0 },
         ];
         let reglas_v = vec![
             ReglaVertical {
                 x: 52.3,
                 y0: 80.0,
                 y1: 125.0,
-            },
+             color: None, grosor_pt: 0.0 },
             ReglaVertical {
                 x: 406.8,
                 y0: 80.0,
                 y1: 125.0,
-            },
+             color: None, grosor_pt: 0.0 },
             ReglaVertical {
                 x: 575.4,
                 y0: 80.0,
                 y1: 125.0,
-            },
+             color: None, grosor_pt: 0.0 },
         ];
         let rellenos = vec![Relleno {
             x0: 406.8,
@@ -6197,6 +6955,8 @@ mod pruebas_wd_v048 {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -6261,11 +7021,11 @@ mod pruebas_wd_v048 {
     }
 
     fn regla_h(y: f32, x0: f32, x1: f32) -> ReglaHorizontal {
-        ReglaHorizontal { y, x0, x1 }
+        ReglaHorizontal { y, x0, x1, color: None, grosor_pt: 0.0 }
     }
 
     fn regla_v(x: f32, y0: f32, y1: f32) -> ReglaVertical {
-        ReglaVertical { x, y0, y1 }
+        ReglaVertical { x, y0, y1, color: None, grosor_pt: 0.0 }
     }
 
     // ---- WD Fix B1: invariante de racimos ----
@@ -6740,6 +7500,8 @@ mod pruebas_bandas_v082 {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -6848,5 +7610,350 @@ mod pruebas_bandas_v082 {
         // Ambas bandas cuerpo: no se parte.
         let escalonada = pagina_escalonada();
         assert!(partir_region_mixta(&escalonada, &bandas, &Config::default()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod pruebas_v092_tablas {
+    use super::*;
+    use crate::pdf_entrada::{Degradado, ReglaHorizontal, ReglaVertical};
+
+    fn frag(texto: &str, x: f32, y: f32, ancho: f32) -> Fragmento {
+        Fragmento {
+            texto: texto.to_string(),
+            x,
+            y,
+            tamano: 11.0,
+            negrita: false,
+            cursiva: false,
+            ancho,
+            color: None,
+            fuente: String::new(),
+            enlace: None,
+            enlace_interno: None,
+            angulo: 0.0,
+            vertical: false,
+            nota_pie: None,
+            subrayado: false,
+            tachado: false,
+            orden: 0,
+            desplazamiento: 0.0,
+            resaltado: None,
+            mcid: None,
+            orden_estructura: None,
+            rol_estructura: None,
+            lang: None,
+            campo_formulario: None,
+            de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
+        }
+    }
+
+    fn linea(frags: Vec<Fragmento>, y: f32) -> Linea {
+        let x = frags.first().map(|f| f.x).unwrap_or(0.0);
+        Linea {
+            fragmentos: frags,
+            x,
+            y,
+            tamano: 11.0,
+            capitular: None,
+        }
+    }
+
+    fn convertir(
+        region: &[Linea],
+        reglas: &[ReglaHorizontal],
+        reglas_v: &[ReglaVertical],
+    ) -> Bloque {
+        let config = Config::default();
+        let mut muestras = Vec::new();
+        let degradados: Vec<Degradado> = Vec::new();
+        match region_a_tabla(
+            region,
+            &[110.0, 243.0, 376.0],
+            612.0,
+            reglas,
+            reglas_v,
+            &[],
+            &degradados,
+            None,
+            &mut muestras,
+            &[],
+            &config,
+        ) {
+            DestinoRegion::Tabla(b) => b,
+            _ => panic!("se esperaba Tabla para la región sintética v0.92"),
+        }
+    }
+
+    fn rh(y: f32, x0: f32, x1: f32) -> ReglaHorizontal {
+        ReglaHorizontal {
+            y,
+            x0,
+            x1,
+            color: Some((0, 0, 0)),
+            grosor_pt: 1.0,
+        }
+    }
+
+    fn rv(x: f32, y0: f32, y1: f32) -> ReglaVertical {
+        ReglaVertical {
+            x,
+            y0,
+            y1,
+            color: Some((0, 0, 0)),
+            grosor_pt: 1.0,
+        }
+    }
+
+    /// Rejilla 3 columnas (100/233/366/500) y 3 filas
+    /// (100/140/180/220). `sin_v_encabezado`: x sin vertical en la
+    /// banda del encabezado (celda combinada). `parcial_180`: la
+    /// horizontal de y=180 solo cubre desde x=233 (vMerge).
+    fn rejilla(sin_v_encabezado: &[f32], parcial_180: bool) -> (Vec<ReglaHorizontal>, Vec<ReglaVertical>) {
+        let mut reglas = vec![rh(100.0, 100.0, 500.0), rh(140.0, 100.0, 500.0)];
+        reglas.push(if parcial_180 {
+            rh(180.0, 233.0, 500.0)
+        } else {
+            rh(180.0, 100.0, 500.0)
+        });
+        reglas.push(rh(220.0, 100.0, 500.0));
+        let mut reglas_v = Vec::new();
+        for x in [100.0, 233.0, 366.0, 500.0] {
+            if sin_v_encabezado.contains(&x) {
+                reglas_v.push(rv(x, 140.0, 220.0));
+            } else {
+                reglas_v.push(rv(x, 100.0, 220.0));
+            }
+        }
+        (reglas, reglas_v)
+    }
+
+    fn datos() -> Vec<Linea> {
+        vec![
+            linea(
+                vec![
+                    frag("Alfa", 110.0, 165.0, 25.0),
+                    frag("10", 243.0, 165.0, 15.0),
+                    frag("20", 376.0, 165.0, 15.0),
+                ],
+                165.0,
+            ),
+            linea(
+                vec![
+                    frag("Beta", 110.0, 205.0, 25.0),
+                    frag("30", 243.0, 205.0, 15.0),
+                    frag("40", 376.0, 205.0, 15.0),
+                ],
+                205.0,
+            ),
+        ]
+    }
+
+    fn encabezado_normal() -> Linea {
+        linea(
+            vec![
+                frag("Concepto", 110.0, 125.0, 50.0),
+                frag("Enero", 243.0, 125.0, 30.0),
+                frag("Febrero", 376.0, 125.0, 40.0),
+            ],
+            125.0,
+        )
+    }
+
+    #[test]
+    fn r141_bordes_medidos_dominantes() {
+        // Rejilla azul de 2,25 pt: el dominante medido llega a la
+        // tabla en las dos orientaciones (antes: gris fijo).
+        let (mut reglas, mut reglas_v) = rejilla(&[], false);
+        for r in &mut reglas {
+            r.color = Some((0, 0, 255));
+            r.grosor_pt = 2.25;
+        }
+        for r in &mut reglas_v {
+            r.color = Some((0, 0, 255));
+            r.grosor_pt = 2.25;
+        }
+        let mut region = vec![encabezado_normal()];
+        region.extend(datos());
+        match convertir(&region, &reglas, &reglas_v) {
+            Bloque::Tabla {
+                con_bordes,
+                bordes_medidos,
+                ..
+            } => {
+                assert!(con_bordes);
+                let m = bordes_medidos.expect("bordes medidos");
+                assert_eq!(m.horizontal.unwrap().color, (0, 0, 255));
+                assert_eq!(m.horizontal.unwrap().grosor_pt, 2.25);
+                assert_eq!(m.vertical.unwrap().color, (0, 0, 255));
+            }
+            _ => panic!("se esperaba Tabla"),
+        }
+    }
+
+    #[test]
+    fn r141_booktabs_solo_horizontales() {
+        // Solo reglas horizontales: borde horizontal medido y
+        // vertical none (antes la tabla salía sin ningún borde).
+        let (reglas, _) = rejilla(&[], false);
+        let mut region = vec![encabezado_normal()];
+        region.extend(datos());
+        match convertir(&region, &reglas, &[]) {
+            Bloque::Tabla {
+                con_bordes,
+                bordes_medidos,
+                ..
+            } => {
+                assert!(con_bordes, "booktabs con bordes horizontales");
+                let m = bordes_medidos.expect("bordes medidos");
+                assert!(m.horizontal.is_some());
+                assert!(m.vertical.is_none(), "sin verticales dibujadas");
+            }
+            _ => panic!("se esperaba Tabla"),
+        }
+    }
+
+    fn region_vmerge(parcial: bool) -> (Vec<Linea>, Vec<ReglaHorizontal>, Vec<ReglaVertical>) {
+        let (reglas, reglas_v) = rejilla(&[], parcial);
+        let region = vec![
+            encabezado_normal(),
+            linea(
+                vec![
+                    frag("Total", 110.0, 165.0, 30.0),
+                    frag("10", 243.0, 165.0, 15.0),
+                    frag("20", 376.0, 165.0, 15.0),
+                ],
+                165.0,
+            ),
+            linea(
+                vec![frag("30", 243.0, 205.0, 15.0), frag("40", 376.0, 205.0, 15.0)],
+                205.0,
+            ),
+        ];
+        (region, reglas, reglas_v)
+    }
+
+    #[test]
+    fn r142_vmerge_una_linea_con_regla_parcial() {
+        let (region, reglas, reglas_v) = region_vmerge(true);
+        match convertir(&region, &reglas, &reglas_v) {
+            Bloque::Tabla { filas, .. } => {
+                assert_eq!(filas[0][0].v_merge, VMerge::Inicio, "Total de una línea");
+                assert_eq!(filas[1][0].v_merge, VMerge::Continuacion);
+            }
+            _ => panic!("se esperaba Tabla"),
+        }
+    }
+
+    #[test]
+    fn r142_vmerge_cerrada_no_fusiona() {
+        // Control: regla completa entre las filas, la vacía es suya.
+        let (region, reglas, reglas_v) = region_vmerge(false);
+        match convertir(&region, &reglas, &reglas_v) {
+            Bloque::Tabla { filas, .. } => {
+                assert_eq!(filas[0][0].v_merge, VMerge::Ninguno);
+                assert_eq!(filas[1][0].v_merge, VMerge::Ninguno);
+            }
+            _ => panic!("se esperaba Tabla"),
+        }
+    }
+
+    #[test]
+    fn r142_sin_rejilla_no_inventa_vmerge() {
+        // Control: sin reglas dibujadas, la vacía bajo un texto de
+        // una línea es solo una celda vacía.
+        let (region, _, _) = region_vmerge(true);
+        match convertir(&region, &[], &[]) {
+            Bloque::Tabla { filas, .. } => {
+                assert!(filas
+                    .iter()
+                    .flatten()
+                    .all(|c| c.v_merge == VMerge::Ninguno));
+            }
+            _ => panic!("se esperaba Tabla"),
+        }
+    }
+
+    #[test]
+    fn r143_gridspan_encabezado_centrado_sin_fantasma() {
+        // Encabezado centrado en su celda combinada de dos columnas:
+        // 3 columnas (sin fantasma) y gridSpan=2.
+        let (reglas, reglas_v) = rejilla(&[233.0], false);
+        let mut region = vec![linea(
+            vec![
+                frag("Encabezado general", 183.0, 125.0, 100.0),
+                frag("Valor", 376.0, 125.0, 30.0),
+            ],
+            125.0,
+        )];
+        region.extend(datos());
+        match convertir(&region, &reglas, &reglas_v) {
+            Bloque::Tabla {
+                anchos_pt,
+                encabezado,
+                filas,
+                ..
+            } => {
+                assert_eq!(anchos_pt.len(), 3, "sin columna fantasma: {anchos_pt:?}");
+                let enc = encabezado.expect("encabezado");
+                assert_eq!(enc.len(), 2);
+                assert_eq!(enc[0].grid_span, 2);
+                assert!(filas.iter().all(|f| f.len() == 3));
+            }
+            _ => panic!("se esperaba Tabla"),
+        }
+    }
+
+    #[test]
+    fn r143_gridspan_fila_combinada_sola() {
+        // Fila combinada de tres columnas con el texto centrado y
+        // sin otra celda: gridSpan=3 dentro de la tabla.
+        let (reglas, reglas_v) = rejilla(&[233.0, 366.0], false);
+        let mut region = vec![linea(
+            vec![frag("Titulo de la tabla", 250.0, 125.0, 100.0)],
+            125.0,
+        )];
+        region.extend(datos());
+        match convertir(&region, &reglas, &reglas_v) {
+            Bloque::Tabla {
+                anchos_pt, filas, ..
+            } => {
+                assert_eq!(anchos_pt.len(), 3);
+                assert_eq!(filas[0].len(), 1, "una celda combinada");
+                assert_eq!(filas[0][0].grid_span, 3);
+            }
+            _ => panic!("se esperaba Tabla"),
+        }
+    }
+
+    #[test]
+    fn r143_control_centrados_en_su_celda_sin_span() {
+        // Control: encabezados centrados cada uno en su celda, con
+        // todas las verticales: 3 columnas y ningún span.
+        let (reglas, reglas_v) = rejilla(&[], false);
+        let mut region = vec![linea(
+            vec![
+                frag("Concepto", 141.0, 125.0, 50.0),
+                frag("Enero", 285.0, 125.0, 30.0),
+                frag("Febrero", 413.0, 125.0, 40.0),
+            ],
+            125.0,
+        )];
+        region.extend(datos());
+        match convertir(&region, &reglas, &reglas_v) {
+            Bloque::Tabla {
+                anchos_pt,
+                encabezado,
+                ..
+            } => {
+                assert_eq!(anchos_pt.len(), 3, "sin fantasmas: {anchos_pt:?}");
+                let enc = encabezado.expect("encabezado");
+                assert_eq!(enc.len(), 3);
+                assert!(enc.iter().all(|c| c.grid_span == 1));
+            }
+            _ => panic!("se esperaba Tabla"),
+        }
     }
 }

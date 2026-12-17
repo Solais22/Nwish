@@ -227,7 +227,11 @@ pub(crate) fn calcular_hash(
 
 /// Deriva la clave de archivo (32 bytes) desde el diccionario
 /// Encrypt y una contraseña: prueba primero la de usuario (/U+/UE)
-/// y luego la de propietario (/O+/OE). `None` si ninguna valida.
+/// y, solo si `permitir_propietario`, luego la de propietario
+/// (/O+/OE). `None` si ninguna valida. (v0.89, R137) Sin
+/// contraseña indicada solo se prueba la vacía como usuario: con
+/// propietario vacío y usuario con clave, probar la vacía como
+/// propietario abría el documento sin pedir la clave de usuario.
 pub(crate) fn derivar_clave_archivo(
     revision: i64,
     u: &[u8],
@@ -235,6 +239,7 @@ pub(crate) fn derivar_clave_archivo(
     o: &[u8],
     oe: &[u8],
     contrasena: &[u8],
+    permitir_propietario: bool,
 ) -> Option<Vec<u8>> {
     let pw: &[u8] = &contrasena[..contrasena.len().min(127)];
     let iv_cero = [0u8; 16];
@@ -249,7 +254,7 @@ pub(crate) fn derivar_clave_archivo(
         }
     }
     // Contraseña de propietario: el tercer sumando es la U entera.
-    if o.len() >= 48 && u.len() >= 48 && oe.len() == 32 {
+    if permitir_propietario && o.len() >= 48 && u.len() >= 48 && oe.len() == 32 {
         let hash = calcular_hash(revision, pw, &o[32..40], &u[..48]);
         if hash == o[..32] {
             let clave = calcular_hash(revision, pw, &o[40..48], &u[..48]);
@@ -314,7 +319,9 @@ fn descifrar_objeto_recursivo(obj: &mut Object, clave_archivo: &[u8]) {
         _ => {}
     }
 }
-/// Descifra el documento con AES-256 (V=5, R=5/6) usando `password`.
+/// Descifra el documento con AES-256 (V=5, R=5/6) usando la
+/// contraseña dada (como usuario y, solo si `permitir_propietario`,
+/// también como propietario; ver R137 en pdf_entrada_cifrado.rs).
 /// Recorrido como `Document::decrypt` de lopdf: salta el diccionario
 /// Encrypt y el stream Metadata si `EncryptMetadata` es falso,
 /// descifra los String/Stream (también los anidados en diccionarios y
@@ -325,6 +332,7 @@ fn descifrar_objeto_recursivo(obj: &mut Object, clave_archivo: &[u8]) {
 pub(crate) fn descifrar_documento_aes(
     doc: &mut Document,
     password: &str,
+    permitir_propietario: bool,
 ) -> Result<Option<i32>, ErrorAes> {
     let id_encrypt = doc
         .trailer
@@ -374,6 +382,7 @@ pub(crate) fn descifrar_documento_aes(
         &o,
         &oe,
         password.as_bytes(),
+        permitir_propietario,
     )
     .ok_or(ErrorAes::ContrasenaIncorrecta)?;
     for (&id, obj) in doc.objects.iter_mut() {
@@ -515,15 +524,15 @@ mod tests {
         let ue = d.get(b"UE").unwrap().as_str().unwrap().to_vec();
         let o = d.get(b"O").unwrap().as_str().unwrap().to_vec();
         let oe = d.get(b"OE").unwrap().as_str().unwrap().to_vec();
-        let clave = derivar_clave_archivo(6, &u, &ue, &o, &oe, b"usuario44")
+        let clave = derivar_clave_archivo(6, &u, &ue, &o, &oe, b"usuario44", true)
             .expect("la contraseña de usuario abre el fixture R=6");
         assert_eq!(bytes_a_hex(&clave), CLAVE_R6_ESPERADA);
         // La de propietario da la misma clave de archivo.
-        let clave_o = derivar_clave_archivo(6, &u, &ue, &o, &oe, b"propietario44")
+        let clave_o = derivar_clave_archivo(6, &u, &ue, &o, &oe, b"propietario44", true)
             .expect("la contraseña de propietario abre el fixture R=6");
         assert_eq!(clave_o, clave);
         // Contraseña incorrecta: ninguna valida.
-        assert!(derivar_clave_archivo(6, &u, &ue, &o, &oe, b"incorrecta").is_none());
+        assert!(derivar_clave_archivo(6, &u, &ue, &o, &oe, b"incorrecta", true).is_none());
     }
 
     #[test]
@@ -535,10 +544,10 @@ mod tests {
         let ue = d.get(b"UE").unwrap().as_str().unwrap().to_vec();
         let o = d.get(b"O").unwrap().as_str().unwrap().to_vec();
         let oe = d.get(b"OE").unwrap().as_str().unwrap().to_vec();
-        let clave = derivar_clave_archivo(5, &u, &ue, &o, &oe, b"usuario44")
+        let clave = derivar_clave_archivo(5, &u, &ue, &o, &oe, b"usuario44", true)
             .expect("la contraseña de usuario abre el fixture R=5");
         assert_eq!(bytes_a_hex(&clave), CLAVE_R5_ESPERADA);
-        let clave_o = derivar_clave_archivo(5, &u, &ue, &o, &oe, b"propietario44")
+        let clave_o = derivar_clave_archivo(5, &u, &ue, &o, &oe, b"propietario44", true)
             .expect("la contraseña de propietario abre el fixture R=5");
         assert_eq!(clave_o, clave);
     }
@@ -599,7 +608,6 @@ mod tests {
         reporte: &crate::pdf_a_word::ReporteConversion,
         con_metadatos: bool,
     ) {
-        assert!(!reporte.cifrado_sin_contrasena);
         assert!(reporte.cifrado);
         assert_eq!(reporte.paginas, 1);
         let texto = texto_docx(docx);
@@ -651,8 +659,8 @@ mod tests {
 
     #[test]
     fn conversion_aes256_solo_propietario() {
-        // Usuario vacío: se abre sin dar contraseña ("" está entre
-        // los candidatos conocidos).
+        // Usuario vacío: se abre sin dar contraseña (la vacía como
+        // usuario es el documento sin contraseña por diseño).
         let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-solo-propietario.pdf");
         let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, None)
             .expect("conversión solo-propietario sin contraseña");
@@ -691,34 +699,152 @@ mod tests {
         }
     }
 
+    /// (v0.89, R137) Sin clave válida la conversión es error E006,
+    /// no un Word vacío: el error lleva el código y el mensaje
+    /// distingue «hace falta la contraseña» de «la indicada no lo
+    /// abrió».
+    fn afirma_e006(
+        resultado: Result<
+            (Vec<u8>, crate::pdf_a_word::ReporteConversion),
+            Box<dyn std::error::Error>,
+        >,
+        fragmento: &str,
+    ) {
+        let e = resultado.expect_err("sin clave válida no hay conversión");
+        let en = e
+            .downcast_ref::<crate::registro_logs::ErrorNwish>()
+            .expect("el error es ErrorNwish");
+        assert_eq!(en.codigo, CodigoError::CifradoSinContrasena);
+        assert!(
+            en.detalle.contains(fragmento),
+            "detalle sin «{}»: {}",
+            fragmento,
+            en.detalle
+        );
+    }
+
     #[test]
     fn conversion_sin_contrasena_e006() {
         let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-usuario-propietario.pdf");
-        let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, None)
-            .expect("la conversión sin contraseña devuelve un Word vacío, no un error");
-        assert!(rep.cifrado_sin_contrasena);
-        assert!(!rep.cifrado_contrasena_indicada);
-        assert_eq!(rep.diagnostico_codigo, Some(CodigoError::CifradoSinContrasena));
-        assert!(rep
-            .avisos
-            .iter()
-            .any(|a| a.contains("hace falta la contraseña")));
-        assert!(!texto_docx(&docx).contains("Prueba AES-256"));
+        afirma_e006(
+            convertir_pdf_a_word_con_contrasena(bytes, None),
+            "hace falta la contraseña",
+        );
     }
 
     #[test]
     fn conversion_contrasena_incorrecta_e006() {
         let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-usuario-propietario.pdf");
-        let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, Some("incorrecta"))
-            .expect("la conversión con contraseña incorrecta devuelve un Word vacío");
-        assert!(rep.cifrado_sin_contrasena);
-        assert!(rep.cifrado_contrasena_indicada);
-        assert_eq!(rep.diagnostico_codigo, Some(CodigoError::CifradoSinContrasena));
-        assert!(rep
-            .avisos
-            .iter()
-            .any(|a| a.contains("la contraseña indicada no lo abrió")));
-        assert!(!texto_docx(&docx).contains("Prueba AES-256"));
+        afirma_e006(
+            convertir_pdf_a_word_con_contrasena(bytes, Some("incorrecta")),
+            "la contraseña indicada con --password no lo abrió",
+        );
+    }
+
+    #[test]
+    fn conversion_solo_usuario_sin_clave_e006() {
+        // Propietario vacío y usuario con clave: sin indicar clave
+        // NO se abre (hasta v0.88 la vacía como propietario lo
+        // abría solo).
+        let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-solo-usuario.pdf");
+        afirma_e006(
+            convertir_pdf_a_word_con_contrasena(bytes, None),
+            "hace falta la contraseña",
+        );
+    }
+
+    #[test]
+    fn conversion_solo_propietario_clave_incorrecta_e006() {
+        // Usuario vacío pero clave indicada incorrecta: solo se
+        // prueba la indicada, no se cae a la vacía.
+        let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-solo-propietario.pdf");
+        afirma_e006(
+            convertir_pdf_a_word_con_contrasena(bytes, Some("incorrecta")),
+            "la contraseña indicada con --password no lo abrió",
+        );
+    }
+
+    #[test]
+    fn conversion_rc4_propietario() {
+        // (v0.89, R137) La clave de propietario RC4 abre en R=3 y
+        // en R=2 (lopdf solo autentica la de usuario; la
+        // recuperación de /O es propia).
+        for (nombre, bytes) in [
+            (
+                "rc4-128",
+                include_bytes!("../prueba/fixtures-aes256/rc4-128.pdf").as_slice(),
+            ),
+            (
+                "rc4-40",
+                include_bytes!("../prueba/fixtures-aes256/rc4-40.pdf").as_slice(),
+            ),
+        ] {
+            let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, Some("propietario44"))
+                .unwrap_or_else(|e| panic!("conversión {} propietario: {}", nombre, e));
+            afirma_contenido_base(&docx, &rep, false);
+        }
+    }
+
+    #[test]
+    fn conversion_rc4_clave_test_no_se_adivina() {
+        // (v0.89, R137) Fixture con clave de usuario "test": hasta
+        // v0.88 se abría sin pedirla (estaba entre las conocidas).
+        // Sin clave: E006. Con la clave indicada: convierte.
+        let bytes = include_bytes!("../prueba/fixtures-aes256/rc4-test.pdf");
+        afirma_e006(
+            convertir_pdf_a_word_con_contrasena(bytes, None),
+            "hace falta la contraseña",
+        );
+        let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, Some("test"))
+            .expect("con la clave indicada sí convierte");
+        assert!(rep.cifrado);
+        assert!(texto_docx(&docx).contains("Clave test no debe adivinarse"));
+    }
+
+    #[test]
+    fn archivo_e006_no_crea_ni_sobrescribe_destino() {
+        // (v0.89, R137) En la ruta de archivo, el E006 llega antes
+        // de escribir: un destino preexistente queda intacto y uno
+        // nuevo no se crea.
+        let dir = std::env::temp_dir().join(format!(
+            "nwish-v089-e006-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("carpeta temporal");
+        let entrada = dir.join("cifrado.pdf");
+        std::fs::write(
+            &entrada,
+            include_bytes!("../prueba/fixtures-aes256/aes256-usuario-propietario.pdf"),
+        )
+        .expect("escribir fixture");
+        let destino = dir.join("destino.docx");
+        std::fs::write(&destino, b"DESTINO PREVIO").expect("destino previo");
+        let e = crate::pdf_a_word::convertir_pdf_a_word_archivo_con_contrasena(
+            &entrada,
+            &destino,
+            None,
+        )
+        .expect_err("sin clave no convierte");
+        assert_eq!(
+            e.downcast_ref::<crate::registro_logs::ErrorNwish>()
+                .expect("ErrorNwish")
+                .codigo,
+            CodigoError::CifradoSinContrasena
+        );
+        assert_eq!(
+            std::fs::read(&destino).expect("destino sigue ahí"),
+            b"DESTINO PREVIO"
+        );
+        let destino_nuevo = dir.join("nuevo.docx");
+        let _ = std::fs::remove_file(&destino_nuevo);
+        let _ = crate::pdf_a_word::convertir_pdf_a_word_archivo_con_contrasena(
+            &entrada,
+            &destino_nuevo,
+            Some("incorrecta"),
+        )
+        .expect_err("con clave incorrecta no convierte");
+        assert!(!destino_nuevo.exists(), "no se creó el destino");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -727,7 +853,6 @@ mod tests {
         let (docx, rep) = convertir_pdf_a_word_con_contrasena(bytes, None)
             .expect("conversión del base sin cifrar");
         assert!(!rep.cifrado);
-        assert!(!rep.cifrado_sin_contrasena);
         let texto = texto_docx(&docx);
         assert!(texto.contains("Prueba AES-256 Nwish"));
         assert!(texto.contains("Celda A1"));
@@ -742,7 +867,7 @@ mod tests {
         let bytes =
             include_bytes!("../prueba/fixtures-aes256/aes256-cleartext-metadata.pdf");
         let mut doc = Document::load_mem(bytes).expect("carga del fixture");
-        descifrar_documento_aes(&mut doc, "usuario44")
+        descifrar_documento_aes(&mut doc, "usuario44", true)
             .expect("apertura del fixture cleartext-metadata");
         let mut visto = false;
         for (_, obj) in doc.objects.iter() {
@@ -770,7 +895,7 @@ mod tests {
         // P=-4 (todos los permisos) en los fixtures.
         let bytes = include_bytes!("../prueba/fixtures-aes256/aes256-usuario-propietario.pdf");
         let mut doc = Document::load_mem(bytes).expect("carga del fixture R=6");
-        let permisos = descifrar_documento_aes(&mut doc, "usuario44")
+        let permisos = descifrar_documento_aes(&mut doc, "usuario44", true)
             .expect("apertura del fixture R=6");
         assert_eq!(permisos, Some(-4));
         // Y el trailer ya no trae /Encrypt.

@@ -7,9 +7,12 @@
 use crate::config::ModoSalida;
 use crate::orden_ppr::{validar_orden_documento, PPr};
 use crate::pdf_entrada::FormatoImagen;
-use crate::lineas::{Corrida, VertAlign};
+use crate::lineas::{
+    Corrida, DireccionTexto, VertAlign, direccion_fragmento, es_ltr_fuerte, es_rtl_fuerte,
+};
 use crate::documento_logico::{
-    AlineacionCelda, Bloque, Celda, DocumentoSalida, ElementoFila, Estilo, Fondo, Lista,
+    AlineacionCelda, Bloque, BordeMedido, BordesMedidos, Celda, DocumentoSalida, ElementoFila,
+    Estilo, Fondo, Lista,
     ParrafoTexto, ParteRepetida, SegmentoRepetido, VMerge,
 };
 use std::collections::{HashMap, HashSet};
@@ -659,6 +662,11 @@ struct Ctx {
     /// numId son títulos; las listas del cuerpo y del índice no se
     /// tocan.
     num_titulo: Vec<(u32, Option<String>, u32, String)>,
+    /// (v0.94, R149) Viñeta medida por lista y nivel:
+    /// (numId, [marca por ilvl]). Solo listas de viñetas con
+    /// marcador medido; cada conjunto distinto tiene su
+    /// abstractNum en numbering.xml.
+    vinetas: Vec<(u32, [Option<char>; 9])>,
     /// Interlineado medido en las celdas (múltiplo del sencillo de Word).
     /// 1.0 = sencillo.
     interlineado: f32,
@@ -736,6 +744,38 @@ fn construir_ctx(doc: &DocumentoSalida) -> Ctx {
         }
     }
     num_ids.sort_unstable_by_key(|(id, _)| *id);
+    // (v0.94, R149) Viñeta medida por numId y nivel (la primera
+    // vista en cada nivel manda).
+    let mut vinetas: Vec<(u32, [Option<char>; 9])> = Vec::new();
+    {
+        let mut recoger = |l: &Lista| {
+            if let Some(c) = l.vineta {
+                let entrada = match vinetas.iter_mut().find(|(id, _)| *id == l.num_id) {
+                    Some(e) => e,
+                    None => {
+                        vinetas.push((l.num_id, [None; 9]));
+                        vinetas.last_mut().unwrap()
+                    }
+                };
+                if (l.nivel as usize) < 9 && entrada.1[l.nivel as usize].is_none() {
+                    entrada.1[l.nivel as usize] = Some(c);
+                }
+            }
+        };
+        for b in &doc.bloques {
+            if let Bloque::Parrafo { lista: Some(l), .. } = b {
+                recoger(l);
+            }
+            if let Bloque::CuadroTexto { parrafos, .. } = b {
+                for par in parrafos {
+                    if let Some(l) = par.lista {
+                        recoger(&l);
+                    }
+                }
+            }
+        }
+        vinetas.sort_unstable_by_key(|(id, _)| *id);
+    }
     // (v0.37) Listas que son solo títulos: su número hereda el
     // formato del título. Solo si TODOS los párrafos de ese numId
     // son títulos; si alguno es del cuerpo, del índice o de un
@@ -863,6 +903,7 @@ fn construir_ctx(doc: &DocumentoSalida) -> Ctx {
         hay_comentarios,
         num_ids,
         num_titulo,
+        vinetas,
         interlineado,
         paso_cuerpo: doc.paso_cuerpo,
         despues_cuerpo_pt: doc.despues_cuerpo_pt,
@@ -1439,96 +1480,36 @@ fn rotacion_forma(
 /// redondear un rectángulo de esquinas vivas, y se elige el radio
 /// de menor desviación máxima, no el primero que encaja.
 fn radio_pastilla(pts: &[(f32, f32)], ancho: f32, alto: f32) -> Option<f32> {
-    const TOL: f32 = 0.6;
-    if pts.len() < 12 || ancho <= 2.0 || alto <= 2.0 {
-        return None;
-    }
-    // La caja declarada debe ser la envolvente real del contorno.
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for &(x, y) in pts {
-        x0 = x0.min(x);
-        y0 = y0.min(y);
-        x1 = x1.max(x);
-        y1 = y1.max(y);
-    }
-    if x0.abs() > TOL || y0.abs() > TOL || (x1 - ancho).abs() > TOL || (y1 - alto).abs() > TOL {
-        return None;
-    }
-    // Evidencia de arco: puntos que no están sobre ningún lado,
-    // repartidos en las cuatro esquinas.
-    let mut esquinas = [0usize; 4];
-    for &(x, y) in pts {
-        if x > TOL && x < ancho - TOL && y > TOL && y < alto - TOL {
-            let i = (x > ancho / 2.0) as usize + 2 * (y > alto / 2.0) as usize;
-            esquinas[i] += 1;
-        }
-    }
-    if esquinas.iter().any(|&n| n == 0) || esquinas.iter().sum::<usize>() < 8 {
-        return None;
-    }
-    // Desviación máxima de los puntos para un radio candidato:
-    // en zona de esquina, distancia al arco; fuera, distancia al
-    // lado más cercano.
-    let desviacion = |r: f32| -> f32 {
-        let mut peor = 0.0_f32;
-        for &(x, y) in pts {
-            let en_x = x < r - TOL || x > ancho - r + TOL;
-            let en_y = y < r - TOL || y > alto - r + TOL;
-            let d = if en_x && en_y {
-                let cx = if x < ancho / 2.0 { r } else { ancho - r };
-                let cy = if y < alto / 2.0 { r } else { alto - r };
-                (((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - r).abs()
-            } else {
-                x.min(ancho - x).min(y).min(alto - y).abs()
-            };
-            peor = peor.max(d);
-            if peor > TOL {
-                break;
-            }
-        }
-        peor
-    };
-    let r_max = ancho.min(alto) / 2.0;
-    if r_max < 1.0 {
-        return None;
-    }
-    // Barrido grueso (0,25 pt) y refinado (±0,25 en pasos de
-    // 0,05) alrededor del mejor: el radio que menos se desvía.
-    let mut mejor: Option<(f32, f32)> = None; // (desviación, radio)
-    let mut r = 1.0_f32;
-    while r <= r_max + 0.01 {
-        let d = desviacion(r.min(r_max));
-        if d <= TOL && mejor.is_none_or(|(bd, _)| d < bd) {
-            mejor = Some((d, r.min(r_max)));
-        }
-        r += 0.25;
-    }
-    let (_, r_grueso) = mejor?;
-    let mut r = (r_grueso - 0.25).max(0.5);
-    while r <= (r_grueso + 0.25).min(r_max) + 0.001 {
-        let d = desviacion(r);
-        if d <= TOL && mejor.is_none_or(|(bd, _)| d < bd - 0.001) {
-            mejor = Some((d, r));
-        }
-        r += 0.05;
-    }
-    mejor.map(|(_, r)| r)
+    crate::pdf_entrada_dibujos::radio_esquina_medida(pts, ancho, alto)
 }
 
-/// (v0.74, R69) Escalera de sustitución a formas predefinidas:
-/// qué pasa — una forma libre custGeom se ve bien pero no es la
-/// forma editable de Word (no se le cambia el radio ni el tipo
-/// desde la galería); por qué — el PDF trae el contorno, no el
-/// tipo. Regla general: si el contorno encaja con una forma
-/// predefinida dentro de tolerancia medida, se emite el preset
-/// equivalente con su ajuste, conservando color de fondo, color
-/// y grosor de contorno y texto dentro (todo eso vive fuera de
-/// la geometría, en el mismo wps:wsp). Si ninguna encaja, forma
-/// libre como hoy; imagen solo último recurso declarado (R44).
-/// La pastilla (R59) es el rectángulo redondeado: preset
-/// roundRect con adj = radio / lado menor (en 100000avos, tope
-/// 50000 = estadio). Antes salía custGeom de 4 lados + 4 arcos
-/// (v0.73); el preset es la misma silueta y editable como forma.
+/// (v0.94, R145) Radio medido de un contorno único cerrado que es
+/// un rectángulo redondeado, sea pastilla/estadio (forma libre,
+/// R59) o redondeado normal: qué pasa — el redondeado normal se
+/// clasifica Rectangulo al leer (`es_rectangulo_redondeado`) y
+/// salía `prst="rect"` con las esquinas vivas, tirando el radio;
+/// por qué — la medición de radio solo corría en la rama Libre,
+/// a la que solo llega el estadio (sin tramo recto en los lados
+/// cortos). La misma medición vale para todo contorno redondeado:
+/// si encaja con un radio único (±0,6 pt, arcos en las cuatro
+/// esquinas), ese radio manda; si no, None y la forma sigue como
+/// estaba (rect de esquinas vivas o forma libre).
+fn radio_redondeado(polilineas: &[Vec<(f32, f32)>], ancho: f32, alto: f32) -> Option<f32> {
+    if polilineas.len() != 1 {
+        return None;
+    }
+    let mut v = polilineas[0].clone();
+    if v.len() > 2
+        && (v[0].0 - v[v.len() - 1].0).abs() <= 0.05
+        && (v[0].1 - v[v.len() - 1].1).abs() <= 0.05
+    {
+        v.pop();
+        radio_pastilla(&v, ancho, alto)
+    } else {
+        None
+    }
+}
+
 fn geom_pastilla(radio_pt: f32, ancho_pt: f32, alto_pt: f32) -> String {
     let adj = ((radio_pt / ancho_pt.min(alto_pt)) * 100000.0)
         .round()
@@ -1928,14 +1909,32 @@ fn xml_forma_grafico(
                         None,
                     )
                 }
-                None => (
-                    emu(ext_ancho_pt).max(1),
-                    emu(ext_alto_pt).max(1),
-                    String::new(),
-                    format!("<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>"),
-                    false,
-                    None,
-                ),
+                None => {
+                    // (v0.94, R145) Redondeado normal: el contorno
+                    // trae su radio medido y sale roundRect con
+                    // ese adj, no rect de esquinas vivas. El texto
+                    // dentro no cambia de régimen (es_pastilla
+                    // sigue false: wrap="none" es solo del rótulo
+                    // de pastilla Libre, R61).
+                    let geom = if forma == FormaNativa::Rectangulo {
+                        match radio_redondeado(polilineas, caja_ancho_pt, caja_alto_pt) {
+                            Some(r) => geom_pastilla(r, caja_ancho_pt, caja_alto_pt),
+                            None => {
+                                format!("<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>")
+                            }
+                        }
+                    } else {
+                        format!("<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>")
+                    };
+                    (
+                        emu(ext_ancho_pt).max(1),
+                        emu(ext_alto_pt).max(1),
+                        String::new(),
+                        geom,
+                        false,
+                        None,
+                    )
+                }
             }
         }
         FormaNativa::Triangulo => {
@@ -2025,20 +2024,7 @@ fn xml_forma_grafico(
             // (v0.73, R59) Pastilla: un solo contorno cerrado que
             // es un rectángulo redondeado sale como 4 lados + 4
             // arcos, no como polígono de cientos de puntos.
-            let pastilla = if polilineas.len() == 1 {
-                let mut v = polilineas[0].clone();
-                if v.len() > 2
-                    && (v[0].0 - v[v.len() - 1].0).abs() <= 0.05
-                    && (v[0].1 - v[v.len() - 1].1).abs() <= 0.05
-                {
-                    v.pop();
-                    radio_pastilla(&v, ancho, alto)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let pastilla = radio_redondeado(polilineas, ancho, alto);
             // (v0.73, R62) Anillo: borde grueso como relleno entre
             // dos contornos → un contorno con trazo (ver
             // contorno_anillo). Solo con relleno y sin trazo: si
@@ -2484,9 +2470,31 @@ fn ppr_bloque_en_linea(
                 format!("<w:ind w:left=\"{}\"/>", sangria_twips),
             )
             .a_xml()
-    } else if salto_pendiente {
+    } else if salto_pendiente || espacio_antes_pt > 0.0 || sangria_twips > 0 {
+        // (v0.94, R147) Sin paso de cuerpo medido (documento con
+        // poco texto) el antes medido y la sangría se tiraban:
+        // la forma en línea salía pegada al bloque anterior y el
+        // hueco se compensaba en el antes del párrafo siguiente.
+        // Como Imagen/FilaImagenes, el antes se escribe igual.
         PPr::new()
-            .con("w:pageBreakBefore", "<w:pageBreakBefore/>")
+            .con_si(
+                salto_pendiente,
+                "w:pageBreakBefore",
+                "<w:pageBreakBefore/>",
+            )
+            .con_si(
+                espacio_antes_pt > 0.0,
+                "w:spacing",
+                format!(
+                    "<w:spacing w:after=\"0\" w:before=\"{}\"/>",
+                    (espacio_antes_pt * 20.0).round() as i32
+                ),
+            )
+            .con_si(
+                sangria_twips > 0,
+                "w:ind",
+                format!("<w:ind w:left=\"{}\"/>", sangria_twips),
+            )
             .a_xml()
     } else {
         String::new()
@@ -2639,6 +2647,14 @@ fn xml_corrida(c: &Corrida, idioma_doc: &str, ctx: &Ctx, tamano_estilo_pt: f32) 
             VertAlign::Super => s.push_str("<w:vertAlign w:val=\"superscript\"/>"),
             VertAlign::Sub => s.push_str("<w:vertAlign w:val=\"subscript\"/>"),
             VertAlign::Ninguno => {}
+        }
+        // (v0.90, R139) Corrida RTL pura (árabe/hebreo ya en orden
+        // lógico): w:rtl en su sitio de CT_RPr (tras vertAlign,
+        // antes de lang). Sin la marca, Word trata la corrida como
+        // LTR y los neutros de los bordes (puntuación, números)
+        // pueden caer al lado equivocado.
+        if direccion_fragmento(&c.texto) == DireccionTexto::Rtl {
+            s.push_str("<w:rtl/>");
         }
         // Idioma propio (v0.17): solo cuando difiere del documento.
         // Va al final: en CT_RPr, lang es el último hijo habitual.
@@ -2794,6 +2810,8 @@ fn xml_cuadro_texto_grafico(
     alto_pt: f32,
     borde: Option<((u8, u8, u8), f32)>,
     relleno: Option<(u8, u8, u8)>,
+    // (v0.94, R145) Radio de esquina medido (0 = rect).
+    radio_pt: f32,
     // (v0.71, R56) Giro horario del cuadro (0 = horizontal).
     rotacion_grados: f32,
     id_dibujo: u32,
@@ -2867,17 +2885,25 @@ fn xml_cuadro_texto_grafico(
     // (v0.71, R56) El giro va en a:xfrm rot (60000avos de grado,
     // horario, como en las formas de la v0.66); a:ext conserva el
     // tamaño sin girar y wp:extent lleva la caja envolvente.
+    // (v0.94, R145) Panel redondeado con texto: roundRect con
+    // el adj de su radio medido, no rect.
+    let geom_xml = if radio_pt > 0.5 {
+        geom_pastilla(radio_pt, ancho_pt, alto_pt)
+    } else {
+        "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>".to_string()
+    };
     let rot_xml = if rotacion_grados.abs() > 0.5 {
         format!(" rot=\"{}\"", (rotacion_grados * 60000.0).round() as i64)
     } else {
         String::new()
     };
     format!(
-        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Cuadro de texto {id}"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm{rot}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{relleno}{linea}</wps:spPr><wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx><wps:bodyPr lIns="0" rIns="0" tIns="0" bIns="0"/></wps:wsp></a:graphicData></a:graphic>"##,
+        r##"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvPr id="{id}" name="Cuadro de texto {id}"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm{rot}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>{geom}{relleno}{linea}</wps:spPr><wps:txbx><w:txbxContent>{contenido}</w:txbxContent></wps:txbx><wps:bodyPr lIns="0" rIns="0" tIns="0" bIns="0"/></wps:wsp></a:graphicData></a:graphic>"##,
         id = id_dibujo,
         rot = rot_xml,
         cx = cx,
         cy = cy,
+        geom = geom_xml,
         relleno = relleno_xml,
         linea = linea_xml,
         contenido = contenido
@@ -2899,6 +2925,7 @@ fn xml_cuadro_texto_anclado(
     // su texto al repaginar, como las formas con ancla_parrafo.
     ancla_parrafo: bool,
     rotacion_grados: f32,
+    radio_pt: f32,
     id_dibujo: u32,
     ctx: &Ctx,
 ) -> String {
@@ -2919,6 +2946,7 @@ fn xml_cuadro_texto_anclado(
         alto_pt,
         borde,
         relleno,
+        radio_pt,
         rotacion_grados,
         id_dibujo,
         ctx,
@@ -2952,13 +2980,15 @@ fn xml_cuadro_texto_en_linea(
     alto_pt: f32,
     borde: Option<((u8, u8, u8), f32)>,
     relleno: Option<(u8, u8, u8)>,
+    radio_pt: f32,
     id_dibujo: u32,
     ctx: &Ctx,
 ) -> String {
     let cx = emu(ancho_pt).max(1);
     let cy = emu(alto_pt).max(1);
-    let grafico =
-        xml_cuadro_texto_grafico(parrafos, ancho_pt, alto_pt, borde, relleno, 0.0, id_dibujo, ctx);
+    let grafico = xml_cuadro_texto_grafico(
+        parrafos, ancho_pt, alto_pt, borde, relleno, radio_pt, 0.0, id_dibujo, ctx,
+    );
     format!(
         r#"<w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="Cuadro de texto {id}"/><wp:cNvGraphicFramePr/>{grafico}</wp:inline></w:drawing>"#,
         cx = cx,
@@ -3045,6 +3075,22 @@ fn xml_parrafo(
     // del Cosmos salían fuera de orden (ind antes de spacing,
     // jc antes de ind, ind antes de framePr).
     let mut ppr = PPr::new();
+    // (v0.90, R139) Párrafo mayoritariamente RTL: w:bidi declara su
+    // dirección base (el PPr lo ordena en su sitio de CT_PPr); sin
+    // él, un párrafo árabe se alinea y ordena como LTR.
+    let letras_rtl = corridas
+        .iter()
+        .flat_map(|c| c.texto.chars())
+        .filter(|c| es_rtl_fuerte(*c))
+        .count();
+    let letras_ltr = corridas
+        .iter()
+        .flat_map(|c| c.texto.chars())
+        .filter(|c| es_ltr_fuerte(*c))
+        .count();
+    if letras_rtl > letras_ltr {
+        ppr = ppr.con("w:bidi", "<w:bidi/>");
+    }
     match estilo {
         Estilo::Titulo1 => ppr = ppr.con("w:pStyle", "<w:pStyle w:val=\"Heading1\"/>"),
         Estilo::Titulo2 => ppr = ppr.con("w:pStyle", "<w:pStyle w:val=\"Heading2\"/>"),
@@ -4074,6 +4120,7 @@ fn xml_tabla(
     encabezado: &Option<Vec<Celda>>,
     filas: &[Vec<Celda>],
     con_bordes: bool,
+    bordes_medidos: Option<BordesMedidos>,
     relleno_vertical_pt: f32,
     medidas_fila: &[(f32, u32, f32)],
     // Sangría izquierda de la tabla (v0.41): puntos que la tabla se
@@ -4204,7 +4251,44 @@ fn xml_tabla(
     // tblLayout (su sitio en CT_TblPr); en v0.42 iba antes que los
     // bordes y el archivo no era válido según el esquema.
     if con_bordes {
-        s.push_str("<w:tblBorders><w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/></w:tblBorders>");
+        // (v0.92, R141) La rejilla sale con el color y el grosor
+        // MEDIDOS del PDF (dominante por orientación): antes salía
+        // siempre gris BFBFBF sz=4 aunque el PDF trajera la rejilla
+        // negra de 1 pt o azul de 2,25 pt, porque el color y el
+        // grosor medidos nunca llegaban al escritor. w:sz va en
+        // octavos de punto. Una orientación sin rejilla dibujada
+        // (booktabs: solo horizontales) sale none en esa
+        // orientación; el gris de siempre queda solo para la tabla
+        // con rejilla geométrica pero sin color medido.
+        let borde_xml = |nombre: &str, borde: Option<BordeMedido>| -> String {
+            match borde {
+                Some(b) => format!(
+                    "<w:{nombre} w:val=\"single\" w:sz=\"{}\" w:space=\"0\" w:color=\"{:02X}{:02X}{:02X}\"/>",
+                    (b.grosor_pt * 8.0).round().clamp(2.0, 48.0) as i32,
+                    b.color.0,
+                    b.color.1,
+                    b.color.2
+                ),
+                None => format!(
+                    "<w:{nombre} w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>"
+                ),
+            }
+        };
+        match bordes_medidos {
+            Some(m) => {
+                s.push_str("<w:tblBorders>");
+                s.push_str(&borde_xml("top", m.horizontal));
+                s.push_str(&borde_xml("left", m.vertical));
+                s.push_str(&borde_xml("bottom", m.horizontal));
+                s.push_str(&borde_xml("right", m.vertical));
+                s.push_str(&borde_xml("insideH", m.horizontal));
+                s.push_str(&borde_xml("insideV", m.vertical));
+                s.push_str("</w:tblBorders>");
+            }
+            None => {
+                s.push_str("<w:tblBorders><w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/></w:tblBorders>");
+            }
+        }
     } else {
         // Tabla sin bordes dibujados en el PDF (p. ej. firmas): sin
         // rejilla, aunque el estilo sea TableGrid (los bordes
@@ -4274,6 +4358,9 @@ fn xml_nivel_lista(
     ilvl: u32,
     es_numerada: bool,
     formato: Option<&(Option<String>, u32, String)>,
+    // (v0.94, R149) Viñeta medida de este nivel; None = ciclo
+    // •/o/▪ de siempre.
+    marca_medida: Option<char>,
 ) -> String {
     let indent = 720 + 360 * ilvl as i32;
     let (num_fmt, texto_nivel, fuente) = if es_numerada {
@@ -4288,11 +4375,15 @@ fn xml_nivel_lista(
             + ".";
         ("decimal", compuesto, String::new())
     } else {
-        let marca = match ilvl % 3 {
+        let marca_defecto = match ilvl % 3 {
             0 => "•",
             1 => "o",
             _ => "▪",
         };
+        let marca = marca_medida
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| marca_defecto.to_string());
+        let marca = marca.as_str();
         // (v0.42) La viñeta es un carácter Unicode ordinario (• U+2022,
         // ▪ U+25AA) y se escribe SIN fuente Symbol: Symbol no contiene
         // esos caracteres (su punto vive en su código propio F0B7) y la
@@ -4371,7 +4462,7 @@ fn xml_numbering(ctx: &Ctx) -> String {
             abstract_id
         ));
         for ilvl in 0..9 {
-            s.push_str(&xml_nivel_lista(ilvl, es_numerada, None));
+            s.push_str(&xml_nivel_lista(ilvl, es_numerada, None, None));
         }
         s.push_str("</w:abstractNum>");
     }
@@ -4383,14 +4474,56 @@ fn xml_numbering(ctx: &Ctx) -> String {
         ));
         for ilvl in 0..9 {
             let f = if ilvl == 0 { Some(formato) } else { None };
-            s.push_str(&xml_nivel_lista(ilvl, true, f));
+            s.push_str(&xml_nivel_lista(ilvl, true, f, None));
         }
         s.push_str("</w:abstractNum>");
     }
+    // (v0.94, R149) Cada conjunto distinto de viñetas medidas
+    // tiene su abstractNum (tras los de título): el lvlText de
+    // cada nivel es el marcador medido en el PDF, no el ciclo
+    // •/o/▪. Un conjunto que coincide con el ciclo usa el
+    // abstract 0 de siempre.
+    let marca_ciclo = |ilvl: usize| match ilvl % 3 {
+        0 => '•',
+        1 => 'o',
+        _ => '▪',
+    };
+    let es_ciclo = |marcas: &[Option<char>; 9]| {
+        marcas
+            .iter()
+            .enumerate()
+            .all(|(i, m)| m.map_or(true, |c| c == marca_ciclo(i)))
+    };
+    let mut conjuntos_vineta: Vec<[Option<char>; 9]> = Vec::new();
+    for (_, marcas) in &ctx.vinetas {
+        if !es_ciclo(marcas) && !conjuntos_vineta.contains(marcas) {
+            conjuntos_vineta.push(*marcas);
+        }
+    }
+    let base_vineta = 2 + formatos_titulo.len() as u32;
+    for (k, marcas) in conjuntos_vineta.iter().enumerate() {
+        let abstract_id = base_vineta + k as u32;
+        s.push_str(&format!(
+            r#"<w:abstractNum w:abstractNumId="{}"><w:multiLevelType w:val="hybridMultilevel"/>"#,
+            abstract_id
+        ));
+        for ilvl in 0..9u32 {
+            s.push_str(&xml_nivel_lista(
+                ilvl,
+                false,
+                None,
+                marcas[ilvl as usize],
+            ));
+        }
+        s.push_str("</w:abstractNum>");
+    }
+    let es_vineta = |num_id: u32| {
+        num_id == 1 || ctx.vinetas.iter().any(|(id, _)| *id == num_id)
+    };
     for (num_id, inicios) in &ctx.num_ids {
         // (v0.37) Formato del número si la lista es solo de títulos
         // (solo en listas numeradas: el numId 1 son viñetas).
-        let formato = if *num_id == 1 {
+        let formato = if es_vineta(*num_id) {
             None
         } else {
             ctx.num_titulo
@@ -4401,8 +4534,24 @@ fn xml_numbering(ctx: &Ctx) -> String {
         let abstract_id = match &formato {
             Some(f) => id_abstract_titulo(f),
             None => {
-                if *num_id == 1 {
-                    0
+                if es_vineta(*num_id) {
+                    // (v0.94, R149) Su conjunto de marcadores, o
+                    // el ciclo (abstract 0) si coincide con él.
+                    match ctx
+                        .vinetas
+                        .iter()
+                        .find(|(id, _)| *id == *num_id)
+                        .map(|(_, marcas)| marcas)
+                    {
+                        Some(marcas) if !es_ciclo(marcas) => {
+                            base_vineta
+                                + conjuntos_vineta
+                                    .iter()
+                                    .position(|m| m == marcas)
+                                    .unwrap_or(0) as u32
+                        }
+                        _ => 0,
+                    }
                 } else {
                     1
                 }
@@ -4426,11 +4575,11 @@ fn xml_numbering(ctx: &Ctx) -> String {
             .iter()
             .enumerate()
             .filter_map(|(n, v)| match v {
-                Some(v) if *num_id != 1 => Some((n as u32, *v)),
+                Some(v) if !es_vineta(*num_id) => Some((n as u32, *v)),
                 _ => None,
             })
             .collect();
-        if *num_id != 1 && !overrides.iter().any(|(n, _)| *n == 0) {
+        if !es_vineta(*num_id) && !overrides.iter().any(|(n, _)| *n == 0) {
             overrides.insert(0, (0, 1));
         }
         if !overrides.is_empty() {
@@ -5210,6 +5359,7 @@ fn xml_dibujo_portador(
             relleno,
             ancla_parrafo,
             rotacion_grados,
+            radio_pt,
             anclado: true,
             ..
         } => {
@@ -5226,6 +5376,7 @@ fn xml_dibujo_portador(
                 *relleno,
                 *ancla_parrafo,
                 *rotacion_grados,
+                *radio_pt,
                 *id_dibujo,
                 ctx,
             );
@@ -5236,11 +5387,1307 @@ fn xml_dibujo_portador(
     }
 }
 
+/// (v0.97, R152) Estado del escritor de `document.xml`: la cadena en
+/// curso y todo lo que el bucle de bloques recuerda entre bloques
+/// (sección y su página de inicio, cierres vistos, salto y marcadores
+/// pendientes, columnas de la región en curso, último cierre y si fue
+/// de columnas, reinicio visible ya emitido, primera sectPr). Antes
+/// eran quince variables sueltas dentro de `xml_documento`.
+struct EstadoXmlDocumento {
+    s: String,
+    id_dibujo: u32,
+    reinicio_visible_hecho: bool,
+    primera_sectpr: bool,
+    seccion: usize,
+    pagina_inicio_seccion: u32,
+    idx_cierre: usize,
+    salto_pendiente: bool,
+    marcadores_pendientes: Vec<(u32, String)>,
+    indice_bloque: usize,
+    span_anterior: Option<(usize, usize)>,
+    cols_actual: u32,
+    espacio_actual: f32,
+    tam_actual: (f32, f32),
+    ultimo_cierre: usize,
+    cierre_columnas_final: bool,
+}
+
+/// (v0.97, R152) Portada a sangre en su propia sección. Extraído
+/// verbatim de `xml_documento`; `primero` es el bloque 0 ya consumido
+/// del iterador (solo se llama si hay portada).
+fn xml_portada_documento(
+    estado: &mut EstadoXmlDocumento,
+    doc: &DocumentoSalida,
+    ctx: &Ctx,
+    hay_cambio_seccion: bool,
+    primero: Option<&Bloque>,
+) {
+// La portada va a sangre en su propia sección (márgenes cero, la
+// imagen en línea a tamaño completo de la primera página) y sin
+// encabezado ni pie: la sección lleva titlePg y un encabezado de
+// primera página vacío, así no se duplican los logos ni aparece
+// la banda azul del membrete. El sectPr va en este mismo
+// párrafo: es el último de la sección y el salto a la siguiente
+// es nextPage. El párrafo no lleva espaciado: la línea mide
+// exactamente lo que mide la imagen, así no sobra una página en
+// blanco entre la portada y el resto.
+if let Some(Bloque::Imagen { medio, .. }) = primero {
+    let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
+    let (ancho_pag, alto_pag) = doc.tamano_primera_pagina;
+    let (ancho_pag, alto_pag) = if ancho_pag > 0.0 && alto_pag > 0.0 {
+        (ancho_pag, alto_pag)
+    } else {
+        (612.0, 792.0)
+    };
+    // (v0.43, punto 10) El sectPr se junta primero en su
+    // cadena y el pPr sale por el constructor (spacing <
+    // sectPr); antes se concatenaba a mano en s.
+    let mut sect = String::from("<w:sectPr>");
+    if let Some(r) = &ctx.rel_header_first {
+        sect.push_str(&format!(
+            r#"<w:headerReference w:type="first" r:id="{}"/>"#,
+            r
+        ));
+    }
+    // (v0.56) Pie de primera página: la portada también puede
+    // llevar el pie repetido (o no llevarlo, si falta en ella).
+    if let Some(r) = &ctx.rel_footer_first {
+        sect.push_str(&format!(
+            r#"<w:footerReference w:type="first" r:id="{}"/>"#,
+            r
+        ));
+    }
+    sect.push_str("<w:type w:val=\"nextPage\"/>");
+    sect.push_str(&xml_pg_sz(ancho_pag, alto_pag));
+    sect.push_str("<w:pgMar w:top=\"0\" w:right=\"0\" w:bottom=\"0\" w:left=\"0\" w:header=\"0\" w:footer=\"0\" w:gutter=\"0\"/>");
+    let mut pg_num_type = xml_pg_num_type(
+        &doc.etiquetas_pagina,
+        1,
+        &doc.folios_medidos,
+        doc.desfase_folio,
+    );
+    // (v0.42) Si no hay ningún CambioSeccion, la portada es
+    // la única sección nextPage y lleva el reinicio visible:
+    // 1 + desfase del primer folio. Con CambioSeccion, el
+    // reinicio va en el primer cierre de sección (abajo).
+    if pg_num_type.is_empty() && !hay_cambio_seccion {
+        if let Some(inicio) = inicio_primer_reinicio(1, &doc.folios_medidos) {
+            pg_num_type = format!(
+                "<w:pgNumType w:fmt=\"decimal\" w:start=\"{}\"/>",
+                inicio
+            );
+        }
+    }
+    if !pg_num_type.is_empty() {
+        estado.reinicio_visible_hecho = true;
+    }
+    sect.push_str(&pg_num_type);
+    // (v0.56) titlePg si hay alguna parte de primera página
+    // (encabezado o pie): sin él Word ignora las referencias
+    // de primera página.
+    if ctx.rel_header_first.is_some() || ctx.rel_footer_first.is_some() {
+        sect.push_str("<w:titlePg/>");
+    }
+    sect.push_str("</w:sectPr>");
+    // (v0.56) El sectPr de la portada era el primero del
+    // documento: los siguientes ya no llevan titlePg.
+    estado.primera_sectpr = false;
+    let ppr = PPr::new()
+        .con(
+            "w:spacing",
+            "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>",
+        )
+        .con("w:sectPr", sect)
+        .a_xml();
+    estado.s.push_str(&format!("<w:p>{}<w:r>", ppr));
+    estado.s.push_str(&xml_dibujo_en_linea(
+        &rid, ancho_pag, alto_pag, estado.id_dibujo, None,
+    ));
+    estado.id_dibujo += 1;
+    estado.s.push_str("</w:r></w:p>");
+}
+}
+
+/// (v0.97, R152) Racha de dibujos anclados en un solo párrafo
+/// portador. Extraído verbatim de `xml_documento`; devuelve true si
+/// el bloque se emitió como racha (el bucle sigue sin contar índice,
+/// como antes) y false si debe seguir su camino normal.
+fn xml_racha_portadores<'a>(
+    estado: &mut EstadoXmlDocumento,
+    ctx: &Ctx,
+    bloque: &'a Bloque,
+    bloques: &mut std::iter::Peekable<std::slice::Iter<'a, Bloque>>,
+    inicio_bloque: usize,
+) -> bool {
+// (v0.39, ítem 4) Racha de dibujos anclados: varios bloques
+// portadores seguidos (las barras del código de barras, cada
+// una en su propio párrafo de 1 pt) se emiten en UN solo
+// párrafo con un <w:r> por dibujo. Cada portador cuesta en
+// LibreOffice ~3.3 pt aunque nominalmente mida 1 pt, así que
+// 27 portadores comían ~88 pt de flujo y el panel se
+// derramaba a otra página. Los anclajes son absolutos
+// (relativeFrom=page), así que el párrafo que los hospeda no
+// afecta a su posición; solo se fusionan rachas consecutivas
+// para no reordenar nada. Un portador suelto sigue su camino
+// normal (brazos Forma/Dibujo/ImagenAnclada). (v0.40) Las
+// fotos ancladas también se fusionan: banda + 2 fotos de
+// p.85 son 1 párrafo en vez de 3, como en el caso calibrado.
+// Si alguna foto de la racha lleva keepNext, el párrafo
+// fusionado lo hereda.
+// (v0.43, punto 6c) La racha se corta cuando cambia el
+// `detras`: un portador detrás (behindDoc=1) al final de un
+// párrafo que antes trae portadores delante (behindDoc=0)
+// hace que LibreOffice no dibuje los de delante (ver
+// `detras_portador`). Cada lado queda en su propio párrafo
+// portador; los anclajes son absolutos de página, así que la
+// posición no cambia.
+// (v0.63, R36) Las cajas de texto ancladas también son
+// portadoras: las etiquetas de una figura vectorial (R23)
+// llegan en racha y cada una pagaba su párrafo de 1 pt,
+// inflando el flujo (OmniDocBench: 164 cajas). Al fusionar,
+// el dy de cada ancla relativa al párrafo crece 1 pt por
+// portador previo de la racha (ver `xml_dibujo_portador`).
+if matches!(
+    bloque,
+    Bloque::Forma { anclado: true, .. }
+        | Bloque::Dibujo { anclado: true, .. }
+        | Bloque::ImagenAnclada { .. }
+        | Bloque::CuadroTexto { anclado: true, .. }
+) && matches!(
+    bloques.peek(),
+    Some(
+        Bloque::Forma { anclado: true, .. }
+            | Bloque::Dibujo { anclado: true, .. }
+            | Bloque::ImagenAnclada { .. }
+            | Bloque::CuadroTexto { anclado: true, .. }
+    )
+) {
+    let mut dibujos: Vec<String> = Vec::new();
+    let detras_racha = detras_portador(bloque).unwrap_or(false);
+    let mut keep_next = matches!(
+        bloque,
+        Bloque::ImagenAnclada {
+            keep_next: true,
+            ..
+        }
+    );
+    if let Some(d) = xml_dibujo_portador(bloque, ctx, &mut estado.id_dibujo, 0.0) {
+        dibujos.push(d);
+    }
+    let mut en_racha = 1usize;
+    while matches!(
+        bloques.peek(),
+        Some(
+            Bloque::Forma { anclado: true, .. }
+                | Bloque::Dibujo { anclado: true, .. }
+                | Bloque::ImagenAnclada { .. }
+                | Bloque::CuadroTexto { anclado: true, .. }
+        )
+    ) && bloques
+        .peek()
+        .and_then(|b| detras_portador(b))
+        == Some(detras_racha)
+    {
+        let sig = bloques.next().unwrap();
+        keep_next |= matches!(
+            sig,
+            Bloque::ImagenAnclada {
+                keep_next: true,
+                ..
+            }
+        );
+        if let Some(d) =
+            xml_dibujo_portador(sig, ctx, &mut estado.id_dibujo, en_racha as f32)
+        {
+            dibujos.push(d);
+        }
+        en_racha += 1;
+    }
+    // (v0.42, punto 10) pPr por el constructor PPr: keepNext
+    // < pageBreakBefore < spacing < rPr. En v0.41 salía
+    // pageBreakBefore antes de keepNext.
+    let ppr = PPr::new()
+        .con_si(keep_next, "w:keepNext", "<w:keepNext/>")
+        .con_si(
+            estado.salto_pendiente,
+            "w:pageBreakBefore",
+            "<w:pageBreakBefore/>",
+        )
+        .con(
+            "w:spacing",
+            "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
+        )
+        .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
+        .a_xml();
+    estado.salto_pendiente = false;
+    estado.s.push_str(&format!(
+        "<w:p>{}{}",
+        ppr,
+        tomar_marcadores(&mut estado.marcadores_pendientes)
+    ));
+    for d in dibujos {
+        estado.s.push_str("<w:r>");
+        estado.s.push_str(&d);
+        estado.s.push_str("</w:r>");
+    }
+    estado.s.push_str("</w:p>");
+    estado.span_anterior = Some((inicio_bloque, estado.s.len()));
+    return true;
+}
+    false
+}
+
+/// (v0.97, R152) Brazo Bloque::Parrafo de `xml_documento`,
+/// extraído verbatim.
+fn xml_bloque_parrafo(
+    estado: &mut EstadoXmlDocumento,
+    doc: &DocumentoSalida,
+    ctx: &Ctx,
+    bloque: &Bloque,
+) {
+    let Bloque::Parrafo {
+        corridas,
+        estilo,
+        lista,
+        espacio_antes_pt,
+        espacio_despues_pt,
+        centrado,
+        justificado,
+        colgante_pt,
+        sangria_derecha_pt,
+        alineacion_derecha,
+        sombreado,
+        capitular,
+        sangria_izquierda_pt,
+        keep_next,
+        paso_linea_pt,
+        linea_exacta_panel,
+        borde_inferior,
+        ..
+    } = bloque else { unreachable!("brazo distinto de Parrafo") };
+    // Comentarios anclados a este párrafo (v0.11).
+    let ids_comentarios: Vec<u32> = doc
+        .comentarios
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.bloque == estado.indice_bloque)
+        .map(|(id, _)| id as u32)
+        .collect();
+    estado.s.push_str(&xml_parrafo(
+        corridas,
+        *estilo,
+        *lista,
+        *espacio_antes_pt,
+        *espacio_despues_pt,
+        *centrado,
+        *justificado,
+        *colgante_pt,
+        *sangria_derecha_pt,
+        *alineacion_derecha,
+        sombreado.as_deref(),
+        *capitular,
+        *sangria_izquierda_pt,
+        *keep_next,
+        *paso_linea_pt,
+        *linea_exacta_panel,
+        ctx,
+        estado.salto_pendiente,
+        &ids_comentarios,
+        &estado.marcadores_pendientes,
+        *borde_inferior,
+        false,
+    ));
+    estado.marcadores_pendientes.clear();
+    estado.salto_pendiente = false;
+}
+
+/// (v0.97, R152) Brazo Bloque::Tabla de `xml_documento`,
+/// extraído verbatim.
+fn xml_bloque_tabla(
+    estado: &mut EstadoXmlDocumento,
+    _doc: &DocumentoSalida,
+    ctx: &Ctx,
+    bloque: &Bloque,
+) {
+    let Bloque::Tabla {
+        anchos_pt,
+        titulo,
+        encabezado,
+        filas,
+        con_bordes,
+        bordes_medidos,
+        relleno_vertical_pt,
+        medidas_fila,
+        sangria_pt,
+        ..
+    } = bloque else { unreachable!("brazo distinto de Tabla") };
+    // Una tabla no admite pageBreakBefore: si había un
+    // salto pendiente (no debería: el brazo SaltoPagina
+    // ya lo resuelve mirando el bloque siguiente), se
+    // escribe el párrafo mínimo antes de la tabla.
+    if estado.salto_pendiente {
+        estado.s.push_str(&format!("<w:p>{}{}<w:r><w:br w:type=\"page\"/></w:r></w:p>", ppr_minimo(), tomar_marcadores(&mut estado.marcadores_pendientes)));
+        estado.salto_pendiente = false;
+    } else if !estado.marcadores_pendientes.is_empty() {
+        // La tabla abre una página destino (sin salto
+        // pendiente): los marcadores van en un párrafo
+        // mínimo propio antes de la tabla.
+        estado.s.push_str(&format!("<w:p>{}{}</w:p>", ppr_minimo(), tomar_marcadores(&mut estado.marcadores_pendientes)));
+    }
+    estado.s.push_str(&xml_tabla(
+        anchos_pt,
+        titulo,
+        encabezado,
+        filas,
+        *con_bordes,
+        *bordes_medidos,
+        *relleno_vertical_pt,
+        medidas_fila,
+        *sangria_pt,
+        ctx,
+    ));
+}
+
+/// (v0.97, R152) Brazo Bloque::Imagen de `xml_documento`,
+/// extraído verbatim.
+fn xml_bloque_imagen(
+    estado: &mut EstadoXmlDocumento,
+    _doc: &DocumentoSalida,
+    ctx: &Ctx,
+    bloque: &Bloque,
+) {
+    let Bloque::Imagen {
+        medio,
+        ancho_pt,
+        alto_pt,
+        descripcion,
+        alineacion,
+        espacio_antes_pt,
+        sombreado,
+        sangria_izquierda_pt,
+        sangria_derecha_pt,
+        keep_next,
+    } = bloque else { unreachable!("brazo distinto de Imagen") };
+    let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
+    // Limita el ancho al ancho útil del documento (antes
+    // fijo 468 pt, el de Carta: encogía las imágenes de
+    // las diapositivas a la mitad).
+    let (mut a, mut h) = (*ancho_pt, *alto_pt);
+    let max_ancho = ctx.ancho_util_max_pt;
+    if a > max_ancho {
+        h = h * max_ancho / a;
+        a = max_ancho;
+    }
+    // Espacio antes medido (v0.19): el hueco entre el
+    // bloque anterior y la imagen; sin él las portadas
+    // salían más compactas que el original.
+    let antes_xml = if *espacio_antes_pt > 0.0 {
+        format!(
+            " w:before=\"{}\"",
+            (*espacio_antes_pt * 20.0).round() as i32
+        )
+    } else {
+        String::new()
+    };
+    // Espaciado medido (v0.4): el párrafo de la imagen lleva
+    // el después del cuerpo y el paso del cuerpo como
+    // múltiplo (auto, no exacto: con exacto la línea se
+    // quedaría en el paso y la imagen se cortaría). El
+    // múltiplo usa el sencillo estimado de 1.2 × tamaño,
+    // igual que en las celdas. La alineación (v0.18) va en
+    // el mismo pPr: una imagen centrada en la página sale
+    // centrada, no pegada al margen izquierdo.
+    let jc = xml_jc_imagen(*alineacion);
+    // (v0.31) Figura en columna lateral: sombreado del
+    // párrafo (el azul de la columna), sangrías que lo
+    // estrechan al ancho de la columna y keepNext para que
+    // no se parta de su leyenda.
+    let shd_xml = match sombreado {
+        Some(hex) => format!(
+            "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{}\"/>",
+            hex
+        ),
+        None => String::new(),
+    };
+    let ind_xml =
+        if sangria_izquierda_pt.is_some() || sangria_derecha_pt.is_some() {
+            let izq = sangria_izquierda_pt
+                .map(|v| (v * 20.0).round() as i32)
+                .unwrap_or(0);
+            let der = sangria_derecha_pt
+                .map(|v| (v * 20.0).round() as i32)
+                .unwrap_or(0);
+            format!("<w:ind w:left=\"{}\" w:right=\"{}\"/>", izq, der)
+        } else {
+            String::new()
+        };
+    // (v0.42, punto 10) pPr por el constructor PPr:
+    // keepNext < pageBreakBefore < shd < spacing < ind <
+    // jc. En v0.41 salía pageBreakBefore, jc, shd, ind,
+    // keepNext, spacing.
+    let ppr_imagen = |spacing: String| {
+        PPr::new()
+            .con_si(*keep_next, "w:keepNext", "<w:keepNext/>")
+            .con_si(
+                estado.salto_pendiente,
+                "w:pageBreakBefore",
+                "<w:pageBreakBefore/>",
+            )
+            .con("w:shd", shd_xml.clone())
+            .con("w:spacing", spacing)
+            .con("w:ind", ind_xml.clone())
+            .con("w:jc", jc)
+            .a_xml()
+    };
+    let mut ppr = String::new();
+    if ctx.paso_cuerpo > 0.0 {
+        let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
+        // (v0.55, R2b) La imagen no lleva después plano:
+        // el hueco a lo que sigue lo lleva el antes medido
+        // del párrafo siguiente (ver
+        // `espaciado_alrededor_imagenes`); la mediana del
+        // documento se pagaba encima (152 imágenes del
+        // Chromium × 5,0 pt).
+        let despues = 0;
+        ppr = ppr_imagen(format!(
+            "<w:spacing{} w:after=\"{}\" w:line=\"{}\" w:lineRule=\"auto\"/>",
+            antes_xml, despues, linea
+        ));
+    } else if estado.salto_pendiente
+        || !jc.is_empty()
+        || !antes_xml.is_empty()
+        || !shd_xml.is_empty()
+        || !ind_xml.is_empty()
+        || *keep_next
+    {
+        ppr = ppr_imagen(if antes_xml.is_empty() {
+            String::new()
+        } else {
+            format!("<w:spacing{}/>", antes_xml)
+        });
+    }
+    estado.salto_pendiente = false;
+    estado.s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut estado.marcadores_pendientes)));
+    estado.s.push_str(&xml_dibujo_en_linea(
+        &rid,
+        a,
+        h,
+        estado.id_dibujo,
+        descripcion.as_deref(),
+    ));
+    estado.id_dibujo += 1;
+    estado.s.push_str("</w:r></w:p>");
+}
+
+/// (v0.97, R152) Brazo Bloque::ImagenAnclada de `xml_documento`,
+/// extraído verbatim.
+fn xml_bloque_imagen_anclada(
+    estado: &mut EstadoXmlDocumento,
+    _doc: &DocumentoSalida,
+    ctx: &Ctx,
+    bloque: &Bloque,
+) {
+    let Bloque::ImagenAnclada {
+        medio,
+        x_pt,
+        y_pt,
+        ancho_pt,
+        alto_pt,
+        descripcion,
+        detras,
+        ancla_parrafo,
+        keep_next,
+    } = bloque else { unreachable!("brazo distinto de ImagenAnclada") };
+    // Foto anclada en su posición medida (v0.40): el
+    // párrafo es solo el portador del anclaje, sin
+    // espaciado y con letra mínima, para no empujar el
+    // flujo (como Dibujo y Forma anclados). La posición
+    // y el tamaño NO se topan al ancho útil: son los del
+    // PDF. keepNext la une a su pie. `detras` (v0.42,
+    // punto 9): el fondo de una sola página va detrás
+    // del texto (behindDoc=1).
+    let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
+    // (v0.42, punto 10) pPr por el constructor PPr:
+    // keepNext < pageBreakBefore < spacing < rPr. En v0.41
+    // salía pageBreakBefore antes de keepNext.
+    let ppr = PPr::new()
+        .con_si(*keep_next, "w:keepNext", "<w:keepNext/>")
+        .con_si(
+            estado.salto_pendiente,
+            "w:pageBreakBefore",
+            "<w:pageBreakBefore/>",
+        )
+        .con(
+            "w:spacing",
+            "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
+        )
+        .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
+        .a_xml();
+    estado.salto_pendiente = false;
+    estado.s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut estado.marcadores_pendientes)));
+    estado.s.push_str(&xml_imagen_anclada(
+        &rid,
+        *x_pt,
+        *y_pt,
+        *ancho_pt,
+        *alto_pt,
+        estado.id_dibujo,
+        descripcion.as_deref(),
+        *detras,
+        *ancla_parrafo,
+    ));
+    estado.id_dibujo += 1;
+    estado.s.push_str("</w:r></w:p>");
+}
+
+/// (v0.97, R152) Brazo Bloque::FilaImagenes de `xml_documento`,
+/// extraído verbatim.
+fn xml_bloque_fila_imagenes(
+    estado: &mut EstadoXmlDocumento,
+    _doc: &DocumentoSalida,
+    ctx: &Ctx,
+    bloque: &Bloque,
+) {
+    let Bloque::FilaImagenes {
+        imagenes,
+        alineacion,
+        espacio_antes_pt,
+    } = bloque else { unreachable!("brazo distinto de FilaImagenes") };
+    // Varias imágenes de una misma banda, lado a lado en
+    // un solo párrafo (como caracteres en una línea): cada
+    // una con su tamaño del PDF, topado al ancho útil.
+    let jc = xml_jc_imagen(*alineacion);
+    // Espacio antes medido (v0.19): igual que en Imagen.
+    let antes_xml = if *espacio_antes_pt > 0.0 {
+        format!(
+            " w:before=\"{}\"",
+            (*espacio_antes_pt * 20.0).round() as i32
+        )
+    } else {
+        String::new()
+    };
+    let mut ppr = String::new();
+    // (v0.42, punto 10) pPr por el constructor PPr:
+    // pageBreakBefore < spacing < jc. En v0.41 salía
+    // pageBreakBefore, jc, spacing.
+    if ctx.paso_cuerpo > 0.0 {
+        let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
+        // (v0.55, R2b) La fila de imágenes no lleva
+        // después plano: el hueco a lo que sigue lo lleva
+        // el antes medido del párrafo siguiente (ver
+        // `espaciado_alrededor_imagenes`).
+        let despues = 0;
+        ppr = PPr::new()
+            .con_si(
+                estado.salto_pendiente,
+                "w:pageBreakBefore",
+                "<w:pageBreakBefore/>",
+            )
+            .con(
+                "w:spacing",
+                format!(
+                    "<w:spacing{} w:after=\"{}\" w:line=\"{}\" w:lineRule=\"auto\"/>",
+                    antes_xml, despues, linea
+                ),
+            )
+            .con("w:jc", jc)
+            .a_xml();
+    } else if estado.salto_pendiente || !jc.is_empty() || !antes_xml.is_empty() {
+        ppr = PPr::new()
+            .con_si(
+                estado.salto_pendiente,
+                "w:pageBreakBefore",
+                "<w:pageBreakBefore/>",
+            )
+            .con(
+                "w:spacing",
+                if antes_xml.is_empty() {
+                    String::new()
+                } else {
+                    format!("<w:spacing{}/>", antes_xml)
+                },
+            )
+            .con("w:jc", jc)
+            .a_xml();
+    }
+    estado.salto_pendiente = false;
+    estado.s.push_str(&format!(
+        "<w:p>{}{}",
+        ppr,
+        tomar_marcadores(&mut estado.marcadores_pendientes)
+    ));
+    for el in imagenes {
+        // Hueco medido antes de este elemento (v0.27): se
+        // emite como una corrida de espacio con ancho
+        // medido. Sin ella, los dibujos en línea salen
+        // pegados y en Word se cierra el hueco que el PDF
+        // sí tenía (la portada del Cosmos: 20 pt entre el
+        // panel gris y la foto). Un espacio en Calibri
+        // 10pt (la fuente por defecto del documento) mide
+        // ~1,36pt; el resto va en w:spacing (vigésimas de
+        // punto), que Word aplica tras cada carácter. Si
+        // el elemento se recorta al ancho útil, el hueco
+        // se escala con el mismo factor.
+        let hueco_ef = {
+            let hueco = el.hueco_antes_pt();
+            let ancho_orig = el.ancho_pt();
+            if ancho_orig > ctx.ancho_util_max_pt && ancho_orig > 0.0 {
+                hueco * ctx.ancho_util_max_pt / ancho_orig
+            } else {
+                hueco
+            }
+        };
+        if hueco_ef >= 2.0 {
+            let extra = ((hueco_ef - 1.36) * 20.0).round() as i32;
+            let extra = extra.max(0);
+            estado.s.push_str(&format!(
+                "<w:r><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:cs=\"Calibri\"/><w:spacing w:val=\"{}\"/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr><w:t xml:space=\"preserve\"> </w:t></w:r>",
+                extra
+            ));
+        }
+        match el {
+            ElementoFila::Imagen {
+                medio,
+                ancho_pt,
+                alto_pt,
+                descripcion,
+                ..
+            } => {
+                let rid =
+                    ctx.rel_medios.get(medio).cloned().unwrap_or_default();
+                let (mut a, mut h) = (*ancho_pt, *alto_pt);
+                if a > ctx.ancho_util_max_pt {
+                    h = h * ctx.ancho_util_max_pt / a;
+                    a = ctx.ancho_util_max_pt;
+                }
+                estado.s.push_str("<w:r>");
+                estado.s.push_str(&xml_dibujo_en_linea(
+                    &rid,
+                    a,
+                    h,
+                    estado.id_dibujo,
+                    descripcion.as_deref(),
+                ));
+                estado.id_dibujo += 1;
+                estado.s.push_str("</w:r>");
+            }
+            ElementoFila::Forma {
+                forma,
+                ancho_pt,
+                alto_pt,
+                grosor_pt,
+                color_trazo,
+                color_relleno,
+                con_trazo,
+                polilineas,
+                punteado,
+                ..
+            } => {
+                // Forma en línea dentro de la fila (v0.22):
+                // mismo tope de ancho que las imágenes.
+                // (v0.60, R12) Una forma con texto dentro no
+                // se fusiona en la fila: ElementoFila no
+                // lleva texto y se perdería (ver
+                // fusionar_forma_en_banda).
+                let (mut a, mut h) = (*ancho_pt, *alto_pt);
+                if a > ctx.ancho_util_max_pt {
+                    h = h * ctx.ancho_util_max_pt / a;
+                    a = ctx.ancho_util_max_pt;
+                }
+                estado.s.push_str("<w:r>");
+                estado.s.push_str(&xml_forma_en_linea(
+                    *forma,
+                    a,
+                    h,
+                    *ancho_pt,
+                    *alto_pt,
+                    *grosor_pt,
+                    *color_trazo,
+                    *color_relleno,
+                    *con_trazo,
+                    polilineas,
+                    estado.id_dibujo,
+                    "",
+                    false,
+                    *punteado,
+                ));
+                estado.id_dibujo += 1;
+                estado.s.push_str("</w:r>");
+            }
+        }
+    }
+    estado.s.push_str("</w:p>");
+}
+
+/// (v0.97, R152) Brazo Bloque::Dibujo de `xml_documento`,
+/// extraído verbatim.
+fn xml_bloque_dibujo(
+    estado: &mut EstadoXmlDocumento,
+    doc: &DocumentoSalida,
+    ctx: &Ctx,
+    bloque: &Bloque,
+) {
+    let Bloque::Dibujo {
+        medio,
+        x_pt,
+        y_pt,
+        ancho_pt,
+        alto_pt,
+        anclado,
+        ancla_parrafo,
+        espacio_antes_pt,
+    } = bloque else { unreachable!("brazo distinto de Dibujo") };
+    let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
+    if *anclado {
+        // Anclado en su posición absoluta de la página
+        // (diapositiva): el párrafo es solo el portador del
+        // anclaje, sin espaciado y con letra mínima, para
+        // no empujar el flujo (en una diapositiva cada
+        // punto cuenta: la imagen de la diapo 10 ya se
+        // derrama por poco). La posición NO se topa al
+        // ancho útil: es la del PDF.
+        // (v0.43, punto 10) Portador por el constructor.
+        let ppr = PPr::new()
+            .con_si(
+                estado.salto_pendiente,
+                "w:pageBreakBefore",
+                "<w:pageBreakBefore/>",
+            )
+            .con(
+                "w:spacing",
+                "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
+            )
+            .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
+            .a_xml();
+        estado.salto_pendiente = false;
+        estado.s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut estado.marcadores_pendientes)));
+        estado.s.push_str(&xml_dibujo_anclado_cuerpo(
+            &rid, *x_pt, *y_pt, *ancho_pt, *alto_pt, estado.id_dibujo, *ancla_parrafo,
+        ));
+        estado.id_dibujo += 1;
+        estado.s.push_str("</w:r></w:p>");
+    } else {
+        // En línea, como una imagen normal (mismo tope de
+        // ancho y mismo espaciado que Bloque::Imagen).
+        let (mut a, mut h) = (*ancho_pt, *alto_pt);
+        let max_ancho = ctx.ancho_util_max_pt;
+        if a > max_ancho {
+            h = h * max_ancho / a;
+            a = max_ancho;
+        }
+        // (v0.59, R7) Sangría izquierda medida: reproduce
+        // la x del PDF dentro del área de texto.
+        let sangria =
+            sangria_en_linea(*x_pt, a, doc.margenes.3, ctx.ancho_util_max_pt);
+        let ppr = ppr_bloque_en_linea(
+            ctx,
+            estado.salto_pendiente,
+            *espacio_antes_pt,
+            sangria,
+            h,
+        );
+        estado.salto_pendiente = false;
+        estado.s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut estado.marcadores_pendientes)));
+        estado.s.push_str(&xml_dibujo_en_linea(&rid, a, h, estado.id_dibujo, None));
+        estado.id_dibujo += 1;
+        estado.s.push_str("</w:r></w:p>");
+    }
+}
+
+/// (v0.97, R152) Brazo Bloque::Forma de `xml_documento`,
+/// extraído verbatim.
+fn xml_bloque_forma(
+    estado: &mut EstadoXmlDocumento,
+    doc: &DocumentoSalida,
+    ctx: &Ctx,
+    bloque: &Bloque,
+) {
+    let Bloque::Forma {
+        forma,
+        x_pt,
+        y_pt,
+        ancho_pt,
+        alto_pt,
+        grosor_pt,
+        color_trazo,
+        color_relleno,
+        con_trazo,
+        anclado,
+        detras,
+        ancla_parrafo,
+        polilineas,
+        espacio_antes_pt,
+        texto_dentro,
+        de_racimo,
+        punteado,
+        ..
+    } = bloque else { unreachable!("brazo distinto de Forma") };
+    // (v0.60, R12) Texto dentro de la forma, ya
+    // renderizado (vacío si la forma no contiene texto).
+    let contenido = xml_texto_dentro(texto_dentro, ctx);
+    if *anclado {
+        // Anclada en su posición absoluta de la página
+        // (diapositiva, o banda de página detrás del
+        // texto): el párrafo es solo el portador del
+        // anclaje, sin espaciado (como Dibujo).
+        // (v0.43, punto 10) Portador por el constructor.
+        let ppr = PPr::new()
+            .con_si(
+                estado.salto_pendiente,
+                "w:pageBreakBefore",
+                "<w:pageBreakBefore/>",
+            )
+            .con(
+                "w:spacing",
+                "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
+            )
+            .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
+            .a_xml();
+        estado.salto_pendiente = false;
+        estado.s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut estado.marcadores_pendientes)));
+        estado.s.push_str(&xml_forma_anclada(
+            *forma,
+            *x_pt,
+            *y_pt,
+            *ancho_pt,
+            *alto_pt,
+            *grosor_pt,
+            *color_trazo,
+            *color_relleno,
+            *con_trazo,
+            *detras,
+            *ancla_parrafo,
+            polilineas,
+            estado.id_dibujo,
+            &contenido,
+            *de_racimo,
+            *punteado,
+        ));
+        estado.id_dibujo += 1;
+        estado.s.push_str("</w:r></w:p>");
+    } else {
+        // En línea, como una imagen normal (mismo tope de
+        // ancho y mismo espaciado que Bloque::Imagen).
+        let (mut a, mut h) = (*ancho_pt, *alto_pt);
+        let max_ancho = ctx.ancho_util_max_pt;
+        if a > max_ancho {
+            h = h * max_ancho / a;
+            a = max_ancho;
+        }
+        // (v0.59, R7) Sangría izquierda medida: reproduce
+        // la x del PDF dentro del área de texto.
+        let sangria =
+            sangria_en_linea(*x_pt, a, doc.margenes.3, ctx.ancho_util_max_pt);
+        let ppr = ppr_bloque_en_linea(
+            ctx,
+            estado.salto_pendiente,
+            *espacio_antes_pt,
+            sangria,
+            h,
+        );
+        estado.salto_pendiente = false;
+        estado.s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut estado.marcadores_pendientes)));
+        estado.s.push_str(&xml_forma_en_linea(
+            *forma,
+            a,
+            h,
+            *ancho_pt,
+            *alto_pt,
+            *grosor_pt,
+            *color_trazo,
+            *color_relleno,
+            *con_trazo,
+            polilineas,
+            estado.id_dibujo,
+            &contenido,
+            *de_racimo,
+            *punteado,
+        ));
+        estado.id_dibujo += 1;
+        estado.s.push_str("</w:r></w:p>");
+    }
+}
+
+/// (v0.97, R152) Brazo Bloque::CuadroTexto de `xml_documento`,
+/// extraído verbatim.
+fn xml_bloque_cuadro_texto(
+    estado: &mut EstadoXmlDocumento,
+    doc: &DocumentoSalida,
+    ctx: &Ctx,
+    bloque: &Bloque,
+) {
+    let Bloque::CuadroTexto {
+        x_pt,
+        y_pt,
+        ancho_pt,
+        alto_pt,
+        parrafos,
+        borde,
+        relleno,
+        ancla_parrafo,
+        rotacion_grados,
+        anclado,
+        espacio_antes_pt,
+        radio_pt,
+        ..
+    } = bloque else { unreachable!("brazo distinto de CuadroTexto") };
+    if *anclado {
+        // Cuadro de texto anclado (v0.11): el párrafo es solo
+        // el portador del anclaje, sin espaciado (como
+        // Dibujo/Forma). Con ancla_parrafo (v0.53) el ancla es
+        // relativa al portador (el cuadro viaja con su texto);
+        // sin ella, absoluta de página (lo de siempre).
+        // (v0.43, punto 10) Portador por el constructor.
+        let ppr = PPr::new()
+            .con_si(
+                estado.salto_pendiente,
+                "w:pageBreakBefore",
+                "<w:pageBreakBefore/>",
+            )
+            .con(
+                "w:spacing",
+                "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
+            )
+            .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
+            .a_xml();
+        estado.salto_pendiente = false;
+        estado.s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut estado.marcadores_pendientes)));
+        estado.s.push_str(&xml_cuadro_texto_anclado(
+            parrafos,
+            *x_pt,
+            *y_pt,
+            *ancho_pt,
+            *alto_pt,
+            *borde,
+            *relleno,
+            *ancla_parrafo,
+            *rotacion_grados,
+            *radio_pt,
+            estado.id_dibujo,
+            ctx,
+        ));
+        estado.id_dibujo += 1;
+        estado.s.push_str("</w:r></w:p>");
+    } else {
+        // En línea (v0.59, R7): párrafo propio con la
+        // sangría izquierda medida y el antes medido,
+        // como una forma en línea.
+        let (mut a, mut h) = (*ancho_pt, *alto_pt);
+        let max_ancho = ctx.ancho_util_max_pt;
+        if a > max_ancho {
+            h = h * max_ancho / a;
+            a = max_ancho;
+        }
+        let sangria =
+            sangria_en_linea(*x_pt, a, doc.margenes.3, ctx.ancho_util_max_pt);
+        let ppr = ppr_bloque_en_linea(
+            ctx,
+            estado.salto_pendiente,
+            *espacio_antes_pt,
+            sangria,
+            h,
+        );
+        estado.salto_pendiente = false;
+        estado.s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut estado.marcadores_pendientes)));
+        estado.s.push_str(&xml_cuadro_texto_en_linea(
+            parrafos,
+            a,
+            h,
+            *borde,
+            *relleno,
+            *radio_pt,
+            estado.id_dibujo,
+            ctx,
+        ));
+        estado.id_dibujo += 1;
+        estado.s.push_str("</w:r></w:p>");
+    }
+}
+
+/// (v0.97, R152) Brazo Bloque::CambioSeccion de `xml_documento`,
+/// extraído verbatim.
+fn xml_bloque_cambio_seccion(
+    estado: &mut EstadoXmlDocumento,
+    doc: &DocumentoSalida,
+    ctx: &Ctx,
+    bloque: &Bloque,
+) {
+    let Bloque::CambioSeccion {
+        ancho_pt,
+        alto_pt,
+        margenes,
+    } = bloque else { unreachable!("brazo distinto de CambioSeccion") };
+    // (v0.42, punto 2) La sección que termina aquí tenía
+    // este tamaño (formato u orientación distintos a los
+    // de la página siguiente, o fondos distintos): su
+    // sectPr (salto nextPage) se adosa al último párrafo
+    // real de la sección con cerrar_con_sectpr, en vez
+    // de emitirse en un párrafo vacío propio. El párrafo
+    // vacío tiene altura no nula: cuando la página
+    // anterior ya está llena (una portadilla que llena
+    // su página), ese párrafo se derrama a una página
+    // nueva y el salto nextPage abre otra más, así que
+    // Word muestra una página en blanco entre la
+    // portada y el texto (el Cosmos: p. 4 en blanco en
+    // el teléfono del usuario). Adosado al párrafo
+    // anterior, el sectPr no añade altura y nada puede
+    // derramarse: la regla es geométrica (depende de lo
+    // llena que esté la página, no del capítulo) y vale
+    // para todo cambio de sección. Es el mismo patrón
+    // que el cierre de columnas (v0.35/v0.36) y el
+    // comparador ya cuenta el párrafo real que cierra
+    // una sección con su sectPr; si el bloque anterior
+    // no es un párrafo normal (tabla, otro sectPr),
+    // cerrar_con_sectpr emite un párrafo mínimo de 1 pt.
+    // Un salto pendiente aquí se descarta ANTES de
+    // adosar: el cambio de sección ya fuerza página
+    // nueva, y un pageBreakBefore en el párrafo mínimo
+    // (o pendiente para el párrafo siguiente) sumaría
+    // otra página en blanco.
+    estado.salto_pendiente = false;
+    let mut sect = String::from("<w:sectPr>");
+    if let Some(r) = ctx.rel_headers.get(estado.seccion) {
+        sect.push_str(&format!(
+            r#"<w:headerReference w:type="default" r:id="{}"/>"#,
+            r
+        ));
+    }
+    sect.push_str(&ref_header_primera(ctx, estado.primera_sectpr));
+    sect.push_str(&xml_footer_refs(ctx));
+    sect.push_str(&ref_footer_primera(ctx, estado.primera_sectpr));
+    sect.push_str("<w:type w:val=\"nextPage\"/>");
+    sect.push_str(&xml_pg_sz(*ancho_pt, *alto_pt));
+    // (v0.33) Una sección de paneles impuestos lleva sus
+    // márgenes mínimos; si no, los globales del documento
+    // con el tope por el membrete de esta sección
+    // (v0.45, WC).
+    sect.push_str(&xml_pg_mar(
+        margenes.unwrap_or_else(|| margenes_seccion(doc, estado.seccion)),
+        ctx.hay_fondo && !ctx.hay_encabezado_texto,
+        (ctx.distancia_header_pt, ctx.distancia_footer_pt),
+    ));
+    // (v0.42) El pgNumType de esta sección es, en general,
+    // el del folio medido o el desfase modal. Pero el
+    // PRIMER reinicio visible se ancla en el desfase del
+    // PRIMER folio: LibreOffice ignora el pgNumType de las
+    // secciones continuas, así que solo los reinicios
+    // nextPage se ven, y el primero debe cubrir las
+    // páginas iniciales, donde el desfase aún no ha
+    // llegado a su valor modal (el PDF omite páginas de
+    // portada entre los primeros folios). Sin folios
+    // medidos, sin reinicio previo o si la sección ya
+    // empieza tras el primer folio, vale el general.
+    let mut pg_num_type = xml_pg_num_type(
+        &doc.etiquetas_pagina,
+        estado.pagina_inicio_seccion,
+        &doc.folios_medidos,
+        doc.desfase_folio,
+    );
+    if pg_num_type.is_empty() && !estado.reinicio_visible_hecho {
+        if let Some(inicio) =
+            inicio_primer_reinicio(estado.pagina_inicio_seccion, &doc.folios_medidos)
+        {
+            pg_num_type = format!(
+                "<w:pgNumType w:fmt=\"decimal\" w:start=\"{}\"/>",
+                inicio
+            );
+        }
+    }
+    if !pg_num_type.is_empty() {
+        estado.reinicio_visible_hecho = true;
+    }
+    sect.push_str(&pg_num_type);
+    sect.push_str(title_pg_primera(ctx, estado.primera_sectpr));
+    sect.push_str("</w:sectPr>");
+    // (v0.56) Este era el primer sectPr del documento (o
+    // no): los siguientes ya no llevan titlePg.
+    estado.primera_sectpr = false;
+    cerrar_con_sectpr(&mut estado.s, estado.span_anterior, &sect, &mut estado.salto_pendiente);
+    estado.seccion += 1;
+    // (v0.42) La sección que empieza aquí arranca en la
+    // página registrada en secciones_pagina; el cierre
+    // también se consume en cierres_pagina para no
+    // desincronizar el índice.
+    estado.pagina_inicio_seccion = doc
+        .secciones_pagina
+        .get(estado.seccion)
+        .copied()
+        .unwrap_or(estado.pagina_inicio_seccion);
+    estado.idx_cierre += 1;
+    // (v0.36) La sección que empieza aquí está vacía:
+    // un CambioColumnas inmediato no debe cerrarla.
+    estado.ultimo_cierre = estado.s.len();
+    estado.cierre_columnas_final = false;
+}
+
+/// (v0.97, R152) Brazo Bloque::CambioColumnas de `xml_documento`,
+/// extraído verbatim.
+fn xml_bloque_cambio_columnas(
+    estado: &mut EstadoXmlDocumento,
+    doc: &DocumentoSalida,
+    ctx: &Ctx,
+    bloque: &Bloque,
+) {
+    let Bloque::CambioColumnas {
+        num,
+        espacio_pt,
+        ancho_pt,
+        alto_pt,
+        minimo,
+    } = bloque else { unreachable!("brazo distinto de CambioColumnas") };
+    // (v0.36) Este bloque cierra la región anterior con
+    // las columnas que ESA región tenía (las recordadas
+    // en cols_actual/...) y las del bloque valen para la
+    // región siguiente. Con minimo=true (cierre de página
+    // de capítulo) el bloque cierra la página con sus
+    // propias columnas. Si la región está vacía (nada
+    // escrito desde el último cierre) no se cierra nada:
+    // solo se actualizan las columnas recordadas.
+    let (cierre_num, cierre_espacio, cierre_ancho, cierre_alto) =
+        if *minimo {
+            (*num, *espacio_pt, *ancho_pt, *alto_pt)
+        } else {
+            (estado.cols_actual, estado.espacio_actual, estado.tam_actual.0, estado.tam_actual.1)
+        };
+    if estado.s.len() > estado.ultimo_cierre {
+        // (v0.42) El pgNumType de esta sección (etiquetas
+        // o folios medidos) se calcula con la página
+        // donde empezó la sección actual: sect_columnas
+        // solo lo incrusta.
+        let pg_num_type = xml_pg_num_type(
+            &doc.etiquetas_pagina,
+            estado.pagina_inicio_seccion,
+            &doc.folios_medidos,
+            doc.desfase_folio,
+        );
+        let sect = sect_columnas(
+            ctx,
+            estado.seccion,
+            margenes_seccion(doc, estado.seccion),
+            cierre_num,
+            cierre_espacio,
+            cierre_ancho,
+            cierre_alto,
+            &pg_num_type,
+            estado.primera_sectpr,
+        );
+        // (v0.56) Este era el primer sectPr del documento
+        // (o no): los siguientes ya no llevan titlePg.
+        estado.primera_sectpr = false;
+        cerrar_con_sectpr(&mut estado.s, estado.span_anterior, &sect, &mut estado.salto_pendiente);
+        // La sección siguiente empieza en la página de
+        // este cierre (o en la siguiente si la región
+        // cerró al pie de página). Solo cuando se emitió
+        // el sectPr: una región vacía no cierra sección
+        // y la actual conserva su página de inicio.
+        if let Some(p) = doc.cierres_pagina.get(estado.idx_cierre).copied() {
+            estado.pagina_inicio_seccion = p;
+        }
+    }
+    // El índice de cierres avanza por cada bloque de
+    // cierre visto, se emita o no el sectPr.
+    estado.idx_cierre += 1;
+    estado.cols_actual = *num;
+    estado.espacio_actual = *espacio_pt;
+    estado.tam_actual = (*ancho_pt, *alto_pt);
+    estado.ultimo_cierre = estado.s.len();
+    estado.cierre_columnas_final = true;
+}
+
+/// (v0.97, R152) Cierre del documento: marcadores pendientes y
+/// sectPr de la última sección. Extraído verbatim de `xml_documento`.
+fn xml_cierre_documento(
+    estado: &mut EstadoXmlDocumento,
+    doc: &DocumentoSalida,
+    ctx: &Ctx,
+) {
+    // Marcadores que quedaron pendientes (la página destino no tenía
+    // bloques de contenido): párrafo mínimo propio al final, para que
+    // el marcador exista y los enlaces no queden rotos.
+    if !estado.marcadores_pendientes.is_empty() {
+        estado.s.push_str(&format!("<w:p>{}{}</w:p>", ppr_minimo(), tomar_marcadores(&mut estado.marcadores_pendientes)));
+    }
+// Última sección: el tamaño de la última página del PDF (formato y
+// orientación del original), márgenes de 1 pulgada.
+let (ancho_fin, alto_fin) = doc.tamano_ultima_seccion;
+let (ancho_fin, alto_fin) = if ancho_fin > 0.0 && alto_fin > 0.0 {
+    (ancho_fin, alto_fin)
+} else {
+    (612.0, 792.0)
+};
+// (v0.78, R94) Se captura antes de escribir el sectPr final:
+// después s ya creció y la comparación no valdría.
+let final_continua = estado.cierre_columnas_final && estado.s.len() == estado.ultimo_cierre;
+estado.s.push_str("<w:sectPr>");
+if let Some(r) = ctx.rel_headers.get(estado.seccion) {
+    estado.s.push_str(&format!(
+        r#"<w:headerReference w:type="default" r:id="{}"/>"#,
+        r
+    ));
+}
+estado.s.push_str(&ref_header_primera(ctx, estado.primera_sectpr));
+estado.s.push_str(&xml_footer_refs(ctx));
+estado.s.push_str(&ref_footer_primera(ctx, estado.primera_sectpr));
+// (v0.78, R94) Ver cierre_columnas_final: sin contenido tras el
+// cierre de columnas, la sección final es continua para que las
+// columnas se equilibren en la última página.
+if final_continua {
+    estado.s.push_str("<w:type w:val=\"continuous\"/>");
+}
+estado.s.push_str(&xml_pg_sz(ancho_fin, alto_fin));
+// (v0.33) Si la última sección es de paneles impuestos, sus
+// márgenes mínimos; si no, los globales del documento con el
+// tope por el membrete de esta sección (v0.45, WC).
+estado.s.push_str(&xml_pg_mar(
+    doc.margenes_ultima_seccion
+        .unwrap_or_else(|| margenes_seccion(doc, estado.seccion)),
+    ctx.hay_fondo && !ctx.hay_encabezado_texto,
+    (ctx.distancia_header_pt, ctx.distancia_footer_pt),
+));
+estado.s.push_str(&xml_pg_num_type(
+    &doc.etiquetas_pagina,
+    estado.pagina_inicio_seccion,
+    &doc.folios_medidos,
+    doc.desfase_folio,
+));
+// (v0.36) La última región se gobierna desde este sectPr: si
+// quedó a 2 columnas, van aquí (antes no llevaba cols y la
+// última región salía siempre a 1 columna). En CT_SectPr, cols
+// va DESPUÉS de pgNumType (v0.43, punto 10); en v0.42 iba antes
+// de pgMar y de pgNumType.
+if estado.cols_actual > 1 {
+    estado.s.push_str(&format!(
+        "<w:cols w:num=\"{}\" w:space=\"{}\"/>",
+        estado.cols_actual,
+        (estado.espacio_actual * 20.0).round() as i32
+    ));
+}
+estado.s.push_str(title_pg_primera(ctx, estado.primera_sectpr));
+estado.s.push_str("</w:sectPr>");
+estado.s.push_str("</w:body></w:document>");
+}
+
 fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
-    let mut s = String::new();
-    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
-    s.push_str("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"wps\"><w:body>");
-    let mut id_dibujo = 1u32;
+    let mut estado = EstadoXmlDocumento {
+        s: String::new(),
+        id_dibujo: 1,
+        reinicio_visible_hecho: false,
+        primera_sectpr: true,
+        seccion: 0,
+        pagina_inicio_seccion: if ctx.hay_portada { 2 } else { 1 },
+        idx_cierre: 0,
+        salto_pendiente: false,
+        marcadores_pendientes: Vec::new(),
+        indice_bloque: if ctx.hay_portada { 1 } else { 0 },
+        span_anterior: None,
+        cols_actual: 1,
+        espacio_actual: 18.0,
+        tam_actual: doc.tamano_primera_pagina,
+        ultimo_cierre: 0,
+        cierre_columnas_final: false,
+    };
+    estado.s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
+    estado.s.push_str("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"wps\"><w:body>");
     // (v0.42) Si hay algún CambioSeccion, el reinicio visible de
     // numeración va en el primer cierre de sección; si no, en la
     // portada (ver inicio_primer_reinicio).
@@ -5250,103 +6697,17 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
         .any(|b| matches!(b, Bloque::CambioSeccion { .. }));
     // Ya se emitió un reinicio visible (nextPage o portada): solo el
     // primero se ancla en el desfase del primer folio.
-    let mut reinicio_visible_hecho = false;
     let mut bloques = doc.bloques.iter().peekable();
     // (v0.56) ¿El próximo sectPr que se emita es el primero del
     // documento? Solo ese lleva titlePg + referencias de primera
     // página. Con portada, el primero es el de la portada (se pone
     // a false al emitirlo, abajo).
-    let mut primera_sectpr = true;
-    if ctx.hay_portada {
-        // La portada va a sangre en su propia sección (márgenes cero, la
-        // imagen en línea a tamaño completo de la primera página) y sin
-        // encabezado ni pie: la sección lleva titlePg y un encabezado de
-        // primera página vacío, así no se duplican los logos ni aparece
-        // la banda azul del membrete. El sectPr va en este mismo
-        // párrafo: es el último de la sección y el salto a la siguiente
-        // es nextPage. El párrafo no lleva espaciado: la línea mide
-        // exactamente lo que mide la imagen, así no sobra una página en
-        // blanco entre la portada y el resto.
-        if let Some(Bloque::Imagen { medio, .. }) = bloques.next() {
-            let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
-            let (ancho_pag, alto_pag) = doc.tamano_primera_pagina;
-            let (ancho_pag, alto_pag) = if ancho_pag > 0.0 && alto_pag > 0.0 {
-                (ancho_pag, alto_pag)
-            } else {
-                (612.0, 792.0)
-            };
-            // (v0.43, punto 10) El sectPr se junta primero en su
-            // cadena y el pPr sale por el constructor (spacing <
-            // sectPr); antes se concatenaba a mano en s.
-            let mut sect = String::from("<w:sectPr>");
-            if let Some(r) = &ctx.rel_header_first {
-                sect.push_str(&format!(
-                    r#"<w:headerReference w:type="first" r:id="{}"/>"#,
-                    r
-                ));
-            }
-            // (v0.56) Pie de primera página: la portada también puede
-            // llevar el pie repetido (o no llevarlo, si falta en ella).
-            if let Some(r) = &ctx.rel_footer_first {
-                sect.push_str(&format!(
-                    r#"<w:footerReference w:type="first" r:id="{}"/>"#,
-                    r
-                ));
-            }
-            sect.push_str("<w:type w:val=\"nextPage\"/>");
-            sect.push_str(&xml_pg_sz(ancho_pag, alto_pag));
-            sect.push_str("<w:pgMar w:top=\"0\" w:right=\"0\" w:bottom=\"0\" w:left=\"0\" w:header=\"0\" w:footer=\"0\" w:gutter=\"0\"/>");
-            let mut pg_num_type = xml_pg_num_type(
-                &doc.etiquetas_pagina,
-                1,
-                &doc.folios_medidos,
-                doc.desfase_folio,
-            );
-            // (v0.42) Si no hay ningún CambioSeccion, la portada es
-            // la única sección nextPage y lleva el reinicio visible:
-            // 1 + desfase del primer folio. Con CambioSeccion, el
-            // reinicio va en el primer cierre de sección (abajo).
-            if pg_num_type.is_empty() && !hay_cambio_seccion {
-                if let Some(inicio) = inicio_primer_reinicio(1, &doc.folios_medidos) {
-                    pg_num_type = format!(
-                        "<w:pgNumType w:fmt=\"decimal\" w:start=\"{}\"/>",
-                        inicio
-                    );
-                }
-            }
-            if !pg_num_type.is_empty() {
-                reinicio_visible_hecho = true;
-            }
-            sect.push_str(&pg_num_type);
-            // (v0.56) titlePg si hay alguna parte de primera página
-            // (encabezado o pie): sin él Word ignora las referencias
-            // de primera página.
-            if ctx.rel_header_first.is_some() || ctx.rel_footer_first.is_some() {
-                sect.push_str("<w:titlePg/>");
-            }
-            sect.push_str("</w:sectPr>");
-            // (v0.56) El sectPr de la portada era el primero del
-            // documento: los siguientes ya no llevan titlePg.
-            primera_sectpr = false;
-            let ppr = PPr::new()
-                .con(
-                    "w:spacing",
-                    "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>",
-                )
-                .con("w:sectPr", sect)
-                .a_xml();
-            s.push_str(&format!("<w:p>{}<w:r>", ppr));
-            s.push_str(&xml_dibujo_en_linea(
-                &rid, ancho_pag, alto_pag, id_dibujo, None,
-            ));
-            id_dibujo += 1;
-            s.push_str("</w:r></w:p>");
-        }
-    }
+    // (v0.97, R152) Portada (consume el bloque 0 si la hay).
+    let primero = if ctx.hay_portada { bloques.next() } else { None };
+    xml_portada_documento(&mut estado, doc, ctx, hay_cambio_seccion, primero);
     // Índice de la sección del cuerpo que se está escribiendo: cada
     // CambioSeccion cierra una sección (su sectPr referencia el
     // encabezado de ESA sección) y abre la siguiente.
-    let mut seccion = 0usize;
     // (v0.42) Página del PDF donde empezó la sección actual (la que
     // termina en el próximo cierre): el pgNumType de cada cierre
     // renumera desde el folio de esa página. La primera sección
@@ -5354,31 +6715,25 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
     // secciones_pagina[0]). Tras un cierre de columnas, la sección
     // siguiente empieza en la página de ese cierre (doc.
     // cierres_pagina); tras un CambioSeccion, en secciones_pagina.
-    let mut pagina_inicio_seccion = if ctx.hay_portada { 2 } else { 1 };
     // Índice en doc.cierres_pagina del próximo bloque de cierre
     // (CambioColumnas o CambioSeccion), en orden de bloques. Se
     // avanza en cada brazo de cierre, se emita o no el sectPr (una
     // región vacía no se cierra, pero el bloque sí se vio).
-    let mut idx_cierre = 0usize;
     // Salto de página pendiente: un SaltoPagina se escribe como
     // pageBreakBefore en el párrafo siguiente (ver el brazo
     // SaltoPagina); aquí se consume.
-    let mut salto_pendiente = false;
     // Marcadores internos pendientes (v0.15, Paquete C): un
     // Bloque::Marcador los apila y el bloque de contenido siguiente
     // los consume en su párrafo.
-    let mut marcadores_pendientes: Vec<(u32, String)> = Vec::new();
     // Índice del bloque que se está escribiendo (para anclar
     // comentarios y marcadores, v0.11): la portada ya consumió el
     // bloque 0 si hay_portada.
-    let mut indice_bloque = if ctx.hay_portada { 1 } else { 0 };
     // (v0.35) Tramo de XML que escribió el bloque anterior, para el
     // cierre de página de capítulo sin párrafo propio (ver el brazo
     // CambioColumnas con minimo=true): el sectPr se inserta en el
     // pPr del párrafo anterior en vez de emitir un párrafo vacío
     // con el sectPr, que LibreOffice derrama a una página en blanco
     // cuando va tras una región a 2 columnas.
-    let mut span_anterior: Option<(usize, usize)> = None;
     // (v0.36) Columnas de la región que se está escribiendo y
     // posición donde terminó el último cierre de sección: un sectPr
     // en un párrafo gobierna la sección que TERMINA en ese párrafo,
@@ -5389,827 +6744,46 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
     // (regiones a 1 columna, huecos a 2). `ultimo_cierre` marca el
     // final del último cierre: si nada se escribió desde entonces,
     // la región está vacía y no se cierra (evita párrafos sueltos).
-    let mut cols_actual = 1u32;
-    let mut espacio_actual = 18.0f32;
-    let mut tam_actual = doc.tamano_primera_pagina;
-    if !(tam_actual.0 > 0.0 && tam_actual.1 > 0.0) {
-        tam_actual = (612.0, 792.0);
+    if !(estado.tam_actual.0 > 0.0 && estado.tam_actual.1 > 0.0) {
+        estado.tam_actual = (612.0, 792.0);
     }
-    let mut ultimo_cierre = s.len();
+    estado.ultimo_cierre = estado.s.len();
     // (v0.78, R94) ¿El último cierre fue de columnas? Si el
     // documento termina justo tras cerrar una región multicolumna,
     // la sección final vacía debe ser continua: con el nextPage por
     // defecto los renderizadores no equilibran las columnas (el
     // texto llena la primera columna a toda la página y derrama a
     // una página extra casi en blanco).
-    let mut cierre_columnas_final = false;
     while let Some(bloque) = bloques.next() {
-        let inicio_bloque = s.len();
-        // (v0.39, ítem 4) Racha de dibujos anclados: varios bloques
-        // portadores seguidos (las barras del código de barras, cada
-        // una en su propio párrafo de 1 pt) se emiten en UN solo
-        // párrafo con un <w:r> por dibujo. Cada portador cuesta en
-        // LibreOffice ~3.3 pt aunque nominalmente mida 1 pt, así que
-        // 27 portadores comían ~88 pt de flujo y el panel se
-        // derramaba a otra página. Los anclajes son absolutos
-        // (relativeFrom=page), así que el párrafo que los hospeda no
-        // afecta a su posición; solo se fusionan rachas consecutivas
-        // para no reordenar nada. Un portador suelto sigue su camino
-        // normal (brazos Forma/Dibujo/ImagenAnclada). (v0.40) Las
-        // fotos ancladas también se fusionan: banda + 2 fotos de
-        // p.85 son 1 párrafo en vez de 3, como en el caso calibrado.
-        // Si alguna foto de la racha lleva keepNext, el párrafo
-        // fusionado lo hereda.
-        // (v0.43, punto 6c) La racha se corta cuando cambia el
-        // `detras`: un portador detrás (behindDoc=1) al final de un
-        // párrafo que antes trae portadores delante (behindDoc=0)
-        // hace que LibreOffice no dibuje los de delante (ver
-        // `detras_portador`). Cada lado queda en su propio párrafo
-        // portador; los anclajes son absolutos de página, así que la
-        // posición no cambia.
-        // (v0.63, R36) Las cajas de texto ancladas también son
-        // portadoras: las etiquetas de una figura vectorial (R23)
-        // llegan en racha y cada una pagaba su párrafo de 1 pt,
-        // inflando el flujo (OmniDocBench: 164 cajas). Al fusionar,
-        // el dy de cada ancla relativa al párrafo crece 1 pt por
-        // portador previo de la racha (ver `xml_dibujo_portador`).
-        if matches!(
-            bloque,
-            Bloque::Forma { anclado: true, .. }
-                | Bloque::Dibujo { anclado: true, .. }
-                | Bloque::ImagenAnclada { .. }
-                | Bloque::CuadroTexto { anclado: true, .. }
-        ) && matches!(
-            bloques.peek(),
-            Some(
-                Bloque::Forma { anclado: true, .. }
-                    | Bloque::Dibujo { anclado: true, .. }
-                    | Bloque::ImagenAnclada { .. }
-                    | Bloque::CuadroTexto { anclado: true, .. }
-            )
-        ) {
-            let mut dibujos: Vec<String> = Vec::new();
-            let detras_racha = detras_portador(bloque).unwrap_or(false);
-            let mut keep_next = matches!(
-                bloque,
-                Bloque::ImagenAnclada {
-                    keep_next: true,
-                    ..
-                }
-            );
-            if let Some(d) = xml_dibujo_portador(bloque, ctx, &mut id_dibujo, 0.0) {
-                dibujos.push(d);
-            }
-            let mut en_racha = 1usize;
-            while matches!(
-                bloques.peek(),
-                Some(
-                    Bloque::Forma { anclado: true, .. }
-                        | Bloque::Dibujo { anclado: true, .. }
-                        | Bloque::ImagenAnclada { .. }
-                        | Bloque::CuadroTexto { anclado: true, .. }
-                )
-            ) && bloques
-                .peek()
-                .and_then(|b| detras_portador(b))
-                == Some(detras_racha)
-            {
-                let sig = bloques.next().unwrap();
-                keep_next |= matches!(
-                    sig,
-                    Bloque::ImagenAnclada {
-                        keep_next: true,
-                        ..
-                    }
-                );
-                if let Some(d) =
-                    xml_dibujo_portador(sig, ctx, &mut id_dibujo, en_racha as f32)
-                {
-                    dibujos.push(d);
-                }
-                en_racha += 1;
-            }
-            // (v0.42, punto 10) pPr por el constructor PPr: keepNext
-            // < pageBreakBefore < spacing < rPr. En v0.41 salía
-            // pageBreakBefore antes de keepNext.
-            let ppr = PPr::new()
-                .con_si(keep_next, "w:keepNext", "<w:keepNext/>")
-                .con_si(
-                    salto_pendiente,
-                    "w:pageBreakBefore",
-                    "<w:pageBreakBefore/>",
-                )
-                .con(
-                    "w:spacing",
-                    "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
-                )
-                .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
-                .a_xml();
-            salto_pendiente = false;
-            s.push_str(&format!(
-                "<w:p>{}{}",
-                ppr,
-                tomar_marcadores(&mut marcadores_pendientes)
-            ));
-            for d in dibujos {
-                s.push_str("<w:r>");
-                s.push_str(&d);
-                s.push_str("</w:r>");
-            }
-            s.push_str("</w:p>");
-            span_anterior = Some((inicio_bloque, s.len()));
+        let inicio_bloque = estado.s.len();
+        // (v0.97, R152) Racha de portadores anclados.
+        if xml_racha_portadores(&mut estado, ctx, bloque, &mut bloques, inicio_bloque) {
             continue;
         }
         match bloque {
-            Bloque::Parrafo {
-                corridas,
-                estilo,
-                lista,
-                espacio_antes_pt,
-                espacio_despues_pt,
-                centrado,
-                justificado,
-                colgante_pt,
-                sangria_derecha_pt,
-                alineacion_derecha,
-                sombreado,
-                capitular,
-                sangria_izquierda_pt,
-                keep_next,
-                paso_linea_pt,
-                linea_exacta_panel,
-                borde_inferior,
-                ..
-            } => {
-                // Comentarios anclados a este párrafo (v0.11).
-                let ids_comentarios: Vec<u32> = doc
-                    .comentarios
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.bloque == indice_bloque)
-                    .map(|(id, _)| id as u32)
-                    .collect();
-                s.push_str(&xml_parrafo(
-                    corridas,
-                    *estilo,
-                    *lista,
-                    *espacio_antes_pt,
-                    *espacio_despues_pt,
-                    *centrado,
-                    *justificado,
-                    *colgante_pt,
-                    *sangria_derecha_pt,
-                    *alineacion_derecha,
-                    sombreado.as_deref(),
-                    *capitular,
-                    *sangria_izquierda_pt,
-                    *keep_next,
-                    *paso_linea_pt,
-                    *linea_exacta_panel,
-                    ctx,
-                    salto_pendiente,
-                    &ids_comentarios,
-                    &marcadores_pendientes,
-                    *borde_inferior,
-                    false,
-                ));
-                marcadores_pendientes.clear();
-                salto_pendiente = false;
+            Bloque::Parrafo { .. } => {
+                xml_bloque_parrafo(&mut estado, doc, ctx, bloque);
             }
-            Bloque::Tabla {
-                anchos_pt,
-                titulo,
-                encabezado,
-                filas,
-                con_bordes,
-                relleno_vertical_pt,
-                medidas_fila,
-                sangria_pt,
-                ..
-            } => {
-                // Una tabla no admite pageBreakBefore: si había un
-                // salto pendiente (no debería: el brazo SaltoPagina
-                // ya lo resuelve mirando el bloque siguiente), se
-                // escribe el párrafo mínimo antes de la tabla.
-                if salto_pendiente {
-                    s.push_str(&format!("<w:p>{}{}<w:r><w:br w:type=\"page\"/></w:r></w:p>", ppr_minimo(), tomar_marcadores(&mut marcadores_pendientes)));
-                    salto_pendiente = false;
-                } else if !marcadores_pendientes.is_empty() {
-                    // La tabla abre una página destino (sin salto
-                    // pendiente): los marcadores van en un párrafo
-                    // mínimo propio antes de la tabla.
-                    s.push_str(&format!("<w:p>{}{}</w:p>", ppr_minimo(), tomar_marcadores(&mut marcadores_pendientes)));
-                }
-                s.push_str(&xml_tabla(
-                    anchos_pt,
-                    titulo,
-                    encabezado,
-                    filas,
-                    *con_bordes,
-                    *relleno_vertical_pt,
-                    medidas_fila,
-                    *sangria_pt,
-                    ctx,
-                ));
+            Bloque::Tabla { .. } => {
+                xml_bloque_tabla(&mut estado, doc, ctx, bloque);
             }
-            Bloque::Imagen {
-                medio,
-                ancho_pt,
-                alto_pt,
-                descripcion,
-                alineacion,
-                espacio_antes_pt,
-                sombreado,
-                sangria_izquierda_pt,
-                sangria_derecha_pt,
-                keep_next,
-            } => {
-                let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
-                // Limita el ancho al ancho útil del documento (antes
-                // fijo 468 pt, el de Carta: encogía las imágenes de
-                // las diapositivas a la mitad).
-                let (mut a, mut h) = (*ancho_pt, *alto_pt);
-                let max_ancho = ctx.ancho_util_max_pt;
-                if a > max_ancho {
-                    h = h * max_ancho / a;
-                    a = max_ancho;
-                }
-                // Espacio antes medido (v0.19): el hueco entre el
-                // bloque anterior y la imagen; sin él las portadas
-                // salían más compactas que el original.
-                let antes_xml = if *espacio_antes_pt > 0.0 {
-                    format!(
-                        " w:before=\"{}\"",
-                        (*espacio_antes_pt * 20.0).round() as i32
-                    )
-                } else {
-                    String::new()
-                };
-                // Espaciado medido (v0.4): el párrafo de la imagen lleva
-                // el después del cuerpo y el paso del cuerpo como
-                // múltiplo (auto, no exacto: con exacto la línea se
-                // quedaría en el paso y la imagen se cortaría). El
-                // múltiplo usa el sencillo estimado de 1.2 × tamaño,
-                // igual que en las celdas. La alineación (v0.18) va en
-                // el mismo pPr: una imagen centrada en la página sale
-                // centrada, no pegada al margen izquierdo.
-                let jc = xml_jc_imagen(*alineacion);
-                // (v0.31) Figura en columna lateral: sombreado del
-                // párrafo (el azul de la columna), sangrías que lo
-                // estrechan al ancho de la columna y keepNext para que
-                // no se parta de su leyenda.
-                let shd_xml = match sombreado {
-                    Some(hex) => format!(
-                        "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{}\"/>",
-                        hex
-                    ),
-                    None => String::new(),
-                };
-                let ind_xml =
-                    if sangria_izquierda_pt.is_some() || sangria_derecha_pt.is_some() {
-                        let izq = sangria_izquierda_pt
-                            .map(|v| (v * 20.0).round() as i32)
-                            .unwrap_or(0);
-                        let der = sangria_derecha_pt
-                            .map(|v| (v * 20.0).round() as i32)
-                            .unwrap_or(0);
-                        format!("<w:ind w:left=\"{}\" w:right=\"{}\"/>", izq, der)
-                    } else {
-                        String::new()
-                    };
-                // (v0.42, punto 10) pPr por el constructor PPr:
-                // keepNext < pageBreakBefore < shd < spacing < ind <
-                // jc. En v0.41 salía pageBreakBefore, jc, shd, ind,
-                // keepNext, spacing.
-                let ppr_imagen = |spacing: String| {
-                    PPr::new()
-                        .con_si(*keep_next, "w:keepNext", "<w:keepNext/>")
-                        .con_si(
-                            salto_pendiente,
-                            "w:pageBreakBefore",
-                            "<w:pageBreakBefore/>",
-                        )
-                        .con("w:shd", shd_xml.clone())
-                        .con("w:spacing", spacing)
-                        .con("w:ind", ind_xml.clone())
-                        .con("w:jc", jc)
-                        .a_xml()
-                };
-                let mut ppr = String::new();
-                if ctx.paso_cuerpo > 0.0 {
-                    let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
-                    // (v0.55, R2b) La imagen no lleva después plano:
-                    // el hueco a lo que sigue lo lleva el antes medido
-                    // del párrafo siguiente (ver
-                    // `espaciado_alrededor_imagenes`); la mediana del
-                    // documento se pagaba encima (152 imágenes del
-                    // Chromium × 5,0 pt).
-                    let despues = 0;
-                    ppr = ppr_imagen(format!(
-                        "<w:spacing{} w:after=\"{}\" w:line=\"{}\" w:lineRule=\"auto\"/>",
-                        antes_xml, despues, linea
-                    ));
-                } else if salto_pendiente
-                    || !jc.is_empty()
-                    || !antes_xml.is_empty()
-                    || !shd_xml.is_empty()
-                    || !ind_xml.is_empty()
-                    || *keep_next
-                {
-                    ppr = ppr_imagen(if antes_xml.is_empty() {
-                        String::new()
-                    } else {
-                        format!("<w:spacing{}/>", antes_xml)
-                    });
-                }
-                salto_pendiente = false;
-                s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
-                s.push_str(&xml_dibujo_en_linea(
-                    &rid,
-                    a,
-                    h,
-                    id_dibujo,
-                    descripcion.as_deref(),
-                ));
-                id_dibujo += 1;
-                s.push_str("</w:r></w:p>");
+            Bloque::Imagen { .. } => {
+                xml_bloque_imagen(&mut estado, doc, ctx, bloque);
             }
-            Bloque::ImagenAnclada {
-                medio,
-                x_pt,
-                y_pt,
-                ancho_pt,
-                alto_pt,
-                descripcion,
-                detras,
-                ancla_parrafo,
-                keep_next,
-            } => {
-                // Foto anclada en su posición medida (v0.40): el
-                // párrafo es solo el portador del anclaje, sin
-                // espaciado y con letra mínima, para no empujar el
-                // flujo (como Dibujo y Forma anclados). La posición
-                // y el tamaño NO se topan al ancho útil: son los del
-                // PDF. keepNext la une a su pie. `detras` (v0.42,
-                // punto 9): el fondo de una sola página va detrás
-                // del texto (behindDoc=1).
-                let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
-                // (v0.42, punto 10) pPr por el constructor PPr:
-                // keepNext < pageBreakBefore < spacing < rPr. En v0.41
-                // salía pageBreakBefore antes de keepNext.
-                let ppr = PPr::new()
-                    .con_si(*keep_next, "w:keepNext", "<w:keepNext/>")
-                    .con_si(
-                        salto_pendiente,
-                        "w:pageBreakBefore",
-                        "<w:pageBreakBefore/>",
-                    )
-                    .con(
-                        "w:spacing",
-                        "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
-                    )
-                    .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
-                    .a_xml();
-                salto_pendiente = false;
-                s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
-                s.push_str(&xml_imagen_anclada(
-                    &rid,
-                    *x_pt,
-                    *y_pt,
-                    *ancho_pt,
-                    *alto_pt,
-                    id_dibujo,
-                    descripcion.as_deref(),
-                    *detras,
-                    *ancla_parrafo,
-                ));
-                id_dibujo += 1;
-                s.push_str("</w:r></w:p>");
+            Bloque::ImagenAnclada { .. } => {
+                xml_bloque_imagen_anclada(&mut estado, doc, ctx, bloque);
             }
-            Bloque::FilaImagenes {
-                imagenes,
-                alineacion,
-                espacio_antes_pt,
-            } => {
-                // Varias imágenes de una misma banda, lado a lado en
-                // un solo párrafo (como caracteres en una línea): cada
-                // una con su tamaño del PDF, topado al ancho útil.
-                let jc = xml_jc_imagen(*alineacion);
-                // Espacio antes medido (v0.19): igual que en Imagen.
-                let antes_xml = if *espacio_antes_pt > 0.0 {
-                    format!(
-                        " w:before=\"{}\"",
-                        (*espacio_antes_pt * 20.0).round() as i32
-                    )
-                } else {
-                    String::new()
-                };
-                let mut ppr = String::new();
-                // (v0.42, punto 10) pPr por el constructor PPr:
-                // pageBreakBefore < spacing < jc. En v0.41 salía
-                // pageBreakBefore, jc, spacing.
-                if ctx.paso_cuerpo > 0.0 {
-                    let linea = ((ctx.paso_cuerpo / 1.2) * 240.0).round() as i32;
-                    // (v0.55, R2b) La fila de imágenes no lleva
-                    // después plano: el hueco a lo que sigue lo lleva
-                    // el antes medido del párrafo siguiente (ver
-                    // `espaciado_alrededor_imagenes`).
-                    let despues = 0;
-                    ppr = PPr::new()
-                        .con_si(
-                            salto_pendiente,
-                            "w:pageBreakBefore",
-                            "<w:pageBreakBefore/>",
-                        )
-                        .con(
-                            "w:spacing",
-                            format!(
-                                "<w:spacing{} w:after=\"{}\" w:line=\"{}\" w:lineRule=\"auto\"/>",
-                                antes_xml, despues, linea
-                            ),
-                        )
-                        .con("w:jc", jc)
-                        .a_xml();
-                } else if salto_pendiente || !jc.is_empty() || !antes_xml.is_empty() {
-                    ppr = PPr::new()
-                        .con_si(
-                            salto_pendiente,
-                            "w:pageBreakBefore",
-                            "<w:pageBreakBefore/>",
-                        )
-                        .con(
-                            "w:spacing",
-                            if antes_xml.is_empty() {
-                                String::new()
-                            } else {
-                                format!("<w:spacing{}/>", antes_xml)
-                            },
-                        )
-                        .con("w:jc", jc)
-                        .a_xml();
-                }
-                salto_pendiente = false;
-                s.push_str(&format!(
-                    "<w:p>{}{}",
-                    ppr,
-                    tomar_marcadores(&mut marcadores_pendientes)
-                ));
-                for el in imagenes {
-                    // Hueco medido antes de este elemento (v0.27): se
-                    // emite como una corrida de espacio con ancho
-                    // medido. Sin ella, los dibujos en línea salen
-                    // pegados y en Word se cierra el hueco que el PDF
-                    // sí tenía (la portada del Cosmos: 20 pt entre el
-                    // panel gris y la foto). Un espacio en Calibri
-                    // 10pt (la fuente por defecto del documento) mide
-                    // ~1,36pt; el resto va en w:spacing (vigésimas de
-                    // punto), que Word aplica tras cada carácter. Si
-                    // el elemento se recorta al ancho útil, el hueco
-                    // se escala con el mismo factor.
-                    let hueco_ef = {
-                        let hueco = el.hueco_antes_pt();
-                        let ancho_orig = el.ancho_pt();
-                        if ancho_orig > ctx.ancho_util_max_pt && ancho_orig > 0.0 {
-                            hueco * ctx.ancho_util_max_pt / ancho_orig
-                        } else {
-                            hueco
-                        }
-                    };
-                    if hueco_ef >= 2.0 {
-                        let extra = ((hueco_ef - 1.36) * 20.0).round() as i32;
-                        let extra = extra.max(0);
-                        s.push_str(&format!(
-                            "<w:r><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:cs=\"Calibri\"/><w:spacing w:val=\"{}\"/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr><w:t xml:space=\"preserve\"> </w:t></w:r>",
-                            extra
-                        ));
-                    }
-                    match el {
-                        ElementoFila::Imagen {
-                            medio,
-                            ancho_pt,
-                            alto_pt,
-                            descripcion,
-                            ..
-                        } => {
-                            let rid =
-                                ctx.rel_medios.get(medio).cloned().unwrap_or_default();
-                            let (mut a, mut h) = (*ancho_pt, *alto_pt);
-                            if a > ctx.ancho_util_max_pt {
-                                h = h * ctx.ancho_util_max_pt / a;
-                                a = ctx.ancho_util_max_pt;
-                            }
-                            s.push_str("<w:r>");
-                            s.push_str(&xml_dibujo_en_linea(
-                                &rid,
-                                a,
-                                h,
-                                id_dibujo,
-                                descripcion.as_deref(),
-                            ));
-                            id_dibujo += 1;
-                            s.push_str("</w:r>");
-                        }
-                        ElementoFila::Forma {
-                            forma,
-                            ancho_pt,
-                            alto_pt,
-                            grosor_pt,
-                            color_trazo,
-                            color_relleno,
-                            con_trazo,
-                            polilineas,
-                            punteado,
-                            ..
-                        } => {
-                            // Forma en línea dentro de la fila (v0.22):
-                            // mismo tope de ancho que las imágenes.
-                            // (v0.60, R12) Una forma con texto dentro no
-                            // se fusiona en la fila: ElementoFila no
-                            // lleva texto y se perdería (ver
-                            // fusionar_forma_en_banda).
-                            let (mut a, mut h) = (*ancho_pt, *alto_pt);
-                            if a > ctx.ancho_util_max_pt {
-                                h = h * ctx.ancho_util_max_pt / a;
-                                a = ctx.ancho_util_max_pt;
-                            }
-                            s.push_str("<w:r>");
-                            s.push_str(&xml_forma_en_linea(
-                                *forma,
-                                a,
-                                h,
-                                *ancho_pt,
-                                *alto_pt,
-                                *grosor_pt,
-                                *color_trazo,
-                                *color_relleno,
-                                *con_trazo,
-                                polilineas,
-                                id_dibujo,
-                                "",
-                                false,
-                                *punteado,
-                            ));
-                            id_dibujo += 1;
-                            s.push_str("</w:r>");
-                        }
-                    }
-                }
-                s.push_str("</w:p>");
+            Bloque::FilaImagenes { .. } => {
+                xml_bloque_fila_imagenes(&mut estado, doc, ctx, bloque);
             }
-            Bloque::Dibujo {
-                medio,
-                x_pt,
-                y_pt,
-                ancho_pt,
-                alto_pt,
-                anclado,
-                ancla_parrafo,
-                espacio_antes_pt,
-            } => {
-                let rid = ctx.rel_medios.get(medio).cloned().unwrap_or_default();
-                if *anclado {
-                    // Anclado en su posición absoluta de la página
-                    // (diapositiva): el párrafo es solo el portador del
-                    // anclaje, sin espaciado y con letra mínima, para
-                    // no empujar el flujo (en una diapositiva cada
-                    // punto cuenta: la imagen de la diapo 10 ya se
-                    // derrama por poco). La posición NO se topa al
-                    // ancho útil: es la del PDF.
-                    // (v0.43, punto 10) Portador por el constructor.
-                    let ppr = PPr::new()
-                        .con_si(
-                            salto_pendiente,
-                            "w:pageBreakBefore",
-                            "<w:pageBreakBefore/>",
-                        )
-                        .con(
-                            "w:spacing",
-                            "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
-                        )
-                        .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
-                        .a_xml();
-                    salto_pendiente = false;
-                    s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
-                    s.push_str(&xml_dibujo_anclado_cuerpo(
-                        &rid, *x_pt, *y_pt, *ancho_pt, *alto_pt, id_dibujo, *ancla_parrafo,
-                    ));
-                    id_dibujo += 1;
-                    s.push_str("</w:r></w:p>");
-                } else {
-                    // En línea, como una imagen normal (mismo tope de
-                    // ancho y mismo espaciado que Bloque::Imagen).
-                    let (mut a, mut h) = (*ancho_pt, *alto_pt);
-                    let max_ancho = ctx.ancho_util_max_pt;
-                    if a > max_ancho {
-                        h = h * max_ancho / a;
-                        a = max_ancho;
-                    }
-                    // (v0.59, R7) Sangría izquierda medida: reproduce
-                    // la x del PDF dentro del área de texto.
-                    let sangria =
-                        sangria_en_linea(*x_pt, a, doc.margenes.3, ctx.ancho_util_max_pt);
-                    let ppr = ppr_bloque_en_linea(
-                        ctx,
-                        salto_pendiente,
-                        *espacio_antes_pt,
-                        sangria,
-                        h,
-                    );
-                    salto_pendiente = false;
-                    s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
-                    s.push_str(&xml_dibujo_en_linea(&rid, a, h, id_dibujo, None));
-                    id_dibujo += 1;
-                    s.push_str("</w:r></w:p>");
-                }
+            Bloque::Dibujo { .. } => {
+                xml_bloque_dibujo(&mut estado, doc, ctx, bloque);
             }
-            Bloque::Forma {
-                forma,
-                x_pt,
-                y_pt,
-                ancho_pt,
-                alto_pt,
-                grosor_pt,
-                color_trazo,
-                color_relleno,
-                con_trazo,
-                anclado,
-                detras,
-                ancla_parrafo,
-                polilineas,
-                espacio_antes_pt,
-                texto_dentro,
-                de_racimo,
-                punteado,
-                ..
-            } => {
-                // (v0.60, R12) Texto dentro de la forma, ya
-                // renderizado (vacío si la forma no contiene texto).
-                let contenido = xml_texto_dentro(texto_dentro, ctx);
-                if *anclado {
-                    // Anclada en su posición absoluta de la página
-                    // (diapositiva, o banda de página detrás del
-                    // texto): el párrafo es solo el portador del
-                    // anclaje, sin espaciado (como Dibujo).
-                    // (v0.43, punto 10) Portador por el constructor.
-                    let ppr = PPr::new()
-                        .con_si(
-                            salto_pendiente,
-                            "w:pageBreakBefore",
-                            "<w:pageBreakBefore/>",
-                        )
-                        .con(
-                            "w:spacing",
-                            "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
-                        )
-                        .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
-                        .a_xml();
-                    salto_pendiente = false;
-                    s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
-                    s.push_str(&xml_forma_anclada(
-                        *forma,
-                        *x_pt,
-                        *y_pt,
-                        *ancho_pt,
-                        *alto_pt,
-                        *grosor_pt,
-                        *color_trazo,
-                        *color_relleno,
-                        *con_trazo,
-                        *detras,
-                        *ancla_parrafo,
-                        polilineas,
-                        id_dibujo,
-                        &contenido,
-                        *de_racimo,
-                        *punteado,
-                    ));
-                    id_dibujo += 1;
-                    s.push_str("</w:r></w:p>");
-                } else {
-                    // En línea, como una imagen normal (mismo tope de
-                    // ancho y mismo espaciado que Bloque::Imagen).
-                    let (mut a, mut h) = (*ancho_pt, *alto_pt);
-                    let max_ancho = ctx.ancho_util_max_pt;
-                    if a > max_ancho {
-                        h = h * max_ancho / a;
-                        a = max_ancho;
-                    }
-                    // (v0.59, R7) Sangría izquierda medida: reproduce
-                    // la x del PDF dentro del área de texto.
-                    let sangria =
-                        sangria_en_linea(*x_pt, a, doc.margenes.3, ctx.ancho_util_max_pt);
-                    let ppr = ppr_bloque_en_linea(
-                        ctx,
-                        salto_pendiente,
-                        *espacio_antes_pt,
-                        sangria,
-                        h,
-                    );
-                    salto_pendiente = false;
-                    s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
-                    s.push_str(&xml_forma_en_linea(
-                        *forma,
-                        a,
-                        h,
-                        *ancho_pt,
-                        *alto_pt,
-                        *grosor_pt,
-                        *color_trazo,
-                        *color_relleno,
-                        *con_trazo,
-                        polilineas,
-                        id_dibujo,
-                        &contenido,
-                        *de_racimo,
-                        *punteado,
-                    ));
-                    id_dibujo += 1;
-                    s.push_str("</w:r></w:p>");
-                }
+            Bloque::Forma { .. } => {
+                xml_bloque_forma(&mut estado, doc, ctx, bloque);
             }
-            Bloque::CuadroTexto {
-                x_pt,
-                y_pt,
-                ancho_pt,
-                alto_pt,
-                parrafos,
-                borde,
-                relleno,
-                ancla_parrafo,
-                rotacion_grados,
-                anclado,
-                espacio_antes_pt,
-                ..
-            } => {
-                if *anclado {
-                    // Cuadro de texto anclado (v0.11): el párrafo es solo
-                    // el portador del anclaje, sin espaciado (como
-                    // Dibujo/Forma). Con ancla_parrafo (v0.53) el ancla es
-                    // relativa al portador (el cuadro viaja con su texto);
-                    // sin ella, absoluta de página (lo de siempre).
-                    // (v0.43, punto 10) Portador por el constructor.
-                    let ppr = PPr::new()
-                        .con_si(
-                            salto_pendiente,
-                            "w:pageBreakBefore",
-                            "<w:pageBreakBefore/>",
-                        )
-                        .con(
-                            "w:spacing",
-                            "<w:spacing w:after=\"0\" w:before=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>",
-                        )
-                        .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
-                        .a_xml();
-                    salto_pendiente = false;
-                    s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
-                    s.push_str(&xml_cuadro_texto_anclado(
-                        parrafos,
-                        *x_pt,
-                        *y_pt,
-                        *ancho_pt,
-                        *alto_pt,
-                        *borde,
-                        *relleno,
-                        *ancla_parrafo,
-                        *rotacion_grados,
-                        id_dibujo,
-                        ctx,
-                    ));
-                    id_dibujo += 1;
-                    s.push_str("</w:r></w:p>");
-                } else {
-                    // En línea (v0.59, R7): párrafo propio con la
-                    // sangría izquierda medida y el antes medido,
-                    // como una forma en línea.
-                    let (mut a, mut h) = (*ancho_pt, *alto_pt);
-                    let max_ancho = ctx.ancho_util_max_pt;
-                    if a > max_ancho {
-                        h = h * max_ancho / a;
-                        a = max_ancho;
-                    }
-                    let sangria =
-                        sangria_en_linea(*x_pt, a, doc.margenes.3, ctx.ancho_util_max_pt);
-                    let ppr = ppr_bloque_en_linea(
-                        ctx,
-                        salto_pendiente,
-                        *espacio_antes_pt,
-                        sangria,
-                        h,
-                    );
-                    salto_pendiente = false;
-                    s.push_str(&format!("<w:p>{}{}<w:r>", ppr, tomar_marcadores(&mut marcadores_pendientes)));
-                    s.push_str(&xml_cuadro_texto_en_linea(
-                        parrafos,
-                        a,
-                        h,
-                        *borde,
-                        *relleno,
-                        id_dibujo,
-                        ctx,
-                    ));
-                    id_dibujo += 1;
-                    s.push_str("</w:r></w:p>");
-                }
+            Bloque::CuadroTexto { .. } => {
+                xml_bloque_cuadro_texto(&mut estado, doc, ctx, bloque);
             }
             Bloque::Marcador { nombre } => {
                 // Marcador interno (v0.15, Paquete C): no emite nada
@@ -6217,7 +6791,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 // siguiente lo adosa a su párrafo.
                 let id = ctx.id_marcador.get();
                 ctx.id_marcador.set(id + 1);
-                marcadores_pendientes.push((id, nombre.clone()));
+                estado.marcadores_pendientes.push((id, nombre.clone()));
             }
             Bloque::SaltoPagina => {
                 // Salto de página explícito (fin de página del PDF):
@@ -6253,9 +6827,9 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                     )
                 );
                 if siguiente_es_parrafo {
-                    salto_pendiente = true;
+                    estado.salto_pendiente = true;
                 } else {
-                    s.push_str(&format!("<w:p>{}{}<w:r><w:br w:type=\"page\"/></w:r></w:p>", ppr_minimo(), tomar_marcadores(&mut marcadores_pendientes)));
+                    estado.s.push_str(&format!("<w:p>{}{}<w:r><w:br w:type=\"page\"/></w:r></w:p>", ppr_minimo(), tomar_marcadores(&mut estado.marcadores_pendientes)));
                 }
             }
             Bloque::Espaciador { alto_pt } => {
@@ -6268,7 +6842,7 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                 // (v0.43, punto 10) pPr por el constructor.
                 let ppr = PPr::new()
                     .con_si(
-                        salto_pendiente,
+                        estado.salto_pendiente,
                         "w:pageBreakBefore",
                         "<w:pageBreakBefore/>",
                     )
@@ -6280,250 +6854,22 @@ fn xml_documento(doc: &DocumentoSalida, ctx: &Ctx) -> String {
                     )
                     .con("w:rPr", "<w:rPr><w:sz w:val=\"2\"/></w:rPr>")
                     .a_xml();
-                salto_pendiente = false;
-                s.push_str(&format!("<w:p>{ppr}{}<w:r><w:t xml:space=\"preserve\"> </w:t></w:r></w:p>", tomar_marcadores(&mut marcadores_pendientes)));
+                estado.salto_pendiente = false;
+                estado.s.push_str(&format!("<w:p>{ppr}{}<w:r><w:t xml:space=\"preserve\"> </w:t></w:r></w:p>", tomar_marcadores(&mut estado.marcadores_pendientes)));
             }
-            Bloque::CambioSeccion {
-                ancho_pt,
-                alto_pt,
-                margenes,
-            } => {
-                // (v0.42, punto 2) La sección que termina aquí tenía
-                // este tamaño (formato u orientación distintos a los
-                // de la página siguiente, o fondos distintos): su
-                // sectPr (salto nextPage) se adosa al último párrafo
-                // real de la sección con cerrar_con_sectpr, en vez
-                // de emitirse en un párrafo vacío propio. El párrafo
-                // vacío tiene altura no nula: cuando la página
-                // anterior ya está llena (una portadilla que llena
-                // su página), ese párrafo se derrama a una página
-                // nueva y el salto nextPage abre otra más, así que
-                // Word muestra una página en blanco entre la
-                // portada y el texto (el Cosmos: p. 4 en blanco en
-                // el teléfono del usuario). Adosado al párrafo
-                // anterior, el sectPr no añade altura y nada puede
-                // derramarse: la regla es geométrica (depende de lo
-                // llena que esté la página, no del capítulo) y vale
-                // para todo cambio de sección. Es el mismo patrón
-                // que el cierre de columnas (v0.35/v0.36) y el
-                // comparador ya cuenta el párrafo real que cierra
-                // una sección con su sectPr; si el bloque anterior
-                // no es un párrafo normal (tabla, otro sectPr),
-                // cerrar_con_sectpr emite un párrafo mínimo de 1 pt.
-                // Un salto pendiente aquí se descarta ANTES de
-                // adosar: el cambio de sección ya fuerza página
-                // nueva, y un pageBreakBefore en el párrafo mínimo
-                // (o pendiente para el párrafo siguiente) sumaría
-                // otra página en blanco.
-                salto_pendiente = false;
-                let mut sect = String::from("<w:sectPr>");
-                if let Some(r) = ctx.rel_headers.get(seccion) {
-                    sect.push_str(&format!(
-                        r#"<w:headerReference w:type="default" r:id="{}"/>"#,
-                        r
-                    ));
-                }
-                sect.push_str(&ref_header_primera(ctx, primera_sectpr));
-                sect.push_str(&xml_footer_refs(ctx));
-                sect.push_str(&ref_footer_primera(ctx, primera_sectpr));
-                sect.push_str("<w:type w:val=\"nextPage\"/>");
-                sect.push_str(&xml_pg_sz(*ancho_pt, *alto_pt));
-                // (v0.33) Una sección de paneles impuestos lleva sus
-                // márgenes mínimos; si no, los globales del documento
-                // con el tope por el membrete de esta sección
-                // (v0.45, WC).
-                sect.push_str(&xml_pg_mar(
-                    margenes.unwrap_or_else(|| margenes_seccion(doc, seccion)),
-                    ctx.hay_fondo && !ctx.hay_encabezado_texto,
-                    (ctx.distancia_header_pt, ctx.distancia_footer_pt),
-                ));
-                // (v0.42) El pgNumType de esta sección es, en general,
-                // el del folio medido o el desfase modal. Pero el
-                // PRIMER reinicio visible se ancla en el desfase del
-                // PRIMER folio: LibreOffice ignora el pgNumType de las
-                // secciones continuas, así que solo los reinicios
-                // nextPage se ven, y el primero debe cubrir las
-                // páginas iniciales, donde el desfase aún no ha
-                // llegado a su valor modal (el PDF omite páginas de
-                // portada entre los primeros folios). Sin folios
-                // medidos, sin reinicio previo o si la sección ya
-                // empieza tras el primer folio, vale el general.
-                let mut pg_num_type = xml_pg_num_type(
-                    &doc.etiquetas_pagina,
-                    pagina_inicio_seccion,
-                    &doc.folios_medidos,
-                    doc.desfase_folio,
-                );
-                if pg_num_type.is_empty() && !reinicio_visible_hecho {
-                    if let Some(inicio) =
-                        inicio_primer_reinicio(pagina_inicio_seccion, &doc.folios_medidos)
-                    {
-                        pg_num_type = format!(
-                            "<w:pgNumType w:fmt=\"decimal\" w:start=\"{}\"/>",
-                            inicio
-                        );
-                    }
-                }
-                if !pg_num_type.is_empty() {
-                    reinicio_visible_hecho = true;
-                }
-                sect.push_str(&pg_num_type);
-                sect.push_str(title_pg_primera(ctx, primera_sectpr));
-                sect.push_str("</w:sectPr>");
-                // (v0.56) Este era el primer sectPr del documento (o
-                // no): los siguientes ya no llevan titlePg.
-                primera_sectpr = false;
-                cerrar_con_sectpr(&mut s, span_anterior, &sect, &mut salto_pendiente);
-                seccion += 1;
-                // (v0.42) La sección que empieza aquí arranca en la
-                // página registrada en secciones_pagina; el cierre
-                // también se consume en cierres_pagina para no
-                // desincronizar el índice.
-                pagina_inicio_seccion = doc
-                    .secciones_pagina
-                    .get(seccion)
-                    .copied()
-                    .unwrap_or(pagina_inicio_seccion);
-                idx_cierre += 1;
-                // (v0.36) La sección que empieza aquí está vacía:
-                // un CambioColumnas inmediato no debe cerrarla.
-                ultimo_cierre = s.len();
-                cierre_columnas_final = false;
+            Bloque::CambioSeccion { .. } => {
+                xml_bloque_cambio_seccion(&mut estado, doc, ctx, bloque);
             }
-            Bloque::CambioColumnas {
-                num,
-                espacio_pt,
-                ancho_pt,
-                alto_pt,
-                minimo,
-            } => {
-                // (v0.36) Este bloque cierra la región anterior con
-                // las columnas que ESA región tenía (las recordadas
-                // en cols_actual/...) y las del bloque valen para la
-                // región siguiente. Con minimo=true (cierre de página
-                // de capítulo) el bloque cierra la página con sus
-                // propias columnas. Si la región está vacía (nada
-                // escrito desde el último cierre) no se cierra nada:
-                // solo se actualizan las columnas recordadas.
-                let (cierre_num, cierre_espacio, cierre_ancho, cierre_alto) =
-                    if *minimo {
-                        (*num, *espacio_pt, *ancho_pt, *alto_pt)
-                    } else {
-                        (cols_actual, espacio_actual, tam_actual.0, tam_actual.1)
-                    };
-                if s.len() > ultimo_cierre {
-                    // (v0.42) El pgNumType de esta sección (etiquetas
-                    // o folios medidos) se calcula con la página
-                    // donde empezó la sección actual: sect_columnas
-                    // solo lo incrusta.
-                    let pg_num_type = xml_pg_num_type(
-                        &doc.etiquetas_pagina,
-                        pagina_inicio_seccion,
-                        &doc.folios_medidos,
-                        doc.desfase_folio,
-                    );
-                    let sect = sect_columnas(
-                        ctx,
-                        seccion,
-                        margenes_seccion(doc, seccion),
-                        cierre_num,
-                        cierre_espacio,
-                        cierre_ancho,
-                        cierre_alto,
-                        &pg_num_type,
-                        primera_sectpr,
-                    );
-                    // (v0.56) Este era el primer sectPr del documento
-                    // (o no): los siguientes ya no llevan titlePg.
-                    primera_sectpr = false;
-                    cerrar_con_sectpr(&mut s, span_anterior, &sect, &mut salto_pendiente);
-                    // La sección siguiente empieza en la página de
-                    // este cierre (o en la siguiente si la región
-                    // cerró al pie de página). Solo cuando se emitió
-                    // el sectPr: una región vacía no cierra sección
-                    // y la actual conserva su página de inicio.
-                    if let Some(p) = doc.cierres_pagina.get(idx_cierre).copied() {
-                        pagina_inicio_seccion = p;
-                    }
-                }
-                // El índice de cierres avanza por cada bloque de
-                // cierre visto, se emita o no el sectPr.
-                idx_cierre += 1;
-                cols_actual = *num;
-                espacio_actual = *espacio_pt;
-                tam_actual = (*ancho_pt, *alto_pt);
-                ultimo_cierre = s.len();
-                cierre_columnas_final = true;
+            Bloque::CambioColumnas { .. } => {
+                xml_bloque_cambio_columnas(&mut estado, doc, ctx, bloque);
             }
         }
-        span_anterior = Some((inicio_bloque, s.len()));
-        indice_bloque += 1;
+        estado.span_anterior = Some((inicio_bloque, estado.s.len()));
+        estado.indice_bloque += 1;
     }
-    // Marcadores que quedaron pendientes (la página destino no tenía
-    // bloques de contenido): párrafo mínimo propio al final, para que
-    // el marcador exista y los enlaces no queden rotos.
-    if !marcadores_pendientes.is_empty() {
-        s.push_str(&format!("<w:p>{}{}</w:p>", ppr_minimo(), tomar_marcadores(&mut marcadores_pendientes)));
-    }
-    // Última sección: el tamaño de la última página del PDF (formato y
-    // orientación del original), márgenes de 1 pulgada.
-    let (ancho_fin, alto_fin) = doc.tamano_ultima_seccion;
-    let (ancho_fin, alto_fin) = if ancho_fin > 0.0 && alto_fin > 0.0 {
-        (ancho_fin, alto_fin)
-    } else {
-        (612.0, 792.0)
-    };
-    // (v0.78, R94) Se captura antes de escribir el sectPr final:
-    // después s ya creció y la comparación no valdría.
-    let final_continua = cierre_columnas_final && s.len() == ultimo_cierre;
-    s.push_str("<w:sectPr>");
-    if let Some(r) = ctx.rel_headers.get(seccion) {
-        s.push_str(&format!(
-            r#"<w:headerReference w:type="default" r:id="{}"/>"#,
-            r
-        ));
-    }
-    s.push_str(&ref_header_primera(ctx, primera_sectpr));
-    s.push_str(&xml_footer_refs(ctx));
-    s.push_str(&ref_footer_primera(ctx, primera_sectpr));
-    // (v0.78, R94) Ver cierre_columnas_final: sin contenido tras el
-    // cierre de columnas, la sección final es continua para que las
-    // columnas se equilibren en la última página.
-    if final_continua {
-        s.push_str("<w:type w:val=\"continuous\"/>");
-    }
-    s.push_str(&xml_pg_sz(ancho_fin, alto_fin));
-    // (v0.33) Si la última sección es de paneles impuestos, sus
-    // márgenes mínimos; si no, los globales del documento con el
-    // tope por el membrete de esta sección (v0.45, WC).
-    s.push_str(&xml_pg_mar(
-        doc.margenes_ultima_seccion
-            .unwrap_or_else(|| margenes_seccion(doc, seccion)),
-        ctx.hay_fondo && !ctx.hay_encabezado_texto,
-        (ctx.distancia_header_pt, ctx.distancia_footer_pt),
-    ));
-    s.push_str(&xml_pg_num_type(
-        &doc.etiquetas_pagina,
-        pagina_inicio_seccion,
-        &doc.folios_medidos,
-        doc.desfase_folio,
-    ));
-    // (v0.36) La última región se gobierna desde este sectPr: si
-    // quedó a 2 columnas, van aquí (antes no llevaba cols y la
-    // última región salía siempre a 1 columna). En CT_SectPr, cols
-    // va DESPUÉS de pgNumType (v0.43, punto 10); en v0.42 iba antes
-    // de pgMar y de pgNumType.
-    if cols_actual > 1 {
-        s.push_str(&format!(
-            "<w:cols w:num=\"{}\" w:space=\"{}\"/>",
-            cols_actual,
-            (espacio_actual * 20.0).round() as i32
-        ));
-    }
-    s.push_str(title_pg_primera(ctx, primera_sectpr));
-    s.push_str("</w:sectPr>");
-    s.push_str("</w:body></w:document>");
-    s
+    // (v0.97, R152) Marcadores pendientes y sectPr final.
+    xml_cierre_documento(&mut estado, doc, ctx);
+    estado.s
 }
 
 /// Inicio de numeración de una sección por folios medidos (v0.42):
@@ -7075,6 +7421,33 @@ mod pruebas {
     }
 
     #[test]
+    fn r145_redondeado_normal_conserva_su_radio() {
+        // (v0.94, R145) Redondeado normal 240×80 radio 12 clasificado
+        // Rectangulo: sale roundRect con adj = 12/80 = 15000, no
+        // rect. El de esquinas vivas (4 puntos) sigue rect.
+        use super::xml_forma_grafico;
+        use crate::pdf_entrada::FormaNativa;
+        let pts = contorno_pastilla(240.0, 80.0, 12.0);
+        let xml = xml_forma_grafico(
+            FormaNativa::Rectangulo, 240.0, 80.0, 240.0, 80.0, 1.5,
+            (0, 0, 153), Some((217, 230, 255)), true, &[pts], 31,
+            "<w:p><w:r><w:t>Panel</w:t></w:r></w:p>", false, None,
+        );
+        assert!(xml.contains("<a:prstGeom prst=\"roundRect\">"), "{xml}");
+        assert!(xml.contains("name=\"adj\" fmla=\"val 15000\""), "{xml}");
+        assert!(!xml.contains("wrap=\"none\""), "{xml}");
+        let viva = vec![vec![
+            (0.0, 0.0), (240.0, 0.0), (240.0, 80.0), (0.0, 80.0), (0.0, 0.0),
+        ]];
+        let xml = xml_forma_grafico(
+            FormaNativa::Rectangulo, 240.0, 80.0, 240.0, 80.0, 1.5,
+            (0, 0, 0), Some((255, 230, 204)), true, &viva, 32,
+            "", false, None,
+        );
+        assert!(xml.contains("<a:prstGeom prst=\"rect\">"), "{xml}");
+    }
+
+    #[test]
     fn preset_con_holgura_centra_sin_spautofit() {
         // (v0.84, R115) Elipse alta con una línea: sin spAutoFit
         // (se encogía al texto) y anchor="ctr". Sin holgura, el
@@ -7254,6 +7627,7 @@ mod pruebas {
                     inicios,
                     sangria_texto_pt: -1.0,
                     colgante_pt: -1.0,
+                    vineta: None,
                 }),
                 espacio_antes_pt: 0.0,
                 espacio_despues_pt: -1.0,
@@ -7386,6 +7760,25 @@ mod pruebas {
     }
 
     #[test]
+    fn r139_parrafo_arabe_lleva_rtl_y_bidi() {
+        // (v0.90, R139) La corrida RTL pura lleva w:rtl y el
+        // párrafo mayoritariamente RTL lleva w:bidi; el latino no
+        // lleva ninguno.
+        use super::xml_texto_dentro;
+        let doc = DocumentoSalida::default();
+        let ctx = construir_ctx(&doc);
+        let arabe = parrafo_texto(vec![corrida("السلام عليكم", 12.0, None, "")]);
+        let xml = xml_texto_dentro(&[arabe], &ctx);
+        assert!(xml.contains("<w:rtl/>"), "{xml}");
+        assert!(xml.contains("<w:bidi/>"), "{xml}");
+        assert!(validar_xml("document.xml", xml.as_bytes()).is_ok(), "{xml}");
+        let latino = parrafo_texto(vec![corrida("Hola mundo", 12.0, None, "")]);
+        let xml = xml_texto_dentro(&[latino], &ctx);
+        assert!(!xml.contains("<w:rtl/>"), "{xml}");
+        assert!(!xml.contains("<w:bidi/>"), "{xml}");
+    }
+
+    #[test]
     fn celda_titulo_estrecha_se_ensancha_con_holgura() {
         // (v0.43, punto 5) La boleta de primaria: título en una celda
         // de 28.3 pt (rejilla [28.3, 205.8, 137.4]) que necesita ~57 pt
@@ -7491,11 +7884,11 @@ mod pruebas {
         // (v0.37) El nivel del número de capítulo lleva el rPr del
         // título; sin formato no lleva rPr (comportamiento anterior).
         let formato = (Some("98A7DA".to_string()), 57u32, "Frutiger".to_string());
-        let xml = xml_nivel_lista(0, true, Some(&formato));
+        let xml = xml_nivel_lista(0, true, Some(&formato), None);
         assert!(xml.contains(r#"<w:color w:val="98A7DA"/>"#), "{xml}");
         assert!(xml.contains(r#"<w:sz w:val="57"/>"#), "{xml}");
         assert!(xml.contains("Frutiger"), "{xml}");
-        let xml_sin = xml_nivel_lista(0, true, None);
+        let xml_sin = xml_nivel_lista(0, true, None, None);
         assert!(!xml_sin.contains("<w:rPr>"), "{xml_sin}");
     }
 
@@ -7505,15 +7898,15 @@ mod pruebas {
         // o ausente: Symbol no tiene ese carácter. Sin rPr la viñeta
         // hereda la fuente del párrafo de la lista.
         for ilvl in 0..3 {
-            let xml = xml_nivel_lista(ilvl, false, None);
+            let xml = xml_nivel_lista(ilvl, false, None, None);
             assert!(!xml.contains("Symbol"), "{xml}");
             assert!(!xml.contains("<w:rPr>"), "{xml}");
         }
-        let xml0 = xml_nivel_lista(0, false, None);
+        let xml0 = xml_nivel_lista(0, false, None, None);
         assert!(xml0.contains("lvlText w:val=\"•\""), "{xml0}");
         assert!(xml0.contains("numFmt w:val=\"bullet\""), "{xml0}");
         // La lista numerada no se toca.
-        let xml_num = xml_nivel_lista(0, true, None);
+        let xml_num = xml_nivel_lista(0, true, None, None);
         assert!(xml_num.contains("numFmt w:val=\"decimal\""), "{xml_num}");
     }
 
@@ -7911,6 +8304,7 @@ mod pruebas_portadores {
             ancla_parrafo: true,
             anclado: true,
             espacio_antes_pt: 0.0,
+            radio_pt: 0.0,
         }
     }
 
@@ -8280,6 +8674,7 @@ mod pruebas_portadores {
                 inicios: [None; 3],
                 sangria_texto_pt: -1.0,
                 colgante_pt: -1.0,
+                vineta: None,
             }),
             espacio_antes_pt: 6.0,
             espacio_despues_pt: 6.0,

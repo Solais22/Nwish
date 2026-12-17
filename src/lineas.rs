@@ -318,6 +318,16 @@ impl Linea {
                         && c.lang == frag.lang
                         && (c.espaciado_letra_pt - tracking[k]).abs() < 0.05
                         && c.nota_pie.is_none()
+                        // (v0.90, R139) No fusionar a través de un
+                        // cambio de dirección: la corrida RTL pura
+                        // lleva w:rtl al emitir y mezclada con
+                        // latino lo perdería.
+                        && !(direccion_fragmento(&c.texto) == DireccionTexto::Ltr
+                            && direccion_fragmento(&frag.texto)
+                                == DireccionTexto::Rtl)
+                        && !(direccion_fragmento(&c.texto) == DireccionTexto::Rtl
+                            && direccion_fragmento(&frag.texto)
+                                == DireccionTexto::Ltr)
                 });
                 // No duplica un espacio que ya trae el texto anterior.
                 let ya_hay_espacio = corridas
@@ -656,25 +666,464 @@ pub(crate) fn direccion_fragmento(texto: &str) -> DireccionTexto {
 /// orden visual). Una línea árabe de dos palabras ["عليكم" (x=100),
 /// "السلام" (x=50)] queda ["السلام", "عليكم"], su orden de lectura.
 /// Una racha de un solo fragmento no se toca.
-pub(crate) fn reordenar_rtl_linea(linea: &mut Linea) {
-    let n = linea.fragmentos.len();
+pub(crate) fn reordenar_rtl_fragmentos(fragmentos: &mut [Fragmento]) {
+    let n = fragmentos.len();
     let mut i = 0usize;
     while i < n {
-        if direccion_fragmento(&linea.fragmentos[i].texto) != DireccionTexto::Rtl {
+        if direccion_fragmento(&fragmentos[i].texto) != DireccionTexto::Rtl {
             i += 1;
             continue;
         }
         let mut j = i;
-        while j < n
-            && direccion_fragmento(&linea.fragmentos[j].texto) == DireccionTexto::Rtl
-        {
+        while j < n && direccion_fragmento(&fragmentos[j].texto) == DireccionTexto::Rtl {
             j += 1;
         }
         if j - i >= 2 {
-            linea.fragmentos[i..j].reverse();
+            fragmentos[i..j].reverse();
         }
         i = j;
     }
+}
+
+/// Límites x de cada carácter de un fragmento (n+1 valores: el
+/// arranque de cada carácter y el fin del último). Con glifos_x del
+/// intérprete son las posiciones reales dibujadas; sin ellas se
+/// estiman por anchos típicos (AFM de Helvetica para el latino)
+/// escalados al ancho medido del fragmento.
+fn limites_glifo(frag: &Fragmento) -> Vec<f32> {
+    let chars: Vec<char> = frag.texto.chars().collect();
+    if frag.glifos_x.len() == chars.len() && !chars.is_empty() {
+        let mut limites = frag.glifos_x.clone();
+        limites.push(frag.x + frag.ancho);
+        return limites;
+    }
+    let tabla = crate::anchos_base::anchos_base14("Helvetica");
+    let ancho_char = |c: char| -> f32 {
+        if (c as u32) < 256 {
+            if let Some(t) = tabla {
+                let w = t[c as usize];
+                if w > 0 {
+                    return w as f32;
+                }
+            }
+        }
+        match c {
+            ' ' => 278.0,
+            c if c.is_alphanumeric() => 556.0,
+            _ => 278.0,
+        }
+    };
+    let total: f32 = chars.iter().map(|c| ancho_char(*c)).sum();
+    let mut limites = Vec::with_capacity(chars.len() + 1);
+    let mut acum = 0.0f32;
+    for c in &chars {
+        limites.push(if total > 0.0 {
+            frag.x + frag.ancho * acum / total
+        } else {
+            frag.x
+        });
+        acum += ancho_char(*c);
+    }
+    limites.push(frag.x + frag.ancho);
+    limites
+}
+
+/// (v0.90, R138) Entrelaza por posición de glifo: qué pasa — un
+/// glifo de fuente de respaldo (el saltillo ʼ del didxazá, un «:»)
+/// va en su propio Tj en su x correcta, dentro del span de la
+/// línea principal que abarca todo el renglón; al ordenar los
+/// fragmentos por su x de arranque, el glifo caía al final de la
+/// línea («…na aʼ : ʼ»). Por qué: se ordenaba por arranque de
+/// fragmento, no por posición de glifo. Regla general: un
+/// fragmento corto contenido en el span de otro largo de la misma
+/// línea y base parte al largo por el límite de glifo más cercano
+/// a su x y queda entre las dos mitades, en su sitio. El hueco que
+/// el productor dejó para el glifo llega como espacio marcador en
+/// el texto principal (ajuste TJ): si tras el glifo queda hueco de
+/// palabra, el espacio se conserva detrás de él; si el glifo llena
+/// el hueco (dentro de palabra), el marcador se quita. Guardas: misma
+/// base y tamaño parecido, horizontal, sin nota al pie ni campo de
+/// formulario, contenedor no RTL (su orden lo manda el bidi) y
+/// contenido de como mucho 12 caracteres y la mitad de ancho.
+pub(crate) fn entrelazar_contenidos(fragmentos: &mut Vec<Fragmento>) {
+    let candidato = |f: &Fragmento| {
+        !f.texto.trim().is_empty()
+            && f.texto.chars().count() <= 12
+            && f.nota_pie.is_none()
+            && f.campo_formulario.is_none()
+            && !f.vertical
+            && f.angulo.abs() <= 1.0
+            && f.ancho > 0.0
+    };
+    let contenedor = |l: &Fragmento, c: &Fragmento| {
+        l.texto.chars().count() >= 6
+            && l.ancho > 2.0 * c.ancho
+            && l.nota_pie.is_none()
+            && l.campo_formulario.is_none()
+            && !l.vertical
+            && l.angulo.abs() <= 1.0
+            && (l.y - c.y).abs() <= 1.5
+            && (l.desplazamiento - c.desplazamiento).abs() <= 0.75
+            && (l.tamano - c.tamano).abs() <= (0.35 * l.tamano).max(2.0)
+            && direccion_fragmento(&l.texto) != DireccionTexto::Rtl
+            && c.x >= l.x - 0.5
+            && c.x + c.ancho <= l.x + l.ancho + 0.5
+            // El glifo de respaldo va en el hueco que el productor
+            // dejó para él, y ese hueco llega como espacio marcador
+            // en el texto principal (ajuste TJ o espacio en el Tj).
+            // Sin marcador, el fragmento corto se solapa con letras
+            // de la principal: es otra capa de texto (la captura de
+            // una figura, una celda vecina), no un glifo de la
+            // línea, y partirla regresaba el pesado (tablas 46->47).
+            && {
+                let limites = limites_glifo(l);
+                l.texto.chars().enumerate().any(|(p, ch)| {
+                    ch == ' '
+                        && c.x >= limites[p] - 0.5
+                        && c.x < limites[p + 1] - 0.25
+                        && c.x + c.ancho <= limites[p + 1] + 0.5 * l.tamano
+                        // Y el glifo cabe en el hueco: uno más ancho
+                        // que el marcador es otra capa sobre un
+                        // espacio de palabra real (el «-» de una
+                        // captura sobre «Model Result», pesado).
+                        && c.ancho <= limites[p + 1] - limites[p] + 1.0
+                })
+            }
+    };
+    // Cada glifo contenido se entrelaza una sola vez: tras partir,
+    // sigue dentro del span de la mitad derecha y no debe reabrirla.
+    let mut hechos: Vec<(u32, i64, String)> = Vec::new();
+    for _ in 0..fragmentos.len() * 4 + 16 {
+        let mut hallado: Option<(usize, usize)> = None;
+        for ci in 0..fragmentos.len() {
+            let c = &fragmentos[ci];
+            if !candidato(c)
+                || hechos.contains(&(c.orden, (c.x * 100.0) as i64, c.texto.clone()))
+            {
+                continue;
+            }
+            for li in 0..fragmentos.len() {
+                if li != ci && contenedor(&fragmentos[li], c) {
+                    hallado = Some((ci, li));
+                    break;
+                }
+            }
+            if hallado.is_some() {
+                break;
+            }
+        }
+        let Some((ci, li)) = hallado else { break };
+        let c = fragmentos[ci].clone();
+        hechos.push((c.orden, (c.x * 100.0) as i64, c.texto.clone()));
+        let l = fragmentos[li].clone();
+        if std::env::var_os("NWISH_DEBUG_ENTRELAZAR").is_some() {
+            eprintln!(
+                "[entrelazar] glifo {:?} x={:.1} ancho={:.1} tam={:.1} fuente={:?} en {:?} x={:.1} ancho={:.1} tam={:.1} fuente={:?}",
+                c.texto, c.x, c.ancho, c.tamano, c.fuente,
+                l.texto, l.x, l.ancho, l.tamano, l.fuente
+            );
+        }
+        let (izq, der) = partir_en_glifo(&l, &c);
+        let mut nuevos: Vec<Fragmento> = Vec::with_capacity(fragmentos.len() + 1);
+        for (k, f) in fragmentos.drain(..).enumerate() {
+            if k == ci {
+                continue;
+            } else if k == li {
+                if let Some(f) = izq.clone() {
+                    nuevos.push(f);
+                }
+                nuevos.push(c.clone());
+                if let Some(f) = der.clone() {
+                    nuevos.push(f);
+                }
+            } else {
+                nuevos.push(f);
+            }
+        }
+        *fragmentos = nuevos;
+    }
+}
+
+/// Parte el fragmento largo `l` por el sitio del glifo contenido
+/// `c`: devuelve (mitad izquierda, mitad derecha), cualquiera de
+/// las dos puede faltar si el glifo va al principio o al final.
+fn partir_en_glifo(l: &Fragmento, c: &Fragmento) -> (Option<Fragmento>, Option<Fragmento>) {
+    let chars: Vec<char> = l.texto.chars().collect();
+    let limites = limites_glifo(l);
+    let n = chars.len();
+    // Espacio marcador: el glifo arranca dentro del span de un
+    // espacio del texto principal (el hueco que dejó el productor).
+    let marcador = (0..n).find(|&p| {
+        chars[p] == ' ' && c.x >= limites[p] - 0.5 && c.x < limites[p + 1] - 0.25
+    });
+    let (i, j) = match marcador {
+        Some(p) => {
+            // Si tras el glifo queda hueco de palabra, el espacio
+            // marcador se conserva detrás; si lo llena, se quita.
+            let resto = limites[p + 1] - (c.x + c.ancho);
+            if resto >= 0.09 * l.tamano {
+                (p, p)
+            } else {
+                (p, p + 1)
+            }
+        }
+        None => {
+            let i = (0..=n)
+                .min_by(|&a, &b| {
+                    (limites[a] - c.x)
+                        .abs()
+                        .partial_cmp(&(limites[b] - c.x).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap_or(n);
+            (i, i)
+        }
+    };
+    let glifos = |desde: usize, hasta: usize| -> Vec<f32> {
+        if l.glifos_x.len() == n {
+            limites[desde..hasta].to_vec()
+        } else {
+            Vec::new()
+        }
+    };
+    let izq = if i == 0 || chars[..i].iter().all(|c| c.is_whitespace()) {
+        None
+    } else {
+        let mut f = l.clone();
+        f.texto = chars[..i].iter().collect();
+        f.ancho = (c.x - l.x).max(0.0);
+        f.glifos_x = glifos(0, i);
+        Some(f)
+    };
+    let der = if j >= n || chars[j..].iter().all(|c| c.is_whitespace()) {
+        None
+    } else {
+        let mut f = l.clone();
+        f.texto = chars[j..].iter().collect();
+        f.x = limites[j];
+        f.ancho = (l.x + l.ancho - limites[j]).max(0.0);
+        f.glifos_x = glifos(j, n);
+        Some(f)
+    };
+    (izq, der)
+}
+
+/// ¿Forma de presentación árabe (glifo ya moldeado por el
+/// productor, en orden visual)? Bloques FB50–FDFF y FE70–FEFF.
+fn es_presentacion(c: char) -> bool {
+    matches!(c as u32, 0xFB50..=0xFDFF | 0xFE70..=0xFEFF)
+}
+
+/// Letra base de una forma de presentación del bloque FE70–FEFF
+/// (la que usan los productores en orden visual): la forma
+/// aislada/final/inicial/medial vuelve a su letra, y la ligadura
+/// lam-alef a sus dos letras. Tabla por rangos de la
+/// descomposición Unicode del bloque; las marcas sueltas
+/// (FE70–FE7F) quedan como su marca combinante.
+fn base_presentacion(c: char) -> Option<&'static str> {
+    const TABLA: &[(u32, u32, &str)] = &[
+        (0xFE70, 0xFE71, "\u{064b}"),
+        (0xFE72, 0xFE72, "\u{064c}"),
+        (0xFE74, 0xFE74, "\u{064d}"),
+        (0xFE76, 0xFE77, "\u{064e}"),
+        (0xFE78, 0xFE79, "\u{064f}"),
+        (0xFE7A, 0xFE7B, "\u{0650}"),
+        (0xFE7C, 0xFE7D, "\u{0651}"),
+        (0xFE7E, 0xFE7F, "\u{0652}"),
+        (0xFE80, 0xFE80, "\u{0621}"),
+        (0xFE81, 0xFE82, "\u{0622}"),
+        (0xFE83, 0xFE84, "\u{0623}"),
+        (0xFE85, 0xFE86, "\u{0624}"),
+        (0xFE87, 0xFE88, "\u{0625}"),
+        (0xFE89, 0xFE8C, "\u{0626}"),
+        (0xFE8D, 0xFE8E, "\u{0627}"),
+        (0xFE8F, 0xFE92, "\u{0628}"),
+        (0xFE93, 0xFE94, "\u{0629}"),
+        (0xFE95, 0xFE98, "\u{062a}"),
+        (0xFE99, 0xFE9C, "\u{062b}"),
+        (0xFE9D, 0xFEA0, "\u{062c}"),
+        (0xFEA1, 0xFEA4, "\u{062d}"),
+        (0xFEA5, 0xFEA8, "\u{062e}"),
+        (0xFEA9, 0xFEAA, "\u{062f}"),
+        (0xFEAB, 0xFEAC, "\u{0630}"),
+        (0xFEAD, 0xFEAE, "\u{0631}"),
+        (0xFEAF, 0xFEB0, "\u{0632}"),
+        (0xFEB1, 0xFEB4, "\u{0633}"),
+        (0xFEB5, 0xFEB8, "\u{0634}"),
+        (0xFEB9, 0xFEBC, "\u{0635}"),
+        (0xFEBD, 0xFEC0, "\u{0636}"),
+        (0xFEC1, 0xFEC4, "\u{0637}"),
+        (0xFEC5, 0xFEC8, "\u{0638}"),
+        (0xFEC9, 0xFECC, "\u{0639}"),
+        (0xFECD, 0xFED0, "\u{063a}"),
+        (0xFED1, 0xFED4, "\u{0641}"),
+        (0xFED5, 0xFED8, "\u{0642}"),
+        (0xFED9, 0xFEDC, "\u{0643}"),
+        (0xFEDD, 0xFEE0, "\u{0644}"),
+        (0xFEE1, 0xFEE4, "\u{0645}"),
+        (0xFEE5, 0xFEE8, "\u{0646}"),
+        (0xFEE9, 0xFEEC, "\u{0647}"),
+        (0xFEED, 0xFEEE, "\u{0648}"),
+        (0xFEEF, 0xFEF0, "\u{0649}"),
+        (0xFEF1, 0xFEF4, "\u{064a}"),
+        (0xFEF5, 0xFEF6, "\u{0644}\u{0622}"),
+        (0xFEF7, 0xFEF8, "\u{0644}\u{0623}"),
+        (0xFEF9, 0xFEFA, "\u{0644}\u{0625}"),
+        (0xFEFB, 0xFEFC, "\u{0644}\u{0627}"),
+    ];
+    let n = c as u32;
+    TABLA
+        .iter()
+        .find(|(a, b, _)| n >= *a && n <= *b)
+        .map(|(_, _, base)| *base)
+}
+
+fn es_digito_bidi(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c as u32, 0x0660..=0x0669 | 0x06F0..=0x06F9)
+}
+
+fn es_marca_combinante(c: char) -> bool {
+    matches!(c as u32, 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2
+        | 0x05C4..=0x05C7 | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED)
+}
+
+/// Pasa un tramo en orden visual a orden lógico (v0.90, R139): se
+/// invierte la secuencia, pero los números y las palabras latinas
+/// conservan su orden interno (en visual ya van de izquierda a
+/// derecha: «لاير 123 رعسلا» es «السعر 123 ريال», no 321), las
+/// marcas combinantes quedan con su letra y las formas de
+/// presentación vuelven a su letra base.
+fn invertir_visual(texto: &str) -> String {
+    let mut fichas: Vec<String> = Vec::new();
+    let mut chars = texto.chars().peekable();
+    while let Some(c) = chars.next() {
+        if es_marca_combinante(c) {
+            match fichas.last_mut() {
+                Some(ult) => ult.push(c),
+                None => fichas.push(c.to_string()),
+            }
+        } else if es_digito_bidi(c) || es_ltr_fuerte(c) {
+            // Racha LTR (número o palabra latina): orden interno intacto.
+            let mut ficha = c.to_string();
+            while let Some(&s) = chars.peek() {
+                if es_digito_bidi(s) || es_ltr_fuerte(s) {
+                    ficha.push(s);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            fichas.push(ficha);
+        } else if let Some(base) = base_presentacion(c) {
+            fichas.push(base.to_string());
+        } else {
+            fichas.push(c.to_string());
+        }
+    }
+    fichas.reverse();
+    fichas.concat()
+}
+
+/// (v0.90, R139) Bidi intra-fragmento: qué pasa — el árabe de un
+/// solo Tj en orden visual salía al revés; el reordenamiento de
+/// v0.17 solo invertía rachas de fragmentos y una racha de uno no
+/// se tocaba, y no se emitía w:rtl. Por qué: el PDF dibuja en
+/// orden visual y Word espera orden lógico. Regla general: un
+/// fragmento RTL con frase (espacio entre palabras) o con formas
+/// de presentación viene en orden visual y pasa a lógico con
+/// `invertir_visual`; en un fragmento mixto se invierte solo el
+/// tramo RTL con frase o presentación, sin tocar el latino. Una
+/// palabra RTL suelta sin presentación no se toca: es
+/// indistinguible de la palabra lógica que el productor posiciona
+/// en RTL (el caso de dos fragmentos que ya salía bien desde
+/// v0.17), y tocarla lo rompería.
+pub(crate) fn bidi_intra_fragmento(texto: &str) -> String {
+    if !texto.chars().any(es_rtl_fuerte) {
+        return texto.to_string();
+    }
+    // Formas de presentación: al menos 3 glifos. Dos sueltos en
+    // una captura (el «ﺗﺤ» del pesado) son ruido de la capa de
+    // texto de una figura; invertirlos rompía la identidad con
+    // su párrafo y salía una tabla de más (46->47).
+    let con_presentacion =
+        texto.chars().filter(|c| es_presentacion(*c)).count() >= 3;
+    if direccion_fragmento(texto) == DireccionTexto::Rtl {
+        if con_presentacion || texto.trim().contains(char::is_whitespace) {
+            return invertir_visual(texto);
+        }
+        return texto.to_string();
+    }
+    // Mixto: tramos máximos de RTL/neutros/dígitos entre latinos;
+    // se invierte el tramo que trae frase o presentación.
+    #[derive(PartialEq, Clone, Copy)]
+    enum Clase {
+        Rtl,
+        Ltr,
+        Otro,
+    }
+    let clase = |c: char| {
+        if es_rtl_fuerte(c) {
+            Clase::Rtl
+        } else if es_ltr_fuerte(c) {
+            Clase::Ltr
+        } else {
+            Clase::Otro
+        }
+    };
+    let chars: Vec<char> = texto.chars().collect();
+    let mut salida = String::with_capacity(texto.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if clase(chars[i]) == Clase::Ltr {
+            salida.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        // Tramo sin latino: del primer RTL al último RTL inclusive.
+        let mut j = i;
+        while j < chars.len() && clase(chars[j]) != Clase::Ltr {
+            j += 1;
+        }
+        let tramo = &chars[i..j];
+        let ini = tramo.iter().position(|c| clase(*c) == Clase::Rtl);
+        let fin = tramo.iter().rposition(|c| clase(*c) == Clase::Rtl);
+        match (ini, fin) {
+            (Some(a), Some(b)) => {
+                let nucleo: String = tramo[a..=b].iter().collect();
+                salida.extend(&tramo[..a]);
+                if nucleo.chars().filter(|c| es_presentacion(*c)).count() >= 3
+                    || nucleo.contains(char::is_whitespace)
+                {
+                    salida.push_str(&invertir_visual(&nucleo));
+                } else {
+                    salida.push_str(&nucleo);
+                }
+                salida.extend(&tramo[b + 1..]);
+            }
+            _ => salida.extend(tramo),
+        }
+        i = j;
+    }
+    salida
+}
+
+/// Orden de lectura de los fragmentos de una línea (v0.90): por x,
+/// entrelazado por posición de glifo (R138), bidi intra-fragmento
+/// (R139) y rachas RTL entre fragmentos (v0.17). Lo comparten la
+/// reconstrucción, el verificador y VERA: los tres leen la línea
+/// igual o el verificador cuenta palabras que el Word ya unió.
+pub(crate) fn ordenar_fragmentos_linea(fragmentos: &mut Vec<Fragmento>) {
+    fragmentos.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+    entrelazar_contenidos(fragmentos);
+    for f in fragmentos.iter_mut() {
+        let nuevo = bidi_intra_fragmento(&f.texto);
+        if nuevo != f.texto {
+            f.texto = nuevo;
+            f.glifos_x.clear();
+        }
+    }
+    reordenar_rtl_fragmentos(fragmentos);
 }
 
 /// Hueco (espacio vacío) entre dos fragmentos consecutivos de una
@@ -834,7 +1283,12 @@ pub(crate) fn agrupar_lineas(fragmentos: &[Fragmento], alto_pagina: f32) -> Vec<
     }
     let mut lineas: Vec<Linea> = Vec::new();
     for frag in frags {
-        if frag.y > alto_pagina - 55.0 {
+        // (v0.87, R135) El pie declarado por el productor no se
+        // salta por zona: si no se levantó a la parte footer, se
+        // conserva como línea en su posición.
+        if frag.y > alto_pagina - 55.0
+            && frag.artefacto != Some(crate::pdf_entrada::ClaseArtefacto::Pie)
+        {
             continue; // pie de página
         }
         // La línea es la de la misma base (tolerancia 2.5 pt). Con
@@ -864,18 +1318,11 @@ pub(crate) fn agrupar_lineas(fragmentos: &[Fragmento], alto_pagina: f32) -> Vec<
         }
     }
     for linea in &mut lineas {
-        linea.fragmentos.sort_by(|a, b| {
-            a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        // Orden bidireccional (v0.17, Paquete D): el PDF dibuja el
-        // texto en orden visual, no lógico. En una línea RTL (árabe,
-        // hebreo) las palabras se dibujan de derecha a izquierda, así
-        // que en orden x-creciente están al revés: "السلام عليكم"
-        // saldría como "عليكم السلام". Se invierte cada racha máxima
-        // de fragmentos puramente RTL (solo letras RTL, sin latinas);
-        // los fragmentos mixtos (árabe+latín en uno, como en habibi)
-        // se quedan donde están, y las líneas LTR no cambian.
-        reordenar_rtl_linea(linea);
+        // Orden de lectura (v0.17 + v0.90 R138/R139): por x,
+        // entrelazado por posición de glifo, bidi intra-fragmento
+        // y rachas RTL entre fragmentos. El PDF dibuja en orden
+        // visual, no lógico; ver ordenar_fragmentos_linea.
+        ordenar_fragmentos_linea(&mut linea.fragmentos);
         linea.x = linea
             .fragmentos
             .iter()
@@ -1844,6 +2291,8 @@ mod pruebas_lineas {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -2537,4 +2986,105 @@ mod pruebas_lineas {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].fragmentos.len(), 2);
     }
+    #[test]
+    fn r138_saltillo_entrelazado_en_su_sitio() {
+        // (v0.90, R138) Glifo de respaldo dentro del span de la
+        // línea principal: antes caía al final («abcd efgh ijklʼ»),
+        // ahora parte la principal por su posición de glifo. Con
+        // hueco de palabra tras el glifo, el espacio marcador se
+        // conserva detrás; llenando el hueco, se quita.
+        let mut principal = fragmento("abcd efgh ijkl", 0.0, 100.0, 12.0, 84.0);
+        principal.glifos_x = (0..14).map(|i| i as f32 * 6.0).collect();
+        let frags = vec![principal, fragmento("ʼ", 24.0, 100.0, 12.0, 2.3)];
+        let lineas = agrupar_lineas(&frags, 792.0);
+        assert_eq!(lineas.len(), 1);
+        assert_eq!(texto_linea(&lineas[0], &Config::default()), "abcdʼ efgh ijkl");
+        // Dentro de palabra: el glifo llena el hueco marcador.
+        let mut principal = fragmento("abcd efgh", 0.0, 100.0, 12.0, 54.0);
+        principal.glifos_x = (0..9).map(|i| i as f32 * 6.0).collect();
+        let frags = vec![principal, fragmento("ʼ", 24.0, 100.0, 12.0, 5.5)];
+        let lineas = agrupar_lineas(&frags, 792.0);
+        assert_eq!(texto_linea(&lineas[0], &Config::default()), "abcdʼefgh");
+    }
+
+    #[test]
+    fn r138_sin_posiciones_estima_por_anchos() {
+        // Sin glifos_x (fragmento no venido del intérprete) las
+        // posiciones se estiman por anchos típicos escalados.
+        let frags = vec![
+            fragmento("Guirá laatu didxazá", 72.0, 100.0, 12.0, 102.7),
+            fragmento("ʼ", 72.0 + 28.7, 100.0, 12.0, 2.3),
+        ];
+        let lineas = agrupar_lineas(&frags, 792.0);
+        let texto = texto_linea(&lineas[0], &Config::default());
+        assert!(texto.starts_with("Guiráʼ"), "{texto}");
+    }
+
+    #[test]
+    fn r138_no_entrelaza_desplazado_ni_otra_base() {
+        // Un superíndice contenido no parte la línea: su
+        // desplazamiento difiere y se queda donde el orden por x
+        // lo dejaba (tras la principal).
+        let mut sup = fragmento("2", 24.0, 100.0, 8.0, 4.0);
+        sup.desplazamiento = -3.0;
+        let frags = vec![fragmento("abcd efgh ijkl", 0.0, 100.0, 12.0, 84.0), sup];
+        let lineas = agrupar_lineas(&frags, 792.0);
+        assert_eq!(lineas[0].fragmentos.len(), 2);
+        assert_eq!(lineas[0].fragmentos[0].texto, "abcd efgh ijkl");
+    }
+
+    #[test]
+    fn r139_arabe_un_fragmento_a_orden_logico() {
+        // Frase en un Tj visual, con número (123 no se invierte),
+        // mixto con latino y formas de presentación.
+        assert_eq!(bidi_intra_fragmento("مكيلع مالسلا"), "السلام عليكم");
+        assert_eq!(bidi_intra_fragmento("لاير 123 رعسلا"), "السعر 123 ريال");
+        assert_eq!(
+            bidi_intra_fragmento("Hola مكيلع مالسلا mundo"),
+            "Hola السلام عليكم mundo"
+        );
+        assert_eq!(
+            bidi_intra_fragmento("\u{fee1}\u{fe8e}\u{fee0}\u{feb3}"),
+            "سلام"
+        );
+        assert_eq!(bidi_intra_fragmento("םלוע םולש"), "שלום עולם");
+    }
+
+    #[test]
+    fn r139_no_toca_palabra_suelta_ni_latino() {
+        // Palabra RTL suelta sin presentación: indistinguible de la
+        // lógica posicionada en RTL (dos fragmentos, v0.17); no se
+        // toca. El latino tampoco.
+        assert_eq!(bidi_intra_fragmento("عليكم"), "عليكم");
+        assert_eq!(bidi_intra_fragmento("حبيبي habibi"), "حبيبي habibi");
+        assert_eq!(
+            bidi_intra_fragmento("Texto latino normal."),
+            "Texto latino normal."
+        );
+    }
+
+    #[test]
+    fn r139_dos_fragmentos_arabes_siguen_bien() {
+        // El caso que ya salía correcto desde v0.17: palabras
+        // lógicas posicionadas RTL, reordenadas entre fragmentos.
+        let frags = vec![
+            fragmento("السلام", 200.0, 100.0, 14.0, 50.0),
+            fragmento("عليكم", 140.0, 100.0, 14.0, 42.0),
+        ];
+        let lineas = agrupar_lineas(&frags, 792.0);
+        assert_eq!(texto_linea(&lineas[0], &Config::default()), "السلام عليكم");
+    }
+
+    #[test]
+    fn r139_corrida_rtl_no_se_fusiona_con_latina() {
+        // La corrida árabe pura va aparte para llevar w:rtl.
+        let linea = linea_de(vec![
+            fragmento("Hola", 10.0, 100.0, 12.0, 25.0),
+            fragmento("السلام عليكم", 40.0, 100.0, 12.0, 60.0),
+        ]);
+        let corridas = linea.corridas(&Config::default());
+        assert_eq!(corridas.len(), 2, "{corridas:?}");
+        assert!(corridas[1].texto.contains("السلام"));
+    }
+
 }

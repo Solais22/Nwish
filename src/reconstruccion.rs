@@ -17,13 +17,14 @@ use crate::lineas::{
 };
 use crate::documento_logico::{
     Bloque, Celda, Comentario, DocumentoSalida, Estilo, Fondo, Medio, ParrafoTexto,
-    ReporteReconstruccion, VMerge,
+    ParteRepetida, ReporteReconstruccion, VMerge,
 };
 use crate::config::{Config, ModoSalida};
 use crate::reconstruccion_figuras::{anclar_a_parrafo, buscar_pie_anclada, cajas_fondos_anclados, es_pie_figura, fondos_detras, quitar_fondos_duplicados_de_tabla, anclar_rotulos_diagrama, recoger_etiquetas_en_dibujos, recoger_figuras_en_columna, recoger_nombres_en_cajas, recoger_texto_en_formas, unir_figura_con_pie, unir_pie_partido};
 pub(crate) use crate::reconstruccion_parrafos::guion_final_partido;
 use crate::reconstruccion_parrafos::{
-    fusionar_fragmentos, lineas_a_parrafos, oscurecer_texto_claro_sin_fondo,
+    fusionar_fragmentos, lineas_a_parrafos, oscurecer_corridas_sobre_fondo_resultante,
+    oscurecer_texto_claro_sin_fondo, rgb_de_hex,
 };
 use crate::reconstruccion_parrafos::{nivel_titulo_por_tamano, tamano_cuerpo_pagina};
 pub use crate::reconstruccion_tablas::tomar_rechazos_columnas;
@@ -1922,6 +1923,7 @@ fn anclar_lado_a_lado(
                     ancla_parrafo: false,
                     anclado: true,
                     espacio_antes_pt: 0.0,
+                    radio_pt: 0.0,
                 };
                 for &ck in continuaciones.iter().rev() {
                     bloques.remove(ck);
@@ -2334,8 +2336,21 @@ fn espaciado_alrededor_imagenes(bloques: &mut [(Bloque, f32)], es_panel: bool) {
                     // compensación del después también se midió y
                     // regresaba informe 227→181 en sitio).
                     let exceso = (12.0 - alto_prev).clamp(1.0, 12.0);
+                    // (v0.94, R147) Entre piezas ALTAS en línea
+                    // (≥20 pt, figuras/paneles, no filetes) con
+                    // hueco grande (≥24 pt) el tope de 6 pt de
+                    // R118 dejaba las formas desplazadas hacia
+                    // arriba y el hueco se compensaba después:
+                    // el portador de una pieza alta rinde su
+                    // alto, no un renglón, así que el hueco se
+                    // paga entero menos el exceso. El filete
+                    // fino del demo (3 pt, hueco 18,5) sigue con
+                    // el tope medido de R118.
+                    let alto_actual = alto_en_linea(&bloques[i].0).unwrap_or(0.0);
                     if hueco < 12.0 || hueco - exceso <= 1.0 {
                         -1.0
+                    } else if alto_prev >= 20.0 && alto_actual >= 20.0 && hueco >= 24.0 {
+                        redondear_espaciado_amplio(hueco - exceso)
                     } else {
                         redondear_espaciado_amplio((hueco - exceso).min(6.0))
                     }
@@ -3376,6 +3391,80 @@ fn previa_en_region(
         .any(|f| columnas.iter().any(|c| (f.x - *c).abs() <= 6.0))
 }
 
+/// (v0.92, R143) Fila combinada sola dentro de la rejilla dibujada:
+/// qué pasa — una fila de una sola celda combinada (texto centrado,
+/// sin otra celda en la fila) no es línea ancla (un solo segmento)
+/// y salía de la tabla como párrafo suelto antes de ella; por qué —
+/// la región arranca en la primera línea ancla y la fila combinada
+/// quedaba en el texto pendiente. Si la línea vive dentro de la
+/// rejilla dibujada de la tabla que sigue —regla horizontal sobre
+/// ella y otra entre ella y el ancla, ambas cubriendo el ancho de
+/// la tabla, y las verticales exteriores cubriendo su banda y
+/// llegando hasta el ancla— es una fila de la tabla, no un título:
+/// entra en la región y el gridSpan se deriva de la ausencia de
+/// verticales interiores en su banda (R143 en region_a_tabla). Un
+/// título fuera de la rejilla no tiene regla sobre él ni verticales
+/// que lo encierren, y sigue su camino de siempre.
+fn fila_en_rejilla_dibujada(
+    previa: &Linea,
+    ancla: &Linea,
+    reglas: &[crate::pdf_entrada::ReglaHorizontal],
+    reglas_v: &[crate::pdf_entrada::ReglaVertical],
+) -> bool {
+    let dy = ancla.y - previa.y;
+    if dy <= previa.tamano.max(6.0) || dy > 60.0 {
+        return false;
+    }
+    let tramo = |l: &Linea| {
+        (
+            l.fragmentos.iter().map(|f| f.x).fold(f32::INFINITY, f32::min),
+            l.fragmentos
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max),
+        )
+    };
+    let (px0, px1) = tramo(previa);
+    let (ax0, ax1) = tramo(ancla);
+    let (tx0, tx1) = (px0.min(ax0), px1.max(ax1));
+    // Regla sobre la previa y regla entre la previa y el ancla,
+    // ambas cubriendo el tramo de la tabla.
+    let cubre = |r: &crate::pdf_entrada::ReglaHorizontal| {
+        r.x0 <= tx0 + 6.0 && r.x1 >= tx1 - 6.0
+    };
+    let arriba = reglas
+        .iter()
+        .filter(|r| cubre(r) && r.y < previa.y - 2.0 && r.y >= previa.y - 40.0)
+        .map(|r| r.y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !arriba.is_finite() {
+        return false;
+    }
+    let entre = reglas
+        .iter()
+        .any(|r| cubre(r) && r.y > previa.y + 2.0 && r.y < ancla.y);
+    if !entre {
+        return false;
+    }
+    // Verticales exteriores en los extremos de esas reglas,
+    // cubriendo la banda de la previa y llegando al ancla.
+    let (gx0, gx1) = reglas
+        .iter()
+        .filter(|r| cubre(r) && (r.y - arriba).abs() <= 1.0)
+        .map(|r| (r.x0, r.x1))
+        .next()
+        .unwrap_or((tx0, tx1));
+    if px0 < gx0 - 3.0 || px1 > gx1 + 3.0 {
+        return false;
+    }
+    let exterior = |x: f32| {
+        reglas_v.iter().any(|r| {
+            (r.x - x).abs() <= 6.0 && r.y0 <= previa.y && r.y1 >= ancla.y - 2.0
+        })
+    };
+    exterior(gx0) && exterior(gx1)
+}
+
 /// Normaliza texto para comparar duplicados entre un cuadro flotante
 /// y las celdas de tabla de la misma página (v0.48, W4-1): minúsculas
 /// y solo alfanuméricos, sin espacios ni signos — el PDF dibuja
@@ -3667,6 +3756,1932 @@ fn es_flujo_dos_columnas(
         && racimos_x[1] - racimos_x[0] >= 0.25 * ancho_pagina
 }
 
+/// (v0.97, R152) Orden geométrico de las líneas de la página y tamaño
+/// modal del cuerpo. Extraído verbatim de `reconstruir_pagina`.
+fn lineas_ordenadas_pagina<'a>(
+    lineas: &'a [Linea],
+    sin_tablas: bool,
+    config: &Config,
+) -> (std::borrow::Cow<'a, [Linea]>, f32) {
+// Orden de líneas para la maquinaria geométrica (v0.14): las líneas
+// llegan en orden de estructura (lectura lógica), pero la detección
+// de tablas es geométrica y necesita las líneas ordenadas por y.
+// Una fila de tabla tiene sus celdas a distintas alturas (la celda
+// de la hora va centrada en vertical) y con el orden del árbol la y
+// sube y baja entre líneas seguidas: el escaneo de regiones se
+// rompía y el simposio pasaba de 4 tablas a 11. Si el grupo trae
+// líneas de tabla (2+ segmentos, sin marcador de lista) y la y no
+// es monótona, se ordena por y; si no hay tablas, o la y ya es
+// monótona, se respeta el orden de estructura. En diapositivas no
+// hay regiones (sin_tablas) y no se reordena nunca.
+let lineas: std::borrow::Cow<[Linea]> = if !sin_tablas {
+    let hay_tabla = lineas.iter().any(|l| {
+        segmentos_de_linea(l, config.hueco_segmento_min_pt).len() >= 2 && marcador_de_linea(l, config).is_none()
+    });
+    let y_monotona = lineas
+        .windows(2)
+        .all(|w| w[0].y <= w[1].y + 2.5);
+    if hay_tabla && !y_monotona {
+        let mut v = lineas.to_vec();
+        v.sort_by(|a, b| {
+            a.y.partial_cmp(&b.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        std::borrow::Cow::Owned(v)
+    } else {
+        std::borrow::Cow::Borrowed(lineas)
+    }
+} else {
+    std::borrow::Cow::Borrowed(lineas)
+};
+// (v0.39) Tamaño del cuerpo de esta página (modal): el umbral de
+// título es relativo a él (ver tamano_cuerpo_pagina). Se pasa a
+// lineas_a_parrafos para que un cuerpo de diapositiva (20–32 pt)
+// no salga como Heading 1.
+let tam_cuerpo = tamano_cuerpo_pagina(&lineas, true);
+    (lineas, tam_cuerpo)
+}
+
+/// (v0.97, R152) Filtro de tarjetas (degradados y rectángulos sólidos
+/// con texto encima en diapositivas) y sus cajas. Extraído verbatim de
+/// `reconstruir_pagina`.
+#[allow(clippy::too_many_arguments)]
+fn filtrar_tarjetas_pagina<'a>(
+    lineas: &[Linea],
+    rellenos: &'a [crate::pdf_entrada::Relleno],
+    degradados: &'a [crate::pdf_entrada::Degradado],
+    bordes_imagen: &[(f32, f32, f32, f32)],
+    ancho_pagina: f32,
+    alto_pagina: f32,
+    sin_tablas: bool,
+) -> (
+    std::borrow::Cow<'a, [crate::pdf_entrada::Degradado]>,
+    std::borrow::Cow<'a, [crate::pdf_entrada::Relleno]>,
+    Vec<(f32, f32, f32, f32)>,
+) {
+// (v0.43, punto 6b) Tarjetas de degradado: en diapositivas
+// (`sin_tablas`), un degradado con texto encima es una tarjeta
+// y sale como forma anclada detrás del texto (ver
+// `formas_tarjeta`); no se pasa como sombreado de
+// párrafo, porque el sombreado pintaría una banda de ancho
+// completo con el color dominante aproximado en vez de la caja
+// medida (la portada del Cosmos: C9CCCE a todo lo ancho en vez
+// de la caja de ~150 pt del título). En páginas normales la
+// forma no se puede anclar y el degradado sigue como sombreado.
+// (v0.46, WF) Igual para los rectángulos sólidos (ver
+// `es_tarjeta_relleno`): la caja gris de la portada es un `re`
+// sólido, no un degradado. Las cajas de las tarjetas se guardan
+// para el post-pase de texto claro (un texto claro sobre una
+// tarjeta conserva su color: la tarjeta es su fondo).
+let mut cajas_tarjeta: Vec<(f32, f32, f32, f32)> = Vec::new();
+// (v0.47, WF) Centros e imágenes comunes de las tarjetas: los
+// dos filtros (degradados y rellenos) usan los mismos.
+let centros_tarjeta: Vec<(f32, f32)> = lineas
+    .iter()
+    .flat_map(|l| l.fragmentos.iter())
+    .map(|f| (f.x + f.ancho / 2.0, f.y - f.tamano / 2.0))
+    .collect();
+let imagenes_tarjeta: Vec<(f32, f32, f32, f32)> = bordes_imagen
+    .iter()
+    .map(|(x0, x1, y0, y1)| (*x0, *y0, *x1, *y1))
+    .collect();
+let degradados: std::borrow::Cow<[crate::pdf_entrada::Degradado]> = if sin_tablas {
+    for d in degradados.iter() {
+        if es_tarjeta_degradado(
+            d,
+            &centros_tarjeta,
+            rellenos,
+            &imagenes_tarjeta,
+            ancho_pagina,
+            alto_pagina,
+        ) {
+            cajas_tarjeta.push((d.x0, d.y0, d.x1, d.y1));
+        }
+    }
+    std::borrow::Cow::Owned(
+        degradados
+        .iter()
+        .filter(|d| {
+            !es_tarjeta_degradado(
+                d,
+                &centros_tarjeta,
+                rellenos,
+                &imagenes_tarjeta,
+                ancho_pagina,
+                alto_pagina,
+            )
+        })
+        .cloned()
+        .collect(),
+    )
+} else {
+    std::borrow::Cow::Borrowed(degradados)
+};
+// (v0.46, WF) Tarjetas de rectángulo sólido: mismo filtro que
+// para los degradados, con los mismos centros e imágenes.
+let rellenos: std::borrow::Cow<[crate::pdf_entrada::Relleno]> = if sin_tablas {
+    for r in rellenos.iter() {
+        if es_tarjeta_relleno(r, &centros_tarjeta, &imagenes_tarjeta, ancho_pagina, alto_pagina) {
+            cajas_tarjeta.push(crate::reconstruccion_tablas::rect_pintado_relleno(
+                r,
+            ));
+        }
+    }
+    std::borrow::Cow::Owned(
+        rellenos
+        .iter()
+        .filter(|r| {
+            !es_tarjeta_relleno(r, &centros_tarjeta, &imagenes_tarjeta, ancho_pagina, alto_pagina)
+        })
+        .cloned()
+        .collect(),
+    )
+} else {
+    std::borrow::Cow::Borrowed(rellenos)
+};
+    (degradados, rellenos, cajas_tarjeta)
+}
+
+/// (v0.97, R152) Columnas globales de la página, líneas ancla y factor
+/// de paso de renglón medido. Extraído verbatim de
+/// `reconstruir_pagina`.
+fn columnas_y_paso_pagina(
+    lineas: &[Linea],
+    config: &Config,
+) -> (Vec<f32>, Vec<bool>, f32) {
+// Columnas globales: inicios de segmento de las líneas "ancla"
+// (líneas con 2+ segmentos separados por huecos grandes).
+let mut inicios_columna: Vec<f32> = Vec::new();
+let mut es_ancla: Vec<bool> = Vec::new();
+for linea in lineas {
+    let segs = segmentos_de_linea(linea, config.hueco_segmento_min_pt);
+    // Una línea de lista ("• Punto", "1. Paso") tiene 2 segmentos pero
+    // no es una fila de tabla.
+    let ancla = segs.len() >= 2 && marcador_de_linea(linea, config).is_none();
+    es_ancla.push(ancla);
+    if ancla {
+        for (x, _) in &segs {
+            inicios_columna.push(*x);
+        }
+    }
+}
+let columnas = racimos(inicios_columna, 5.0);
+// (v0.47, WD, temporal) Volcado del bucle de regiones con
+// NWISH_DEBUG_REGION=1: columnas de la página y líneas (y,
+// nº de segmentos, ancla, x0, texto) para diagnosticar por qué
+// una región se parte en una página y no en otra.
+if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
+    eprintln!(
+        "[region] columnas: {:?}",
+        columnas
+            .iter()
+            .map(|c| (c * 10.0).round() / 10.0)
+            .collect::<Vec<_>>()
+    );
+    for (k, linea) in lineas.iter().enumerate() {
+        let segs = segmentos_de_linea(linea, config.hueco_segmento_min_pt);
+        let texto: String = linea
+            .fragmentos
+            .iter()
+            .map(|f| f.texto.as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        eprintln!(
+            "[region] L{:2} y={:7.1} tam={:4.1} nseg={} ancla={} x0={:6.1} fx=[{:.1},{:.1}] {:?}",
+            k,
+            linea.y,
+            linea.tamano,
+            segs.len(),
+            es_ancla[k] as u8,
+            linea.x,
+            linea
+                .fragmentos
+                .iter()
+                .map(|f| f.x)
+                .fold(f32::INFINITY, f32::min),
+            linea
+                .fragmentos
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max),
+            texto.chars().take(60).collect::<String>()
+        );
+    }
+}
+
+// Paso de renglón medido: el menor hueco entre dos baselines
+// seguidas del cuerpo con el mismo tamaño es el paso (los demás
+// huecos llevan además el después del párrafo). Sirve para medir
+// el después exacto (ver despues_de). Se mide solo con líneas del
+// tamaño modal del cuerpo: el paso de un título (más grande) no
+// es el del cuerpo y falsearía todos los después. Los títulos
+// quedan fuera tomando solo tamaños hasta la mediana de la página
+// (un título de dos líneas no puede dominar el modal).
+let mut factor_paso = 1.2f32;
+{
+    // Tamaño modal de las líneas de cuerpo (no anclas), entre los
+    // tamaños hasta la mediana (sin títulos).
+    let mut tamanos: Vec<f32> = lineas
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| !es_ancla[*k])
+        .map(|(_, l)| l.tamano)
+        .collect();
+    tamanos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mediana_tam = if tamanos.is_empty() {
+        0.0
+    } else {
+        tamanos[tamanos.len() / 2]
+    };
+    let mut conteo: Vec<(i32, usize)> = Vec::new();
+    for (k, linea) in lineas.iter().enumerate() {
+        if es_ancla[k] || linea.tamano > mediana_tam {
+            continue;
+        }
+        let t = linea.tamano.round() as i32;
+        if let Some(e) = conteo.iter_mut().find(|(v, _)| *v == t) {
+            e.1 += 1;
+        } else {
+            conteo.push((t, 1));
+        }
+    }
+    let modal = conteo
+        .iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(t, _)| *t as f32)
+        .unwrap_or(0.0);
+    let mut min_razon = f32::INFINITY;
+    for k in 0..lineas.len().saturating_sub(1) {
+        if es_ancla[k] || es_ancla[k + 1] {
+            continue;
+        }
+        let (x, y) = (&lineas[k], &lineas[k + 1]);
+        if modal > 0.0
+            && ((x.tamano - modal).abs() > 0.5 || (y.tamano - modal).abs() > 0.5)
+        {
+            continue;
+        }
+        if (x.tamano - y.tamano).abs() > 0.5 || x.tamano < 6.0 {
+            continue;
+        }
+        let hueco = y.y - x.y;
+        if hueco <= 0.0 {
+            continue;
+        }
+        let razon = hueco / x.tamano;
+        if (1.0..=3.0).contains(&razon) {
+            min_razon = min_razon.min(razon);
+        }
+    }
+    if min_razon.is_finite() {
+        factor_paso = min_razon;
+    }
+}
+    (columnas, es_ancla, factor_paso)
+}
+
+/// (v0.97, R152) Contexto inmutable de una página en reconstrucción:
+/// entradas de la página y medidas previas al bucle de regiones.
+struct ContextoPagina<'a> {
+    lineas: &'a [Linea],
+    ancho_pagina: f32,
+    alto_pagina: f32,
+    reglas: &'a [crate::pdf_entrada::ReglaHorizontal],
+    reglas_v: &'a [crate::pdf_entrada::ReglaVertical],
+    rellenos: &'a [crate::pdf_entrada::Relleno],
+    degradados: &'a [crate::pdf_entrada::Degradado],
+    bordes_imagen: &'a [(f32, f32, f32, f32)],
+    margenes: (f32, f32, f32, f32),
+    sin_tablas: bool,
+    config: &'a Config,
+    cajas_fondo: &'a [(f32, f32, f32, f32)],
+    bandas_pagina: &'a [(f32, f32)],
+    tam_cuerpo: f32,
+    factor_paso: f32,
+    columnas: Vec<f32>,
+    es_ancla: Vec<bool>,
+}
+
+/// (v0.97, R152) Estado mutable del bucle de regiones de una página:
+/// bloques emitidos, texto pendiente, última base (y, tamaño,
+/// es_tabla) para medir el antes tras una tabla, reporte y las
+/// muestras/estado que se comparten con el resto del documento.
+struct EstadoPagina<'a> {
+    bloques: Vec<(Bloque, f32)>,
+    texto_pendiente: Vec<Linea>,
+    prev_fin: Option<(f32, f32, bool)>,
+    reporte: ReporteReconstruccion,
+    listas: &'a mut EstadoListas,
+    muestras_interlineado: &'a mut Vec<(f32, f32)>,
+    muestras_paso: &'a mut Vec<(f32, f32)>,
+    muestras_despues: &'a mut Vec<(f32, f32)>,
+    muestras_despues_lista: &'a mut Vec<(f32, f32)>,
+    primera_info: &'a mut Option<(f32, f32)>,
+}
+
+/// (v0.97, R152) Antes del primer párrafo de un lote que sigue a una
+/// tabla. Solo para párrafos normales: un título lleva su "antes" del
+/// estilo (Heading1/2) y medirlo del hueco lo duplicaría (el hueco
+/// incluye además el pie de la tabla y la altura del renglón). Antes
+/// clausura dentro de `reconstruir_pagina`; cuerpo verbatim.
+fn antes_tras_tabla_pagina(
+    tam_cuerpo: f32,
+    prev_fin: Option<(f32, f32, bool)>,
+    primera: &Linea,
+) -> f32 {
+    // (v0.39) Título por tamaño relativo al cuerpo de la página,
+    // no por el 13 pt absoluto de antes (un cuerpo de diapositiva
+    // a 32 pt no es un título).
+    if nivel_titulo_por_tamano(primera.tamano, tam_cuerpo).is_some() {
+        return 0.0;
+    }
+    match prev_fin {
+        Some((y_prev, tam_prev, true)) => {
+            antes_tras_tabla(primera.y - y_prev, tam_prev, primera.tamano)
+        }
+        _ => 0.0,
+    }
+}
+
+/// (v0.97, R152) Región de tabla/columnas que abre en la línea ancla
+/// `i`: cierra el texto pendiente, extiende la región y procesa sus
+/// subregiones. Extraído verbatim de `reconstruir_pagina`; devuelve el
+/// índice siguiente a la región.
+/// (v0.97, R152) Aparta la candidata a título, la línea previa y la
+/// racha de columnas previa al ancla, y vacía el texto pendiente como
+/// párrafos. Extraído verbatim de `procesar_region_pagina`.
+fn apartar_previas_region(
+    ctx: &ContextoPagina,
+    estado: &mut EstadoPagina,
+    i: usize,
+) -> (Option<Linea>, Option<Linea>, Vec<Linea>) {
+// Cierra el texto pendiente y abre una región de tabla.
+// La última línea del texto pendiente puede ser la fila de
+// título de la tabla (un solo segmento, sin enlace, que
+// empieza en el borde izquierdo de la tabla): se aparta
+// como candidata y se decide dentro de region_a_tabla; si
+// no se acepta, sale como párrafo normal antes de la tabla.
+let mut titulo_candidato: Option<Linea> = None;
+// (v0.47, WB-4) La línea anterior al ancla puede ser su
+// misma fila vista desde otra columna: se aparta igual que
+// la candidata a título y se antepone a la región en vez
+// de salir como párrafo. Es excluyente con la candidata a
+// título (esta exige la misma x que el ancla; la previa
+// exige otra columna).
+let mut previa: Option<Linea> = None;
+// (v0.85, R126) Racha de columnas previa al ancla.
+let mut previas_banda: Vec<Linea> = Vec::new();
+if !estado.texto_pendiente.is_empty() {
+    let ultimo = estado.texto_pendiente.last().unwrap();
+    // (v0.59, R6) La última línea no se aparta como
+    // candidata a título si continúa el párrafo de la
+    // anterior (mismo tamaño, paso normal, misma x):
+    // pertenece a su párrafo, no a la tabla. Tampoco si
+    // no puede ser título (su tamaño no llega a 1,3× el
+    // de la primera fila: el mismo criterio que
+    // `region_a_tabla` usa para aceptarla).
+    let continua_parrafo = estado.texto_pendiente.len() >= 2 && {
+        let prev = &estado.texto_pendiente[estado.texto_pendiente.len() - 2];
+        (ultimo.tamano - prev.tamano).abs() <= 2.0
+            && ultimo.y - prev.y <= 1.6 * prev.tamano.max(8.0)
+            && (ultimo.x - prev.x).abs() <= 10.0
+    };
+    let es_candidato = !continua_parrafo
+        && ultimo.tamano >= 1.3 * ctx.lineas[i].tamano
+        && segmentos_de_linea(ultimo, ctx.config.hueco_segmento_min_pt).len() == 1
+        && ultimo.fragmentos.iter().all(|f| f.enlace.is_none())
+        && (ultimo.x - ctx.lineas[i].x).abs() <= 6.0;
+    // (v0.85, R126) Qué pasa: en una página a dos
+    // columnas la región arranca en la primera línea
+    // ancla (ambas columnas en la misma base), pero el
+    // flujo de columnas ya empezó antes: las primeras
+    // líneas de cada columna van desfasadas y no son
+    // ancla, así que quedaban como texto pendiente y
+    // salían como párrafos sueltos ordenados por y
+    // (columna derecha antes que el título de la
+    // izquierda: artículo, «relativa y β…» y «térmico
+    // η…» antes de «1. Introducción»). Por qué la
+    // guarda es general: la racha final del texto
+    // pendiente contenida cada línea en UNA banda de
+    // columna de la página, con líneas en AMBAS bandas
+    // y huecos cortos entre bases, es flujo de dos
+    // columnas ya empezado, no un título ni un pie
+    // (esos cruzan las bandas o viven en una sola).
+    // La racha encabeza la región y la clasificación
+    // de la región (columnas/tabla) decide su destino
+    // como el resto de líneas.
+    if ctx.bandas_pagina.len() >= 2 {
+        let banda_de = |l: &Linea| -> Option<usize> {
+            let x0 = l.fragmentos.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
+            let x1 = l.fragmentos.iter().map(|f| f.x + f.ancho).fold(0.0f32, f32::max);
+            ctx.bandas_pagina.iter().position(|(b0, b1)| x0 >= b0 - 6.0 && x1 <= b1 + 6.0)
+        };
+        let mut ini = estado.texto_pendiente.len();
+        while ini > 0 {
+            let l = &estado.texto_pendiente[ini - 1];
+            if banda_de(l).is_none() {
+                break;
+            }
+            if ini < estado.texto_pendiente.len() {
+                let sig = &estado.texto_pendiente[ini];
+                if sig.y - l.y > 2.2 * l.tamano.max(8.0) {
+                    break;
+                }
+            }
+            ini -= 1;
+        }
+        let racha = &estado.texto_pendiente[ini..];
+        let bandas_tocadas: Vec<usize> =
+            racha.iter().filter_map(|l| banda_de(l)).collect();
+        let ambas = bandas_tocadas.iter().any(|b| *b == 0)
+            && bandas_tocadas.iter().any(|b| *b >= 1);
+        let hueco_ancla = ctx.lineas[i].y
+            - racha.last().map(|l| l.y).unwrap_or(ctx.lineas[i].y);
+        // Guarda de tamaño homogéneo: una racha con
+        // rótulos de figura (5,8 pt) junto a un título
+        // (12 pt) no es flujo de columnas, es la
+        // leyenda de una figura que rodea al texto
+        // (pesado p.1: «Financial Reports»/«Textbooks»
+        // junto a «Abstract»); el flujo real mezcla
+        // cuerpo y título de sección (10,5/12 = 0,88).
+        let tam_min = racha.iter().map(|l| l.tamano).fold(f32::INFINITY, f32::min);
+        let tam_max = racha.iter().map(|l| l.tamano).fold(0.0f32, f32::max);
+        if racha.len() >= 2
+            && ambas
+            && tam_min >= 0.75 * tam_max
+            && hueco_ancla <= 3.0 * ctx.lineas[i].tamano.max(8.0)
+        {
+            if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
+                eprintln!(
+                    "[region] previas_banda n={} tams={:?} {:?}",
+                    racha.len(),
+                    racha.iter().map(|l| l.tamano).collect::<Vec<_>>(),
+                    racha
+                        .iter()
+                        .map(|l| l
+                            .fragmentos
+                            .iter()
+                            .map(|f| f.texto.as_str())
+                            .collect::<Vec<_>>()
+                            .join(""))
+                        .collect::<Vec<_>>()
+                );
+            }
+            previas_banda = racha.to_vec();
+        }
+    }
+    let n_vaciar = if !previas_banda.is_empty() {
+        estado.texto_pendiente.len() - previas_banda.len()
+    } else if es_candidato {
+        titulo_candidato = Some(ultimo.clone());
+        estado.texto_pendiente.len() - 1
+    } else if !continua_parrafo
+        && (previa_en_region(
+            ultimo,
+            &ctx.lineas[i],
+            &ctx.columnas,
+            ctx.config.hueco_segmento_min_pt,
+        ) || fila_en_rejilla_dibujada(ultimo, &ctx.lineas[i], ctx.reglas, ctx.reglas_v))
+    {
+        previa = Some(ultimo.clone());
+        estado.texto_pendiente.len() - 1
+    } else {
+        estado.texto_pendiente.len()
+    };
+    if n_vaciar > 0 {
+        let antes = antes_tras_tabla_pagina(ctx.tam_cuerpo, estado.prev_fin, &estado.texto_pendiente[0]);
+        estado.bloques.extend(lineas_a_parrafos(
+            &estado.texto_pendiente[..n_vaciar],
+            estado.listas,
+            estado.muestras_paso,
+            estado.muestras_despues,
+            estado.muestras_despues_lista,
+            estado.primera_info,
+            Some((ctx.lineas[i].y, ctx.lineas[i].tamano, true)),
+            ctx.ancho_pagina / 2.0,
+            ctx.factor_paso,
+            antes,
+            ctx.degradados,
+            ctx.rellenos,
+            ctx.bordes_imagen,
+            ctx.margenes,
+            ctx.config,
+            ctx.tam_cuerpo,
+        ));
+        if let Some(ult) = estado.texto_pendiente[..n_vaciar].last() {
+            estado.prev_fin = Some((ult.y, ult.tamano, false));
+        }
+    }
+    estado.texto_pendiente.clear();
+}
+    (titulo_candidato, previa, previas_banda)
+}
+
+/// (v0.97, R152) Extiende la región desde el ancla `i` mientras las
+/// líneas pertenezcan a ella (columna conocida, vano de las anclas o
+/// columna de imagen) y ningún corte la cierre. Extraído verbatim de
+/// `procesar_region_pagina`; devuelve el índice siguiente a la región.
+/// (v0.97, R152) Columnas definidas por imágenes lado a lado sobre
+/// el ancla. Extraído verbatim de `extender_region_pagina`.
+fn columnas_imagen_region(ctx: &ContextoPagina, i: usize) -> Vec<(f32, f32)> {
+// (v0.51, W3) Columnas de imagen: dos o más imágenes lado
+// a lado en la misma banda definen las columnas de una
+// tabla sin bordes, y el texto bajo cada imagen (su pie y
+// su párrafo) pertenece a la columna de esa imagen aunque
+// sus renglones no empiecen en una columna conocida de la
+// página: el pie va centrado bajo su foto y el párrafo
+// empieza en el borde de la foto, no en el inicio del
+// pie, así que ni la columna ni el vano los admiten.
+// Solo valen imágenes que quedan justo encima de la línea
+// ancla (su borde inferior a 40 pt como mucho por encima
+// de ella), que solapan en x con un segmento del ancla y
+// que no se solapan entre sí en x (lado a lado, no una
+// encima de otra ni una sola imagen ancha): sin esas
+// guardas, una imagen de fondo o una figura suelta
+// admitiría el cuerpo que sigue. (bordes_imagen ya trae
+// solo imágenes de menos del 90% del ancho de página.)
+let columnas_imagen: Vec<(f32, f32)> = {
+    let segs_ancla =
+        segmentos_de_linea(&ctx.lineas[i], ctx.config.hueco_segmento_min_pt);
+    let mut cols: Vec<(f32, f32)> = Vec::new();
+    for &(ix0, ix1, _iy0, iy1) in ctx.bordes_imagen {
+        if iy1 > ctx.lineas[i].y || ctx.lineas[i].y - iy1 > 40.0 {
+            continue;
+        }
+        let solapa_ancla = segs_ancla.iter().any(|(sx, frags)| {
+            let sfin = frags
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max);
+            ix0 <= sfin && ix1 >= *sx
+        });
+        if solapa_ancla {
+            cols.push((ix0, ix1));
+        }
+    }
+    cols.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    cols.dedup();
+    // Lado a lado: al menos dos imágenes sin solape en x.
+    let lado_a_lado =
+        cols.len() >= 2 && cols.windows(2).all(|w| w[1].0 >= w[0].1 - 6.0);
+    if lado_a_lado {
+        cols
+    } else {
+        Vec::new()
+    }
+};
+    columnas_imagen
+}
+
+/// (v0.97, R152) ¿La línea `j` pertenece a la región que abre en
+/// `i`? (columna conocida, vano de las anclas o columna de imagen).
+/// Extraído verbatim de `extender_region_pagina`.
+fn linea_en_columna_region(
+    ctx: &ContextoPagina,
+    i: usize,
+    j: usize,
+    columnas_imagen: &[(f32, f32)],
+) -> bool {
+// La línea pertenece a la región si algún fragmento cae
+// en una columna conocida (no solo el inicio de línea).
+// (v0.47, WD) O si empieza dentro del vano horizontal
+// de las líneas ancla de la región: en la boleta, las
+// filas de observaciones y de calificaciones son de un
+// solo segmento y su columna no existe en las columnas
+// de página (en unas páginas el marcador de periodo
+// comparte base con el campo y crea la columna, en
+// otras no), pero caen dentro del vano de la tabla.
+// El vano se mide solo con las anclas para que las
+// líneas sueltas no lo ensanchen poco a poco. Y el
+// borde izquierdo medido de la línea (su x) también
+// vale: el x de un fragmento puede quedar desfasado
+// tras reubicarlo de línea (el motor reubica
+// superíndices sin actualizar el x de la línea de
+// origen), y el x medido de la línea es la posición
+// visual que manda.
+let en_columna = ctx.lineas[j].fragmentos.iter().any(|f| {
+    ctx.columnas.iter().any(|c| (f.x - *c).abs() <= 6.0)
+}) || ctx.columnas
+    .iter()
+    .any(|c| (ctx.lineas[j].x - *c).abs() <= 6.0)
+    || {
+        // (v0.47, WD) Vano de anclas, SOLO para
+        // renglones de un solo segmento y estrechos:
+        // el marcador de una fila de tabla («3er»,
+        // «CIENTÍFICO», el nombre envuelto de un
+        // campo) cae dentro del vano de la tabla
+        // aunque su columna no exista en las columnas
+        // de página. Sin el límite de segmento y
+        // ancho, el vano tragaba renglones de texto
+        // corrido (anchos, de varios segmentos) dentro
+        // de la región de una figura y la región
+        // crecía hasta dejar de parecer texto en
+        // columnas ni tabla (Cosmos: 10 tablas
+        // perdidas; el vano sin límite admitía el
+        // cuerpo bajo las figuras).
+        let segs = segmentos_de_linea(
+            &ctx.lineas[j],
+            ctx.config.hueco_segmento_min_pt,
+        );
+        if segs.len() != 1 {
+            false
+        } else {
+            let (x_ini, frags) = &segs[0];
+            let ancho = frags
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max)
+                - *x_ini;
+            if ancho > 80.0 {
+                false
+            } else {
+                let (mut smin, mut smax) =
+                    (f32::INFINITY, 0.0f32);
+                for k in i..j {
+                    if ctx.es_ancla[k] {
+                        for f in &ctx.lineas[k].fragmentos {
+                            smin = smin.min(f.x);
+                            smax = smax.max(f.x + f.ancho);
+                        }
+                    }
+                }
+                smin.is_finite()
+                    && (ctx.lineas[j].fragmentos.iter().any(|f| {
+                        f.x >= smin - 6.0 && f.x <= smax + 6.0
+                    }) || (ctx.lineas[j].x >= smin - 6.0
+                        && ctx.lineas[j].x <= smax + 6.0))
+            }
+        }
+    }
+    || {
+        // (v0.51, W3) Columna de imagen (ver
+        // columnas_imagen): el renglón vive bajo una
+        // de las fotos de la tabla si su intervalo
+        // horizontal cabe dentro del de la foto (12 pt
+        // de holgura: el texto empieza en el margen
+        // de la celda y la foto va centrada en ella).
+        // Un renglón a todo lo ancho no cabe en
+        // ninguna foto y no entra por aquí.
+        if columnas_imagen.is_empty() {
+            false
+        } else {
+            let x0 = ctx.lineas[j]
+                .fragmentos
+                .iter()
+                .map(|f| f.x)
+                .fold(f32::INFINITY, f32::min);
+            let x1 = ctx.lineas[j]
+                .fragmentos
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max);
+            columnas_imagen.iter().any(|(ix0, ix1)| {
+                x0 >= ix0 - 12.0 && x1 <= ix1 + 12.0
+            })
+        }
+    };
+    en_columna
+}
+
+/// (v0.97, R152) Cortes de la región en la línea `j`: sin columna,
+/// divisoria o marco, hueco mayor que el paso de fila, línea suelta
+/// tras la tabla o cierre por regla. Extraído verbatim de
+/// `extender_region_pagina`; true = la región se cierra antes de `j`.
+/// Registra el hueco de la fila en `huecos_region` si no corta.
+/// (v0.97, R152) ¿La línea `j` sigue la rejilla o cae tras una
+/// divisoria interna de la misma tabla (no un cambio de tabla)?
+/// Extraído verbatim de `corte_region_pagina`; None = corte por marco
+/// nuevo, Some((fila_continua, divisoria_interna)) si no corta.
+fn divisoria_interna_region(
+    ctx: &ContextoPagina,
+    i: usize,
+    j: usize,
+) -> Option<(bool, bool)> {
+// (v0.78, R89) La fila continúa la rejilla: ni el
+// hueco con padding de celda ni el borde por
+// celda cortan la región (ver fila_continua_rejilla).
+let fila_continua =
+    fila_continua_rejilla(ctx.lineas, &ctx.es_ancla, i, j, ctx.rellenos, ctx.config);
+// (v0.47, WD) Divisoria interna de una tabla:
+// un nivel ancho entre las dos bases cuya
+// rejilla vertical continúa por debajo de él
+// (un lado empieza en él o lo cruza y se
+// extiende al menos 15 pt hacia abajo) es la
+// divisoria entre el encabezado y los datos de
+// la MISMA tabla, no un cambio de tabla: los
+// cortes por hueco y por línea de un solo
+// segmento no se aplican ahí. Sin esto, la
+// región se partía entre el encabezado y los
+// datos (la boleta: el encabezado de
+// calificaciones, con renglones a 2,8-5,3 pt,
+// y los datos a 7,8-17 pt, y el hueco entre
+// ambos superaba el paso del encabezado). Y el
+// lado que continúa tiene que ser una divisoria
+// INTERIOR de la rejilla (caer estrictamente
+// dentro del vano del nivel), no un lado
+// exterior: el borde superior del cuadro de una
+// figura, con solo sus dos lados exteriores,
+// no es la divisoria de una tabla (Cosmos: el
+// cuadro «Hoy» de la figura 7.5 suprimía el
+// corte por hueco y la región tragaba la página
+// entera como párrafos).
+let mut divisoria_interna: bool;
+// (v0.47, WD) Doble borde entre dos renglones: el
+// borde inferior de una tabla y el borde superior
+// de la siguiente son dos reglas horizontales
+// anchas entre las dos bases; entre dos filas de
+// la misma tabla solo hay una, el separador
+// compartido. Sin este corte, al dejar de robar
+// la rejilla el cuadro, la región tragaba la
+// tabla siguiente (la boleta: entre el final de
+// calificaciones y el encabezado de observaciones
+// hay dos bordes, y entre la última fila de
+// observaciones y Autoridad, otros dos). Y dos
+// niveles solo separan dos tablas si el de arriba
+// es el borde INFERIOR de un marco y el de abajo
+// es el borde SUPERIOR de otro marco: el marco se
+// reconoce porque sus lados verticales terminan
+// en el borde inferior y empiezan en el superior.
+// Una línea suelta dentro del encabezado de una
+// tabla (la boleta: la divisoria bajo «CAMPOS
+// FORMATIVOS», a 12 pt del borde superior de su
+// tabla) no es borde de tabla y no corta, aunque
+// haya otra regla encima de ella.
+{
+    let y_ant = ctx.lineas[j - 1].y;
+    let y_sig = ctx.lineas[j].y;
+    let mut niveles: Vec<(f32, f32, f32)> = ctx.reglas
+        .iter()
+        .filter(|r| {
+            r.y > y_ant + 1.0
+                && r.y < y_sig - 1.0
+                && (r.x1 - r.x0) >= 150.0
+        })
+        .map(|r| (r.y, r.x0, r.x1))
+        .collect();
+    niveles.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // Niveles distintos (3 pt) con el vano x del
+    // grupo: (y, x0 mínimo, x1 máximo).
+    let mut grupos: Vec<(f32, f32, f32)> = Vec::new();
+    for (y, x0, x1) in niveles {
+        if let Some(g) = grupos.last_mut() {
+            if y - g.0 <= 3.0 {
+                g.1 = g.1.min(x0);
+                g.2 = g.2.max(x1);
+                continue;
+            }
+        }
+        grupos.push((y, x0, x1));
+    }
+    // ¿Algún par de niveles seguidos cierra un
+    // marco por abajo (un lado vertical termina
+    // en él, dentro de su vano) y abre otro por
+    // arriba (un lado vertical empieza en él)?
+    let doble_borde = grupos.windows(2).any(|par| {
+        let (ya, xa0, xa1) = par[0];
+        let (yb, xb0, xb1) = par[1];
+        let cierra = ctx.reglas_v.iter().any(|v| {
+            (v.y1 - ya).abs() <= 1.5
+                && v.x >= xa0 - 6.0
+                && v.x <= xa1 + 6.0
+        });
+        let abre = ctx.reglas_v.iter().any(|v| {
+            (v.y0 - yb).abs() <= 1.5
+                && v.x >= xb0 - 6.0
+                && v.x <= xb1 + 6.0
+        });
+        cierra && abre
+    });
+    if doble_borde {
+        if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
+            eprintln!(
+                "[region] corte en L{} (region L{}..L{}): doble borde niveles={:?}",
+                j,
+                i,
+                j - 1,
+                grupos
+                    .iter()
+                    .map(|g| (g.0 * 10.0).round() / 10.0)
+                    .collect::<Vec<_>>()
+            );
+        }
+        return None;
+    }
+    // (v0.47, WD) Borde superior de un marco: un
+    // solo nivel ancho entre dos renglones en el
+    // que EMPIEZAN lados verticales (de al menos
+    // 15 pt, los lados de una tabla) sin que
+    // ninguno TERMINE es el borde superior de una
+    // tabla nueva: lo de arriba es el bloque
+    // anterior (título, datos de encabezado), no
+    // una fila de la tabla. Sin este corte, la
+    // región tragaba el bloque superior junto con
+    // la tabla (la boleta: el encabezado
+    // SISTEMA/NOMBRE entraba en la tabla de
+    // calificaciones). No corta en una divisoria
+    // interior: ahí los lados de arriba TERMINAN
+    // y los de abajo empiezan. Y el marco tiene
+    // que ser de una tabla de 2+ columnas: al
+    // menos un lado que empieza en el nivel tiene
+    // que caer ESTRICTAMENTE DENTRO del vano del
+    // nivel (una divisoria interior, no un borde
+    // exterior). Un marco de una sola columna (el
+    // borde superior del cuadro de una figura,
+    // con solo sus dos lados exteriores) no es
+    // una tabla nueva: cortar ahí parte el bloque
+    // figura+pie y la mitad sola ya no forma
+    // tabla (Cosmos: el cuadro «Hoy» de la
+    // figura 7.5, con solo sus lados en 419,9 y
+    // 581,9, partía el bloque Pangaea/Hoy). Y no
+    // corta si un
+    // lado vertical CRUZA el hueco entre los dos
+    // renglones (empieza por encima del renglón
+    // anterior y termina por debajo del
+    // siguiente, a la altura de los fragmentos
+    // de la rejilla que la región lleva hasta
+    // ahí): ese lado ata los dos renglones a la
+    // misma rejilla, y el nivel es interior a
+    // la tabla, no su borde superior (la boleta:
+    // el borde superior de la casilla FOLIO, a
+    // la misma altura que la fila 3er de
+    // calificaciones, con los lados de
+    // calificaciones cruzando el hueco; y el
+    // borde inferior de la fila 3er, con los
+    // mismos lados cruzándolo). El vano del
+    // nivel no basta para decidirlo: el nivel
+    // pertenece a una casilla lateral estrecha
+    // mientras la rejilla que lo cruza es la de
+    // la tabla principal, fuera de ese vano. Y
+    // el vano de los dos renglones tampoco
+    // basta: las filas 2do/3er/PROMEDIO son de
+    // un solo segmento (solo el marcador «3er»,
+    // las celdas van vacías) y su vano no cubre
+    // los lados de la tabla; vale el vano de
+    // las anclas de la región, que es el vano
+    // de la rejilla.
+    let (mut xmin_hueco, mut xmax_hueco) =
+        (f32::INFINITY, 0.0f32);
+    for k in i..=j {
+        if k < ctx.lineas.len()
+            && (ctx.es_ancla[k] || k == j - 1 || k == j)
+        {
+            let l = &ctx.lineas[k];
+            xmin_hueco = xmin_hueco.min(l.x);
+            for f in &l.fragmentos {
+                xmin_hueco = xmin_hueco.min(f.x);
+                xmax_hueco =
+                    xmax_hueco.max(f.x + f.ancho);
+            }
+        }
+    }
+    let cruza_hueco = xmin_hueco.is_finite()
+        && ctx.reglas_v.iter().any(|v| {
+            v.x >= xmin_hueco - 6.0
+                && v.x <= xmax_hueco + 6.0
+                && v.y0 <= y_ant - 1.5
+                && v.y1 >= y_sig + 1.5
+        });
+    let abre_marco = grupos.iter().any(|(y, xa0, xa1)| {
+        let abre = ctx.reglas_v.iter().any(|v| {
+            (v.y0 - *y).abs() <= 1.5
+                && v.x > *xa0 + 3.0
+                && v.x < *xa1 - 3.0
+                && v.y1 - v.y0 >= 15.0
+        });
+        let cierra = ctx.reglas_v.iter().any(|v| {
+            (v.y1 - *y).abs() <= 1.5
+                && v.x >= *xa0 - 6.0
+                && v.x <= *xa1 + 6.0
+        });
+        abre && !cierra && !cruza_hueco
+    });
+    if abre_marco && !fila_continua {
+        if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
+            eprintln!(
+                "[region] corte en L{} (region L{}..L{}): borde superior marco niveles={:?}",
+                j,
+                i,
+                j - 1,
+                grupos
+                    .iter()
+                    .map(|g| (g.0 * 10.0).round() / 10.0)
+                    .collect::<Vec<_>>()
+            );
+            // (v0.47, WD, diagnóstico) Verticales
+            // que empiezan en cada nivel.
+            for (y, xa0, xa1) in &grupos {
+                let empieza: Vec<f32> = ctx.reglas_v
+                    .iter()
+                    .filter(|v| {
+                        (v.y0 - *y).abs() <= 1.5
+                            && v.x >= *xa0 - 6.0
+                            && v.x <= *xa1 + 6.0
+                            && v.y1 - v.y0 >= 15.0
+                    })
+                    .map(|v| (v.x * 10.0).round() / 10.0)
+                    .collect();
+                eprintln!(
+                    "[region] marco nivel={:.1} vano=[{:.1},{:.1}] empiezan={:?}",
+                    y, xa0, xa1, empieza
+                );
+            }
+        }
+        return None;
+    }
+}
+// (v0.47, WD) La divisoria interna se mide con
+// las reglas entre las dos bases (sin el margen
+// de 1 pt del doble borde: la divisoria del
+// encabezado cae 0,3 pt bajo la última base del
+// encabezado) y con la rejilla que continúa por
+// debajo de ella.
+{
+    let y_ant = ctx.lineas[j - 1].y;
+    let y_sig = ctx.lineas[j].y;
+    divisoria_interna = ctx.reglas.iter().any(|r| {
+        r.y > y_ant
+            && r.y < y_sig - 1.0
+            && (r.x1 - r.x0) >= 150.0
+            && ctx.reglas_v.iter().any(|v| {
+                v.x > r.x0 + 3.0
+                    && v.x < r.x1 - 3.0
+                    && v.y1 - r.y >= 15.0
+                    && ((v.y0 - r.y).abs() <= 1.5
+                        || v.y0 < r.y - 1.5)
+            })
+    });
+    // (v0.47, WD) Y el renglón que sigue a la
+    // divisoria tiene que ser del mismo cuerpo que
+    // la tabla (no mayor que el mayor de la región
+    // + 1 pt): una etiqueta de figura en cuerpo
+    // mayor que el texto menudo de la tabla no es
+    // una fila más de esa tabla (Cosmos: la tabla
+    // «Polvo», en cuerpo 4,1, tragaba las etiquetas
+    // «NEBULOSAS…» en 6,2 y el cuerpo siguiente, y
+    // salía de 8 filas en vez de 3); los datos de
+    // una tabla son del mismo cuerpo que su
+    // encabezado o menores.
+    if divisoria_interna {
+        let mayor_tam = (i..j)
+            .map(|k| ctx.lineas[k].tamano)
+            .fold(0.0f32, f32::max);
+        if ctx.lineas[j].tamano > mayor_tam + 1.0 {
+            divisoria_interna = false;
+        }
+    }
+    if divisoria_interna
+        && std::env::var_os("NWISH_DEBUG_REGION").is_some()
+    {
+        eprintln!(
+            "[region] divisoria interna en L{} (region L{}..L{})",
+            j, i, j - 1
+        );
+    }
+}
+    Some((fila_continua, divisoria_interna))
+}
+
+/// (v0.97, R152) Cortes por hueco mayor que el paso de fila, línea
+/// suelta tras la tabla y cierre por regla horizontal. Extraído
+/// verbatim de `corte_region_pagina`; true = corte. Registra el
+/// hueco de la fila si no corta.
+#[allow(clippy::too_many_arguments)]
+fn corte_por_hueco_region(
+    ctx: &ContextoPagina,
+    i: usize,
+    j: usize,
+    fila_continua: bool,
+    divisoria_interna: bool,
+    huecos_region: &mut Vec<f32>,
+) -> bool {
+let hueco_y = ctx.lineas[j].y - ctx.lineas[j - 1].y;
+// Mediana del paso de la región (si ya hay muestras):
+// un hueco mucho mayor que el paso es un cambio de
+// párrafo, no una fila más (p. ej. la fecha tras la
+// última fila de la tabla, a 27 pt de un paso de 14).
+let mut huecos_ord = huecos_region.clone();
+huecos_ord
+    .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+// Paso de fila de la región: el hueco MAYOR de los
+// vistos. Los pasos entre filas son siempre mayores
+// que las sub-líneas dentro de una fila, y en una
+// región joven (una sola fila) la mediana la dominan
+// los huecos pequeños y rompería la tabla en filas
+// cuya primera línea es de un solo segmento (p. ej.
+// el título de una ponencia).
+// Límite de hueco de la región: 1.8× el paso de
+// fila, con tope de 30 pt. Un hueco mayor es un
+// cambio de párrafo, no una fila más.
+let limite_hueco = match huecos_ord.last().copied() {
+    Some(m) if huecos_ord.len() >= 2 => (1.8 * m).min(30.0),
+    _ => 30.0,
+};
+// (v0.61, R16b) Encabezado tras un hueco grande:
+// el renglón siguiente es de un solo segmento y
+// estrecho, empieza en un inicio de segmento de
+// la región, tiene su mismo tamaño y le sigue un
+// renglón ancla en esas columnas: es la última
+// línea del encabezado de la misma tabla, no un
+// cambio de párrafo (OmniDocBench Table 1: hueco
+// 13,8 entre las líneas del encabezado; el límite
+// 7,1 venía del paso interno del encabezado, no
+// del paso de fila, que es 12,5). El renglón
+// suelto tras una tabla no cumple esto: tras él
+// viene cuerpo, no un ancla en las columnas de
+// la región.
+let sigue_tabla = j + 1 < ctx.lineas.len()
+    && ctx.es_ancla[j + 1]
+    && {
+        let x_j = ctx.lineas[j]
+            .fragmentos
+            .iter()
+            .map(|f| f.x)
+            .fold(f32::INFINITY, f32::min);
+        let ancho_j = ctx.lineas[j]
+            .fragmentos
+            .iter()
+            .map(|f| f.x + f.ancho)
+            .fold(0.0f32, f32::max)
+            - x_j;
+        let un_segmento =
+            segmentos_de_linea(
+                &ctx.lineas[j],
+                ctx.config.hueco_segmento_min_pt,
+            )
+            .len()
+                == 1;
+        let en_columna_region =
+            (i..j).any(|k| {
+                segmentos_de_linea(
+                    &ctx.lineas[k],
+                    ctx.config.hueco_segmento_min_pt,
+                )
+                .iter()
+                .any(|(x, _)| (*x - x_j).abs() <= 2.0)
+            });
+        let tam_region = ctx.lineas[i..j]
+            .iter()
+            .map(|l| l.tamano)
+            .fold(0.0f32, f32::max);
+        let mismo_tam =
+            (ctx.lineas[j].tamano - tam_region).abs()
+                <= 1.0;
+        let paso_sig =
+            ctx.lineas[j + 1].y - ctx.lineas[j].y;
+        let ancla_en_region =
+            segmentos_de_linea(
+                &ctx.lineas[j + 1],
+                ctx.config.hueco_segmento_min_pt,
+            )
+            .iter()
+            .any(|(x, _)| {
+                (i..=j).any(|k| {
+                    segmentos_de_linea(
+                        &ctx.lineas[k],
+                        ctx.config.hueco_segmento_min_pt,
+                    )
+                    .iter()
+                    .any(|(x2, _)| {
+                        (*x2 - *x).abs() <= 6.0
+                    })
+                })
+            });
+        un_segmento
+            && ancho_j <= 120.0
+            && en_columna_region
+            && mismo_tam
+            && ancla_en_region
+            && paso_sig <= 30.0
+    };
+if hueco_y > limite_hueco
+    && !divisoria_interna
+    && !sigue_tabla
+    && !fila_continua
+    && !es_flujo_dos_columnas(
+        ctx.lineas,
+        &ctx.es_ancla,
+        i,
+        j,
+        ctx.ancho_pagina,
+        ctx.config,
+    )
+{
+    // Excepción: bloque de dos columnas (firmas),
+    // donde la última línea se separa con un hueco
+    // grande por el espacio de la firma.
+    let sigue_dos_col = hueco_y < 80.0
+        && canal_dos_columnas(&ctx.lineas[i..j], ctx.config).is_some()
+        && {
+            let segs = segmentos_de_linea(&ctx.lineas[j], ctx.config.hueco_segmento_min_pt);
+            if segs.len() != 2 {
+                false
+            } else {
+                let (c0, c1) =
+                    canal_dos_columnas(&ctx.lineas[i..j], ctx.config).unwrap();
+                let fin_izq = segs[0]
+                    .1
+                    .iter()
+                    .map(|f| f.x + f.ancho)
+                    .fold(0.0f32, f32::max);
+                fin_izq < c1 && segs[1].0 > c0
+            }
+        };
+    if !sigue_dos_col {
+        if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
+            eprintln!(
+                "[region] corte en L{} (region L{}..L{}): hueco {:.1} > limite {:.1}",
+                j,
+                i,
+                j - 1,
+                hueco_y,
+                limite_hueco
+            );
+        }
+        return true;
+    }
+}
+// Una línea de un solo segmento tras un hueco mayor
+// que el paso de fila no es una fila de tabla: es un
+// párrafo suelto (la fecha tras la tabla). El paso de
+// fila es el hueco MAYOR de la región: los pasos
+// entre filas son siempre mayores que las sub-líneas
+// dentro de una fila, y en una región joven (una sola
+// fila) la mediana la dominan los huecos pequeños.
+// (v0.47, WD) El corte solo se aplica a un renglón
+// ESTRECHO (80 pt como mucho) o que cae en una
+// columna que la región ya usa (su inicio coincide
+// con el de un segmento de la región, a 2 pt): un
+// renglón ancho de un solo segmento que NO cae en
+// columna es el título del bloque (la boleta:
+// «BOLETA DE EVALUACIÓN», 120-145 pt, a 3,2-3,4 pt
+// de la columna más cercana, tras un hueco de 14,5
+// pt sobre un paso de 8,8, y la región se partía
+// ahí en pp. 7-12 y no en pp. 1-6), no un párrafo
+// suelto; un resto suelto es estrecho (la fecha
+// tras una tabla, la continuación de una columna:
+// Cosmos, «Tierra y el Sol).», 54 pt, tras un
+// hueco de 11,7 sobre un paso de 6,8) o cae en
+// columna (Cosmos, «supernovas muy distantes a
+// la», 122 pt pero en la columna de la región, y
+// sin el corte la región tragaba el recuadro y se
+// perdía su tabla).
+if !ctx.es_ancla[j] {
+    if let Some(mayor) = huecos_ord.last().copied() {
+        let ancho_j = ctx.lineas[j]
+            .fragmentos
+            .iter()
+            .map(|f| f.x + f.ancho)
+            .fold(0.0f32, f32::max)
+            - ctx.lineas[j]
+                .fragmentos
+                .iter()
+                .map(|f| f.x)
+                .fold(f32::INFINITY, f32::min);
+        let x_j = ctx.lineas[j]
+            .fragmentos
+            .iter()
+            .map(|f| f.x)
+            .fold(f32::INFINITY, f32::min);
+        // (v0.47, WD) Inicios de SEGMENTO, no de
+        // fragmento: un fragmento es un racimo de
+        // glifos dentro de una palabra («EMA» de
+        // «SISTEMA», a 235,0) y coincide por azar
+        // con el título centrado (233,3); el inicio
+        // de un segmento es el inicio de un tramo de
+        // texto tras un hueco, y es lo que marca una
+        // columna.
+        let en_columna_region = {
+            let segs_j = segmentos_de_linea(
+                &ctx.lineas[j],
+                ctx.config.hueco_segmento_min_pt,
+            );
+            let x_seg_j = segs_j
+                .first()
+                .map(|(x, _)| *x)
+                .unwrap_or(x_j);
+            (i..j).any(|k| {
+                segmentos_de_linea(
+                    &ctx.lineas[k],
+                    ctx.config.hueco_segmento_min_pt,
+                )
+                .iter()
+                .any(|(x, _)| (*x - x_seg_j).abs() <= 2.0)
+            })
+        };
+        if huecos_ord.len() >= 2
+            && hueco_y > 1.3 * mayor
+            && (ancho_j <= 80.0 || en_columna_region)
+            && !divisoria_interna
+            && !sigue_tabla
+            && !es_flujo_dos_columnas(
+                ctx.lineas,
+                &ctx.es_ancla,
+                i,
+                j,
+                ctx.ancho_pagina,
+                ctx.config,
+            )
+        {
+            if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
+                eprintln!(
+                    "[region] corte en L{} (region L{}..L{}): 1-seg hueco {:.1} > 1.3*{:.1}",
+                    j,
+                    i,
+                    j - 1,
+                    hueco_y,
+                    mayor
+                );
+            }
+            return true;
+        }
+    }
+}
+// (v0.61, R16) Cierre de tabla: una línea de un solo
+// segmento a todo lo ancho tras una regla horizontal
+// que cierra la tabla no es una fila: es el párrafo
+// que sigue a la tabla. La regla es el borde
+// inferior dibujado (cubre el vano de las anclas) y
+// la línea es texto corrido (un segmento que cubre
+// el vano entero, no una fila, que lleva un segmento
+// por columna). Sin esto, el cierre de oficio-1
+// («Con estos tres capítulos…») se pegaba en la
+// última celda de «Pares de apriete». Una fila de
+// una sola celda no dispara el corte: no cubre el
+// vano entero.
+if !ctx.es_ancla[j] && j > i {
+    let segs_j = segmentos_de_linea(
+        &ctx.lineas[j],
+        ctx.config.hueco_segmento_min_pt,
+    );
+    if segs_j.len() == 1 {
+        let (mut smin, mut smax) = (f32::INFINITY, 0.0f32);
+        let mut n_ancla = 0usize;
+        for k in i..j {
+            if ctx.es_ancla[k] {
+                n_ancla += 1;
+                for f in &ctx.lineas[k].fragmentos {
+                    smin = smin.min(f.x);
+                    smax = smax.max(f.x + f.ancho);
+                }
+            }
+        }
+        if n_ancla >= 2 && smin.is_finite() {
+            let x0_j = ctx.lineas[j]
+                .fragmentos
+                .iter()
+                .map(|f| f.x)
+                .fold(f32::INFINITY, f32::min);
+            let x1_j = ctx.lineas[j]
+                .fragmentos
+                .iter()
+                .map(|f| f.x + f.ancho)
+                .fold(0.0f32, f32::max);
+            let ancho_vano = smax - smin;
+            let cierra_tabla = x0_j <= smin + 6.0
+                && x1_j - x0_j >= 0.8 * ancho_vano
+                && ctx.reglas.iter().any(|r| {
+                    r.y > ctx.lineas[j - 1].y
+                        && r.y < ctx.lineas[j].y
+                        && r.x0 <= smin + 6.0
+                        && r.x1 >= smax - 6.0
+                });
+            if cierra_tabla {
+                if std::env::var_os("NWISH_DEBUG_REGION")
+                    .is_some()
+                {
+                    eprintln!(
+                        "[region] corte en L{} (region L{}..L{}): cierre de tabla por regla",
+                        j, i, j - 1
+                    );
+                }
+                return true;
+            }
+        }
+    }
+}
+huecos_region.push(hueco_y);
+    false
+}
+
+fn corte_region_pagina(
+    ctx: &ContextoPagina,
+    i: usize,
+    j: usize,
+    en_columna: bool,
+    huecos_region: &mut Vec<f32>,
+) -> bool {
+    if j > i {
+        if !en_columna {
+            if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
+                let texto: String = ctx.lineas[j]
+                    .fragmentos
+                    .iter()
+                    .map(|f| f.texto.as_str())
+                    .collect::<Vec<_>>()
+                    .join("");
+                // (v0.47, WD, diagnóstico) Span de anclas de
+                // la región, para ver por qué falla el vano.
+                let (mut smin, mut smax) =
+                    (f32::INFINITY, 0.0f32);
+                for k in i..j {
+                    if ctx.es_ancla[k] {
+                        for f in &ctx.lineas[k].fragmentos {
+                            smin = smin.min(f.x);
+                            smax = smax.max(f.x + f.ancho);
+                        }
+                    }
+                }
+                eprintln!(
+                    "[region] corte en L{} (region L{}..L{}): sin columna x0={:.1} span_anclas=[{:.1},{:.1}] frags={:?} {:?}",
+                    j,
+                    i,
+                    j - 1,
+                    ctx.lineas[j].x,
+                    smin,
+                    smax,
+                    ctx.lineas[j]
+                        .fragmentos
+                        .iter()
+                        .map(|f| (f.x, f.ancho))
+                        .collect::<Vec<_>>(),
+                    texto.chars().take(50).collect::<String>()
+                );
+            }
+            return true;
+        }
+        // (v0.97, R152) Fila continua y divisoria interna.
+        let Some((fila_continua, divisoria_interna)) =
+            divisoria_interna_region(ctx, i, j)
+        else {
+            return true;
+        };
+        // (v0.97, R152) Cortes por hueco y cierre de tabla.
+        if corte_por_hueco_region(
+            ctx,
+            i,
+            j,
+            fila_continua,
+            divisoria_interna,
+            huecos_region,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extender_region_pagina(ctx: &ContextoPagina, i: usize) -> usize {
+    let mut j = i;
+    // (v0.97, R152) Columnas de imagen sobre el ancla.
+    let columnas_imagen = columnas_imagen_region(ctx, i);
+    // Huecos entre líneas consecutivas de la región, para saber
+    // cuál es el paso normal de sus filas.
+    let mut huecos_region: Vec<f32> = Vec::new();
+    while j < ctx.lineas.len() {
+        // (v0.97, R152) Pertenencia de la línea a la región.
+        let en_columna = linea_en_columna_region(ctx, i, j, &columnas_imagen);
+        // (v0.97, R152) Cortes de la región.
+        if corte_region_pagina(ctx, i, j, en_columna, &mut huecos_region) {
+            break;
+        }
+        j += 1;
+    }
+        j
+}
+
+/// (v0.97, R152) Una subregión de la región: destino (tabla,
+/// columnas o párrafos degradados) y emisión de sus bloques.
+/// Extraído verbatim de `procesar_region_pagina`.
+#[allow(clippy::too_many_arguments)]
+/// (v0.97, R152) Subregión degradada a párrafos (DestinoRegion::Ninguna).
+/// Extraído verbatim de `procesar_subregion_pagina`.
+fn subregion_degradada_pagina(
+    ctx: &ContextoPagina,
+    estado: &mut EstadoPagina,
+    j: usize,
+    region: &[Linea],
+    titulo_candidato: Option<Linea>,
+) {
+    if let Some(cand) = titulo_candidato {
+        let antes = antes_tras_tabla_pagina(ctx.tam_cuerpo, estado.prev_fin, &cand);
+        estado.bloques.extend(lineas_a_parrafos(
+            std::slice::from_ref(&cand),
+            estado.listas,
+            estado.muestras_paso,
+            estado.muestras_despues,
+            estado.muestras_despues_lista,
+            estado.primera_info,
+            Some((region[0].y, region[0].tamano, false)),
+            ctx.ancho_pagina / 2.0,
+            ctx.factor_paso,
+            antes,
+            ctx.degradados,
+            ctx.rellenos,
+            ctx.bordes_imagen,
+            ctx.margenes,
+            ctx.config,
+            ctx.tam_cuerpo,
+        ));
+        estado.prev_fin = Some((cand.y, cand.tamano, false));
+    }
+    estado.reporte.regiones_degradadas += 1;
+    let antes = antes_tras_tabla_pagina(ctx.tam_cuerpo, estado.prev_fin, &region[0]);
+    estado.bloques.extend(lineas_a_parrafos(
+        region,
+        estado.listas,
+        estado.muestras_paso,
+        estado.muestras_despues,
+        estado.muestras_despues_lista,
+        estado.primera_info,
+        ctx.lineas.get(j).map(|l| (l.y, l.tamano, false)),
+        ctx.ancho_pagina / 2.0,
+        ctx.factor_paso,
+        antes,
+        ctx.degradados,
+        ctx.rellenos,
+        ctx.bordes_imagen,
+        ctx.margenes,
+        ctx.config,
+        ctx.tam_cuerpo,
+    ));
+    if let Some(ult) = region.last() {
+        estado.prev_fin = Some((ult.y, ult.tamano, false));
+    }
+    }
+
+    /// (v0.97, R152) Subregión de texto corrido en columnas
+/// (DestinoRegion::Columnas): cada columna como párrafos en orden de
+/// lectura. Extraído verbatim de `procesar_subregion_pagina`.
+fn subregion_columnas_pagina(
+    ctx: &ContextoPagina,
+    estado: &mut EstadoPagina,
+    j: usize,
+    region: &[Linea],
+    cols: Vec<Vec<Linea>>,
+    titulo_candidato: Option<Linea>,
+) {
+    // Texto corrido a dos columnas (v0.20): cada columna
+    // sale como párrafos en orden de lectura (izquierda
+    // y luego derecha). La candidata a título, si la
+    // hay, sale antes como párrafo normal.
+    if let Some(cand) = titulo_candidato {
+        let antes = antes_tras_tabla_pagina(ctx.tam_cuerpo, estado.prev_fin, &cand);
+        estado.bloques.extend(lineas_a_parrafos(
+            std::slice::from_ref(&cand),
+            estado.listas,
+            estado.muestras_paso,
+            estado.muestras_despues,
+            estado.muestras_despues_lista,
+            estado.primera_info,
+            Some((region[0].y, region[0].tamano, false)),
+            ctx.ancho_pagina / 2.0,
+            ctx.factor_paso,
+            antes,
+            ctx.degradados,
+            ctx.rellenos,
+            ctx.bordes_imagen,
+            ctx.margenes,
+            ctx.config,
+            ctx.tam_cuerpo,
+        ));
+        estado.prev_fin = Some((cand.y, cand.tamano, false));
+    }
+    estado.reporte.columnas_texto += 1;
+    // (v0.31) Sección real a N columnas: los párrafos
+    // de las columnas van dentro de una sección Word
+    // a N columnas (w:cols) en vez de a una columna a
+    // todo lo ancho; al terminar se vuelve a 1 columna.
+    // (v0.39) Antes solo con exactamente 2 columnas
+    // ("el caso del libro"); con más se apilaban los
+    // párrafos a todo lo ancho y la página salía
+    // aplanada (Cosmos p150: 3 columnas estrechas
+    // convertidas en 3 párrafos anchos apilados).
+    // Solo si TODAS las columnas llevan flujo (ver
+    // todas_columnas_con_flujo): una columna extraña
+    // corta (el pie de una figura en la columna
+    // lateral) no convierte el cuerpo en 3 columnas.
+    let n_columnas = cols.len();
+    let seccion_columnas =
+        n_columnas >= 2 && todas_columnas_con_flujo(&cols);
+    if seccion_columnas {
+        // El hueco de la sección es el menor entre
+        // columnas consecutivas (w:cols lleva un solo
+        // espacio para todas).
+        let espacio = cols
+            .windows(2)
+            .map(|w| hueco_entre_columnas(&w[0], &w[1]))
+            .fold(f32::INFINITY, f32::min);
+        let espacio = if espacio.is_finite() { espacio } else { 18.0 };
+        let y_abre = cols[0].first().map(|l| l.y - 0.5).unwrap_or(region[0].y);
+        estado.bloques.push((
+            Bloque::CambioColumnas {
+                num: n_columnas as u32,
+                espacio_pt: espacio,
+                ancho_pt: ctx.ancho_pagina,
+                alto_pt: ctx.alto_pagina,
+                minimo: false,
+            },
+            y_abre,
+        ));
+    }
+    // (v0.42, punto 3) Reapertura tras figura: si la
+    // sección completa se vetó por una columna corta
+    // (pie de figura en columna lateral), se reabre
+    // solo el tramo donde el cuerpo sigue siendo
+    // multicolumna (ver reapertura_tras_figura). Sin
+    // tramo no se inventa ninguna sección: si el
+    // cuerpo que sigue es de una columna, sale a una
+    // columna como antes.
+    let reapertura = if seccion_columnas {
+        None
+    } else {
+        reapertura_tras_figura(&cols)
+    };
+    let mut primero = true;
+    // Lotes de párrafos por columna, en orden de
+    // emisión (los mismos que antes; solo se recogen
+    // para poder insertar la reapertura).
+    let mut lotes: Vec<Vec<(Bloque, f32)>> = Vec::new();
+    for col in &cols {
+        let antes = if primero {
+            antes_tras_tabla_pagina(ctx.tam_cuerpo, estado.prev_fin, &col[0])
+        } else {
+            0.0
+        };
+        lotes.push(lineas_a_parrafos(
+            col,
+            estado.listas,
+            estado.muestras_paso,
+            estado.muestras_despues,
+            estado.muestras_despues_lista,
+            estado.primera_info,
+            ctx.lineas.get(j).map(|l| (l.y, l.tamano, false)),
+            ctx.ancho_pagina / 2.0,
+            ctx.factor_paso,
+            antes,
+            ctx.degradados,
+            ctx.rellenos,
+            ctx.bordes_imagen,
+            ctx.margenes,
+            ctx.config,
+            ctx.tam_cuerpo,
+        ));
+        if let Some(ult) = col.last() {
+            estado.prev_fin = Some((ult.y, ult.tamano, false));
+        }
+        primero = false;
+    }
+    // Párrafo del tramo de reapertura: de una columna
+    // fuerte (las débiles —pies— nunca entran) cuya
+    // última baseline se adentra ≥40 pt en el tramo
+    // y que empieza antes de que el tramo termine.
+    // Un párrafo que solo roza el inicio del tramo
+    // (termina justo al empezar) no es del tramo.
+    // La sección se abre antes del primer párrafo
+    // del tramo y se cierra tras el último: el
+    // escritor adosa el sectPr al último párrafo
+    // del tramo (ver docx_salida.rs, v0.36). Si el
+    // tramo tiene un solo párrafo no se abre nada:
+    // una sección de N columnas con un solo párrafo
+    // lo estrecharía sin necesidad.
+    let (idx_abrir, idx_cerrar, y_abre_tramo, y_cierra_tramo) =
+        match &reapertura {
+            Some((fuertes, _, y_ini, y_fin)) => {
+                let en_tramo =
+                    |lote: usize, b: &Bloque, y: f32| -> bool {
+                        if !fuertes.contains(&lote) {
+                            return false;
+                        }
+                        // Solo cuerpo: un pie o un
+                        // párrafo vacío no abre ni
+                        // cierra el tramo (ver
+                        // es_parrafo_tramo).
+                        if !es_parrafo_tramo(b) {
+                            return false;
+                        }
+                        let fin_y = match b {
+                            Bloque::Parrafo { fin, .. } => fin.0,
+                            _ => y,
+                        };
+                        fin_y >= *y_ini + 40.0 && y <= *y_fin
+                    };
+                let mut primero_tramo: Option<((usize, usize), f32)> =
+                    None;
+                let mut ultimo_tramo: Option<((usize, usize), f32)> =
+                    None;
+                for (li, lote) in lotes.iter().enumerate() {
+                    for (pi, (b, y)) in lote.iter().enumerate() {
+                        if en_tramo(li, b, *y) {
+                            if primero_tramo.is_none() {
+                                primero_tramo =
+                                    Some(((li, pi), *y));
+                            }
+                            let fin_y = match b {
+                                Bloque::Parrafo { fin, .. } => fin.0,
+                                _ => *y,
+                            };
+                            ultimo_tramo =
+                                Some(((li, pi), fin_y));
+                        }
+                    }
+                }
+                match (primero_tramo, ultimo_tramo) {
+                    (Some((p, y_abre)), Some((u, y_fin_tramo)))
+                        if p != u =>
+                    {
+                        (Some(p), Some(u), y_abre, y_fin_tramo)
+                    }
+                    _ => (None, None, 0.0, 0.0),
+                }
+            }
+            None => (None, None, 0.0, 0.0),
+        };
+    for (li, lote) in lotes.into_iter().enumerate() {
+        for (pi, (b, y)) in lote.into_iter().enumerate() {
+            if idx_abrir == Some((li, pi)) {
+                let (fuertes, espacio, _, _) =
+                    reapertura.as_ref().unwrap();
+                estado.bloques.push((
+                    Bloque::CambioColumnas {
+                        num: fuertes.len() as u32,
+                        espacio_pt: *espacio,
+                        ancho_pt: ctx.ancho_pagina,
+                        alto_pt: ctx.alto_pagina,
+                        minimo: false,
+                    },
+                    y_abre_tramo - 0.5,
+                ));
+            }
+            estado.bloques.push((b, y));
+            if idx_cerrar == Some((li, pi)) {
+                estado.bloques.push((
+                    Bloque::CambioColumnas {
+                        num: 1,
+                        espacio_pt: 18.0,
+                        ancho_pt: ctx.ancho_pagina,
+                        alto_pt: ctx.alto_pagina,
+                        minimo: false,
+                    },
+                    y_cierra_tramo + 0.5,
+                ));
+            }
+        }
+    }
+    if seccion_columnas {
+        let y_cierra = region.last().map(|l| l.y + 0.5).unwrap_or(region[0].y);
+        estado.bloques.push((
+            Bloque::CambioColumnas {
+                num: 1,
+                espacio_pt: 18.0,
+                ancho_pt: ctx.ancho_pagina,
+                alto_pt: ctx.alto_pagina,
+                minimo: false,
+            },
+            y_cierra,
+        ));
+    }
+    if let Some(ult) = region.last() {
+        estado.prev_fin = Some((ult.y, ult.tamano, false));
+    }
+}
+
+fn procesar_subregion_pagina(
+    ctx: &ContextoPagina,
+    estado: &mut EstadoPagina,
+    i: usize,
+    j: usize,
+    idx_sub: usize,
+    sub_vec: Vec<Linea>,
+    titulo_candidato: &Option<Linea>,
+    previas_banda: &[Linea],
+) {
+    let es_primera = idx_sub == 0;
+    let titulo_candidato = if es_primera {
+        titulo_candidato.clone()
+    } else {
+        None
+    };
+    let region_vec = sub_vec;
+    let region: &[Linea] = &region_vec;
+    if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
+        let primera: String = region
+            .first()
+            .map(|l| {
+                l.fragmentos
+                    .iter()
+                    .map(|f| f.texto.as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default();
+        let ultima: String = region
+            .last()
+            .map(|l| {
+                l.fragmentos
+                    .iter()
+                    .map(|f| f.texto.as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default();
+        eprintln!(
+            "[region] region L{}..L{} ({} lineas) {:?} -> {:?}",
+            i,
+            j.saturating_sub(1),
+            region.len(),
+            primera.chars().take(40).collect::<String>(),
+            ultima.chars().take(40).collect::<String>()
+        );
+    }
+    let y_region = region[0].y;
+    // (v0.85, R126) Las previas de banda solo encabezan
+    // la región si esta se clasifica como flujo en
+    // columnas: ante una tabla real serían celdas
+    // inventadas (medido sin esta guarda: pesado
+    // presentes 94,6→94,3%). Sonda de clasificación
+    // sin efectos (las muestras se truncan) y llamada
+    // real sobre la región elegida; si no es columnas,
+    // las previas salen como párrafos antes, como
+    // antes de R126.
+    let mut region_con_previas: Vec<Linea> = Vec::new();
+    let destino = if es_primera && !previas_banda.is_empty() {
+        let n_muestras = estado.muestras_interlineado.len();
+        let sonda = region_a_tabla(
+            region,
+            &ctx.columnas,
+            ctx.ancho_pagina,
+            ctx.reglas,
+            ctx.reglas_v,
+            ctx.rellenos,
+            ctx.degradados,
+            titulo_candidato.clone(),
+            estado.muestras_interlineado,
+            ctx.bandas_pagina,
+            ctx.config,
+        );
+        estado.muestras_interlineado.truncate(n_muestras);
+        if matches!(sonda, DestinoRegion::Columnas(_)) {
+            region_con_previas.extend(previas_banda.iter().cloned());
+            region_con_previas.extend_from_slice(region);
+            region_a_tabla(
+                &region_con_previas,
+                &ctx.columnas,
+                ctx.ancho_pagina,
+                ctx.reglas,
+                ctx.reglas_v,
+                ctx.rellenos,
+                ctx.degradados,
+                titulo_candidato.clone(),
+                estado.muestras_interlineado,
+                ctx.bandas_pagina,
+                ctx.config,
+            )
+        } else {
+            let antes = antes_tras_tabla_pagina(ctx.tam_cuerpo, estado.prev_fin, &previas_banda[0]);
+            estado.bloques.extend(lineas_a_parrafos(
+                &previas_banda,
+                estado.listas,
+                estado.muestras_paso,
+                estado.muestras_despues,
+                estado.muestras_despues_lista,
+                estado.primera_info,
+                Some((region[0].y, region[0].tamano, true)),
+                ctx.ancho_pagina / 2.0,
+                ctx.factor_paso,
+                antes,
+                ctx.degradados,
+                ctx.rellenos,
+                ctx.bordes_imagen,
+                ctx.margenes,
+                ctx.config,
+                ctx.tam_cuerpo,
+            ));
+            if let Some(ult) = previas_banda.last() {
+                estado.prev_fin = Some((ult.y, ult.tamano, false));
+            }
+            sonda
+        }
+    } else {
+        region_a_tabla(
+            region,
+            &ctx.columnas,
+            ctx.ancho_pagina,
+            ctx.reglas,
+            ctx.reglas_v,
+            ctx.rellenos,
+            ctx.degradados,
+            if es_primera { titulo_candidato.clone() } else { None },
+            estado.muestras_interlineado,
+            ctx.bandas_pagina,
+            ctx.config,
+        )
+    };
+    match destino {
+        DestinoRegion::Tabla(tabla) => {
+            // Si la candidata no se aceptó como título, sale
+            // como párrafo normal antes de la tabla.
+            let aceptado =
+                matches!(&tabla, Bloque::Tabla { titulo: Some(_), .. });
+            if !aceptado {
+                if let Some(cand) = titulo_candidato {
+                    let antes = antes_tras_tabla_pagina(ctx.tam_cuerpo, estado.prev_fin, &cand);
+                    estado.bloques.extend(lineas_a_parrafos(
+                        std::slice::from_ref(&cand),
+                        estado.listas,
+                        estado.muestras_paso,
+                        estado.muestras_despues,
+                        estado.muestras_despues_lista,
+                        estado.primera_info,
+                        Some((region[0].y, region[0].tamano, true)),
+                        ctx.ancho_pagina / 2.0,
+                        ctx.factor_paso,
+                        antes,
+                        ctx.degradados,
+                        ctx.rellenos,
+                        ctx.bordes_imagen,
+                        ctx.margenes,
+                        ctx.config,
+                        ctx.tam_cuerpo,
+                    ));
+                    estado.prev_fin = Some((cand.y, cand.tamano, false));
+                }
+            }
+            estado.reporte.tablas += 1;
+            if let Bloque::Tabla { filas, .. } = &tabla {
+                estado.reporte.filas_tabla += filas.len();
+            }
+            estado.bloques.push((tabla, y_region));
+            if let Some(ult) = region.last() {
+                estado.prev_fin = Some((ult.y, ult.tamano, true));
+            }
+        }
+        DestinoRegion::Columnas(cols) => {
+            subregion_columnas_pagina(ctx, estado, j, region, cols, titulo_candidato);
+        }
+        DestinoRegion::Ninguna => {
+            subregion_degradada_pagina(ctx, estado, j, region, titulo_candidato);
+        }
+    }
+}
+
+fn procesar_region_pagina(
+    ctx: &ContextoPagina,
+    estado: &mut EstadoPagina,
+    i: usize,
+) -> usize {
+    // (v0.97, R152) Candidata a título y previas al ancla.
+    let (titulo_candidato, previa, previas_banda) =
+        apartar_previas_region(ctx, estado, i);
+    // (v0.97, R152) Extensión de la región.
+    let j = extender_region_pagina(ctx, i);
+    // (v0.47, WB-4) La previa, si la hay, encabeza la región.
+    let mut region_vec: Vec<Linea> = Vec::with_capacity(j - i + 1);
+    if let Some(p) = previa {
+        region_vec.push(p);
+    }
+    region_vec.extend_from_slice(&ctx.lineas[i..j]);
+    // (v0.62, R25) Una sola línea con varios segmentos no
+    // es una región de tabla: es una línea suelta de
+    // rótulos (los de las figuras del apéndice) o un
+    // fragmento suelto. Sin esta guarda, cada una contaba
+    // como «región degradada» (40 de las 46 de
+    // OmniDocBench) aunque su salida correcta ya son
+    // párrafos. Vuelve al texto pendiente con su candidata
+    // a título, si la hay, delante.
+    if region_vec.len() < 2 {
+        estado.texto_pendiente.extend(previas_banda);
+        if let Some(cand) = titulo_candidato {
+            estado.texto_pendiente.push(cand);
+        }
+        estado.texto_pendiente.extend(region_vec);
+        return j;
+    }
+    // (v0.82, R113) Región mixta cuerpo+tabla: se parte
+    // por banda y cada parte sigue su camino; si no es
+    // mixta, una sola subregión como antes.
+    let subregiones: Vec<Vec<Linea>> =
+        partir_region_mixta(&region_vec, ctx.bandas_pagina, ctx.config)
+            .unwrap_or_else(|| vec![region_vec.clone()]);
+    for (idx_sub, sub_vec) in subregiones.into_iter().enumerate() {
+        procesar_subregion_pagina(
+            ctx,
+            estado,
+            i,
+            j,
+            idx_sub,
+            sub_vec,
+            &titulo_candidato,
+            &previas_banda,
+        );
+    }
+    j
+}
+
 fn reconstruir_pagina(
     lineas: &[Linea],
     ancho_pagina: f32,
@@ -3706,1711 +5721,85 @@ fn reconstruir_pagina(
     // entera (antes de partir en grupos de columna).
     bandas_pagina: &[(f32, f32)],
 ) -> (Vec<(Bloque, f32)>, ReporteReconstruccion) {
-    let mut reporte = ReporteReconstruccion::default();
-    // Orden de líneas para la maquinaria geométrica (v0.14): las líneas
-    // llegan en orden de estructura (lectura lógica), pero la detección
-    // de tablas es geométrica y necesita las líneas ordenadas por y.
-    // Una fila de tabla tiene sus celdas a distintas alturas (la celda
-    // de la hora va centrada en vertical) y con el orden del árbol la y
-    // sube y baja entre líneas seguidas: el escaneo de regiones se
-    // rompía y el simposio pasaba de 4 tablas a 11. Si el grupo trae
-    // líneas de tabla (2+ segmentos, sin marcador de lista) y la y no
-    // es monótona, se ordena por y; si no hay tablas, o la y ya es
-    // monótona, se respeta el orden de estructura. En diapositivas no
-    // hay regiones (sin_tablas) y no se reordena nunca.
-    let lineas_por_y: Vec<Linea>;
-    let lineas: &[Linea] = if !sin_tablas {
-        let hay_tabla = lineas.iter().any(|l| {
-            segmentos_de_linea(l, config.hueco_segmento_min_pt).len() >= 2 && marcador_de_linea(l, config).is_none()
-        });
-        let y_monotona = lineas
-            .windows(2)
-            .all(|w| w[0].y <= w[1].y + 2.5);
-        if hay_tabla && !y_monotona {
-            let mut v = lineas.to_vec();
-            v.sort_by(|a, b| {
-                a.y.partial_cmp(&b.y)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
-            });
-            lineas_por_y = v;
-            &lineas_por_y
-        } else {
-            lineas
-        }
-    } else {
-        lineas
+    // (v0.97, R152) Orden de líneas y tamaño del cuerpo.
+    let (lineas_cow, tam_cuerpo) = lineas_ordenadas_pagina(lineas, sin_tablas, config);
+    let lineas: &[Linea] = &lineas_cow;
+    // (v0.97, R152) Tarjetas de degradado y de rectángulo sólido.
+    let (degradados_cow, rellenos_cow, mut cajas_tarjeta) = filtrar_tarjetas_pagina(
+        lineas,
+        rellenos,
+        degradados,
+        bordes_imagen,
+        ancho_pagina,
+        alto_pagina,
+        sin_tablas,
+    );
+    // (v0.97, R152) Columnas, anclas y paso de renglón.
+    let (columnas, es_ancla, factor_paso) = columnas_y_paso_pagina(lineas, config);
+    // (v0.97, R152) Contexto y estado de la página: lo que antes eran
+    // parámetros y variables sueltas del bucle de regiones.
+    let ctx = ContextoPagina {
+        lineas,
+        ancho_pagina,
+        alto_pagina,
+        reglas,
+        reglas_v,
+        rellenos: &rellenos_cow,
+        degradados: &degradados_cow,
+        bordes_imagen,
+        margenes,
+        sin_tablas,
+        config,
+        cajas_fondo,
+        bandas_pagina,
+        tam_cuerpo,
+        factor_paso,
+        columnas,
+        es_ancla,
     };
-    // (v0.39) Tamaño del cuerpo de esta página (modal): el umbral de
-    // título es relativo a él (ver tamano_cuerpo_pagina). Se pasa a
-    // lineas_a_parrafos para que un cuerpo de diapositiva (20–32 pt)
-    // no salga como Heading 1.
-    let tam_cuerpo = tamano_cuerpo_pagina(lineas, true);
-    // (v0.43, punto 6b) Tarjetas de degradado: en diapositivas
-    // (`sin_tablas`), un degradado con texto encima es una tarjeta
-    // y sale como forma anclada detrás del texto (ver
-    // `formas_tarjeta`); no se pasa como sombreado de
-    // párrafo, porque el sombreado pintaría una banda de ancho
-    // completo con el color dominante aproximado en vez de la caja
-    // medida (la portada del Cosmos: C9CCCE a todo lo ancho en vez
-    // de la caja de ~150 pt del título). En páginas normales la
-    // forma no se puede anclar y el degradado sigue como sombreado.
-    // (v0.46, WF) Igual para los rectángulos sólidos (ver
-    // `es_tarjeta_relleno`): la caja gris de la portada es un `re`
-    // sólido, no un degradado. Las cajas de las tarjetas se guardan
-    // para el post-pase de texto claro (un texto claro sobre una
-    // tarjeta conserva su color: la tarjeta es su fondo).
-    let degradados_filtrados: Vec<crate::pdf_entrada::Degradado>;
-    let rellenos_filtrados: Vec<crate::pdf_entrada::Relleno>;
-    let mut cajas_tarjeta: Vec<(f32, f32, f32, f32)> = Vec::new();
-    // (v0.47, WF) Centros e imágenes comunes de las tarjetas: los
-    // dos filtros (degradados y rellenos) usan los mismos.
-    let centros_tarjeta: Vec<(f32, f32)> = lineas
-        .iter()
-        .flat_map(|l| l.fragmentos.iter())
-        .map(|f| (f.x + f.ancho / 2.0, f.y - f.tamano / 2.0))
-        .collect();
-    let imagenes_tarjeta: Vec<(f32, f32, f32, f32)> = bordes_imagen
-        .iter()
-        .map(|(x0, x1, y0, y1)| (*x0, *y0, *x1, *y1))
-        .collect();
-    let degradados: &[crate::pdf_entrada::Degradado] = if sin_tablas {
-        for d in degradados.iter() {
-            if es_tarjeta_degradado(
-                d,
-                &centros_tarjeta,
-                rellenos,
-                &imagenes_tarjeta,
-                ancho_pagina,
-                alto_pagina,
-            ) {
-                cajas_tarjeta.push((d.x0, d.y0, d.x1, d.y1));
-            }
-        }
-        degradados_filtrados = degradados
-            .iter()
-            .filter(|d| {
-                !es_tarjeta_degradado(
-                    d,
-                    &centros_tarjeta,
-                    rellenos,
-                    &imagenes_tarjeta,
-                    ancho_pagina,
-                    alto_pagina,
-                )
-            })
-            .cloned()
-            .collect();
-        &degradados_filtrados
-    } else {
-        degradados
-    };
-    // (v0.46, WF) Tarjetas de rectángulo sólido: mismo filtro que
-    // para los degradados, con los mismos centros e imágenes.
-    let rellenos: &[crate::pdf_entrada::Relleno] = if sin_tablas {
-        for r in rellenos.iter() {
-            if es_tarjeta_relleno(r, &centros_tarjeta, &imagenes_tarjeta, ancho_pagina, alto_pagina) {
-                cajas_tarjeta.push(crate::reconstruccion_tablas::rect_pintado_relleno(
-                    r,
-                ));
-            }
-        }
-        rellenos_filtrados = rellenos
-            .iter()
-            .filter(|r| {
-                !es_tarjeta_relleno(r, &centros_tarjeta, &imagenes_tarjeta, ancho_pagina, alto_pagina)
-            })
-            .cloned()
-            .collect();
-        &rellenos_filtrados
-    } else {
-        rellenos
-    };
-    // Columnas globales: inicios de segmento de las líneas "ancla"
-    // (líneas con 2+ segmentos separados por huecos grandes).
-    let mut inicios_columna: Vec<f32> = Vec::new();
-    let mut es_ancla: Vec<bool> = Vec::new();
-    for linea in lineas {
-        let segs = segmentos_de_linea(linea, config.hueco_segmento_min_pt);
-        // Una línea de lista ("• Punto", "1. Paso") tiene 2 segmentos pero
-        // no es una fila de tabla.
-        let ancla = segs.len() >= 2 && marcador_de_linea(linea, config).is_none();
-        es_ancla.push(ancla);
-        if ancla {
-            for (x, _) in &segs {
-                inicios_columna.push(*x);
-            }
-        }
-    }
-    let columnas = racimos(inicios_columna, 5.0);
-    // (v0.47, WD, temporal) Volcado del bucle de regiones con
-    // NWISH_DEBUG_REGION=1: columnas de la página y líneas (y,
-    // nº de segmentos, ancla, x0, texto) para diagnosticar por qué
-    // una región se parte en una página y no en otra.
-    if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
-        eprintln!(
-            "[region] columnas: {:?}",
-            columnas
-                .iter()
-                .map(|c| (c * 10.0).round() / 10.0)
-                .collect::<Vec<_>>()
-        );
-        for (k, linea) in lineas.iter().enumerate() {
-            let segs = segmentos_de_linea(linea, config.hueco_segmento_min_pt);
-            let texto: String = linea
-                .fragmentos
-                .iter()
-                .map(|f| f.texto.as_str())
-                .collect::<Vec<_>>()
-                .join("");
-            eprintln!(
-                "[region] L{:2} y={:7.1} tam={:4.1} nseg={} ancla={} x0={:6.1} fx=[{:.1},{:.1}] {:?}",
-                k,
-                linea.y,
-                linea.tamano,
-                segs.len(),
-                es_ancla[k] as u8,
-                linea.x,
-                linea
-                    .fragmentos
-                    .iter()
-                    .map(|f| f.x)
-                    .fold(f32::INFINITY, f32::min),
-                linea
-                    .fragmentos
-                    .iter()
-                    .map(|f| f.x + f.ancho)
-                    .fold(0.0f32, f32::max),
-                texto.chars().take(60).collect::<String>()
-            );
-        }
-    }
-
-    // Paso de renglón medido: el menor hueco entre dos baselines
-    // seguidas del cuerpo con el mismo tamaño es el paso (los demás
-    // huecos llevan además el después del párrafo). Sirve para medir
-    // el después exacto (ver despues_de). Se mide solo con líneas del
-    // tamaño modal del cuerpo: el paso de un título (más grande) no
-    // es el del cuerpo y falsearía todos los después. Los títulos
-    // quedan fuera tomando solo tamaños hasta la mediana de la página
-    // (un título de dos líneas no puede dominar el modal).
-    let mut factor_paso = 1.2f32;
-    {
-        // Tamaño modal de las líneas de cuerpo (no anclas), entre los
-        // tamaños hasta la mediana (sin títulos).
-        let mut tamanos: Vec<f32> = lineas
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| !es_ancla[*k])
-            .map(|(_, l)| l.tamano)
-            .collect();
-        tamanos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let mediana_tam = if tamanos.is_empty() {
-            0.0
-        } else {
-            tamanos[tamanos.len() / 2]
-        };
-        let mut conteo: Vec<(i32, usize)> = Vec::new();
-        for (k, linea) in lineas.iter().enumerate() {
-            if es_ancla[k] || linea.tamano > mediana_tam {
-                continue;
-            }
-            let t = linea.tamano.round() as i32;
-            if let Some(e) = conteo.iter_mut().find(|(v, _)| *v == t) {
-                e.1 += 1;
-            } else {
-                conteo.push((t, 1));
-            }
-        }
-        let modal = conteo
-            .iter()
-            .max_by_key(|(_, n)| *n)
-            .map(|(t, _)| *t as f32)
-            .unwrap_or(0.0);
-        let mut min_razon = f32::INFINITY;
-        for k in 0..lineas.len().saturating_sub(1) {
-            if es_ancla[k] || es_ancla[k + 1] {
-                continue;
-            }
-            let (x, y) = (&lineas[k], &lineas[k + 1]);
-            if modal > 0.0
-                && ((x.tamano - modal).abs() > 0.5 || (y.tamano - modal).abs() > 0.5)
-            {
-                continue;
-            }
-            if (x.tamano - y.tamano).abs() > 0.5 || x.tamano < 6.0 {
-                continue;
-            }
-            let hueco = y.y - x.y;
-            if hueco <= 0.0 {
-                continue;
-            }
-            let razon = hueco / x.tamano;
-            if (1.0..=3.0).contains(&razon) {
-                min_razon = min_razon.min(razon);
-            }
-        }
-        if min_razon.is_finite() {
-            factor_paso = min_razon;
-        }
-    }
-    // Última base del bloque anterior: (y, tamaño, es_tabla). Sirve
-    // para medir el antes del párrafo que sigue a una tabla.
-    let mut prev_fin: Option<(f32, f32, bool)> = None;
-    // Antes del primer párrafo de un lote que sigue a una tabla.
-    // Solo para párrafos normales: un título lleva su "antes" del
-    // estilo (Heading1/2) y medirlo del hueco lo duplicaría (el hueco
-    // incluye además el pie de la tabla y la altura del renglón).
-    let antes_tras = |prev_fin: Option<(f32, f32, bool)>, primera: &Linea| -> f32 {
-        // (v0.39) Título por tamaño relativo al cuerpo de la página,
-        // no por el 13 pt absoluto de antes (un cuerpo de diapositiva
-        // a 32 pt no es un título).
-        if nivel_titulo_por_tamano(primera.tamano, tam_cuerpo).is_some() {
-            return 0.0;
-        }
-        match prev_fin {
-            Some((y_prev, tam_prev, true)) => {
-                antes_tras_tabla(primera.y - y_prev, tam_prev, primera.tamano)
-            }
-            _ => 0.0,
-        }
+    let mut estado = EstadoPagina {
+        bloques: Vec::new(),
+        texto_pendiente: Vec::new(),
+        prev_fin: None,
+        reporte: ReporteReconstruccion::default(),
+        listas: estado_listas,
+        muestras_interlineado,
+        muestras_paso,
+        muestras_despues,
+        muestras_despues_lista,
+        primera_info,
     };
 
     // Recorre las líneas: regiones de tabla y texto normal. En una
     // diapositiva no hay regiones: todo va al texto pendiente.
-    let mut bloques: Vec<(Bloque, f32)> = Vec::new();
     let mut i = 0;
-    let mut texto_pendiente: Vec<Linea> = Vec::new();
-    while i < lineas.len() {
-        if !sin_tablas && es_ancla[i] {
-            // Cierra el texto pendiente y abre una región de tabla.
-            // La última línea del texto pendiente puede ser la fila de
-            // título de la tabla (un solo segmento, sin enlace, que
-            // empieza en el borde izquierdo de la tabla): se aparta
-            // como candidata y se decide dentro de region_a_tabla; si
-            // no se acepta, sale como párrafo normal antes de la tabla.
-            let mut titulo_candidato: Option<Linea> = None;
-            // (v0.47, WB-4) La línea anterior al ancla puede ser su
-            // misma fila vista desde otra columna: se aparta igual que
-            // la candidata a título y se antepone a la región en vez
-            // de salir como párrafo. Es excluyente con la candidata a
-            // título (esta exige la misma x que el ancla; la previa
-            // exige otra columna).
-            let mut previa: Option<Linea> = None;
-            // (v0.85, R126) Racha de columnas previa al ancla.
-            let mut previas_banda: Vec<Linea> = Vec::new();
-            if !texto_pendiente.is_empty() {
-                let ultimo = texto_pendiente.last().unwrap();
-                // (v0.59, R6) La última línea no se aparta como
-                // candidata a título si continúa el párrafo de la
-                // anterior (mismo tamaño, paso normal, misma x):
-                // pertenece a su párrafo, no a la tabla. Tampoco si
-                // no puede ser título (su tamaño no llega a 1,3× el
-                // de la primera fila: el mismo criterio que
-                // `region_a_tabla` usa para aceptarla).
-                let continua_parrafo = texto_pendiente.len() >= 2 && {
-                    let prev = &texto_pendiente[texto_pendiente.len() - 2];
-                    (ultimo.tamano - prev.tamano).abs() <= 2.0
-                        && ultimo.y - prev.y <= 1.6 * prev.tamano.max(8.0)
-                        && (ultimo.x - prev.x).abs() <= 10.0
-                };
-                let es_candidato = !continua_parrafo
-                    && ultimo.tamano >= 1.3 * lineas[i].tamano
-                    && segmentos_de_linea(ultimo, config.hueco_segmento_min_pt).len() == 1
-                    && ultimo.fragmentos.iter().all(|f| f.enlace.is_none())
-                    && (ultimo.x - lineas[i].x).abs() <= 6.0;
-                // (v0.85, R126) Qué pasa: en una página a dos
-                // columnas la región arranca en la primera línea
-                // ancla (ambas columnas en la misma base), pero el
-                // flujo de columnas ya empezó antes: las primeras
-                // líneas de cada columna van desfasadas y no son
-                // ancla, así que quedaban como texto pendiente y
-                // salían como párrafos sueltos ordenados por y
-                // (columna derecha antes que el título de la
-                // izquierda: artículo, «relativa y β…» y «térmico
-                // η…» antes de «1. Introducción»). Por qué la
-                // guarda es general: la racha final del texto
-                // pendiente contenida cada línea en UNA banda de
-                // columna de la página, con líneas en AMBAS bandas
-                // y huecos cortos entre bases, es flujo de dos
-                // columnas ya empezado, no un título ni un pie
-                // (esos cruzan las bandas o viven en una sola).
-                // La racha encabeza la región y la clasificación
-                // de la región (columnas/tabla) decide su destino
-                // como el resto de líneas.
-                if bandas_pagina.len() >= 2 {
-                    let banda_de = |l: &Linea| -> Option<usize> {
-                        let x0 = l.fragmentos.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
-                        let x1 = l.fragmentos.iter().map(|f| f.x + f.ancho).fold(0.0f32, f32::max);
-                        bandas_pagina.iter().position(|(b0, b1)| x0 >= b0 - 6.0 && x1 <= b1 + 6.0)
-                    };
-                    let mut ini = texto_pendiente.len();
-                    while ini > 0 {
-                        let l = &texto_pendiente[ini - 1];
-                        if banda_de(l).is_none() {
-                            break;
-                        }
-                        if ini < texto_pendiente.len() {
-                            let sig = &texto_pendiente[ini];
-                            if sig.y - l.y > 2.2 * l.tamano.max(8.0) {
-                                break;
-                            }
-                        }
-                        ini -= 1;
-                    }
-                    let racha = &texto_pendiente[ini..];
-                    let bandas_tocadas: Vec<usize> =
-                        racha.iter().filter_map(|l| banda_de(l)).collect();
-                    let ambas = bandas_tocadas.iter().any(|b| *b == 0)
-                        && bandas_tocadas.iter().any(|b| *b >= 1);
-                    let hueco_ancla = lineas[i].y
-                        - racha.last().map(|l| l.y).unwrap_or(lineas[i].y);
-                    // Guarda de tamaño homogéneo: una racha con
-                    // rótulos de figura (5,8 pt) junto a un título
-                    // (12 pt) no es flujo de columnas, es la
-                    // leyenda de una figura que rodea al texto
-                    // (pesado p.1: «Financial Reports»/«Textbooks»
-                    // junto a «Abstract»); el flujo real mezcla
-                    // cuerpo y título de sección (10,5/12 = 0,88).
-                    let tam_min = racha.iter().map(|l| l.tamano).fold(f32::INFINITY, f32::min);
-                    let tam_max = racha.iter().map(|l| l.tamano).fold(0.0f32, f32::max);
-                    if racha.len() >= 2
-                        && ambas
-                        && tam_min >= 0.75 * tam_max
-                        && hueco_ancla <= 3.0 * lineas[i].tamano.max(8.0)
-                    {
-                        if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
-                            eprintln!(
-                                "[region] previas_banda n={} tams={:?} {:?}",
-                                racha.len(),
-                                racha.iter().map(|l| l.tamano).collect::<Vec<_>>(),
-                                racha
-                                    .iter()
-                                    .map(|l| l
-                                        .fragmentos
-                                        .iter()
-                                        .map(|f| f.texto.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(""))
-                                    .collect::<Vec<_>>()
-                            );
-                        }
-                        previas_banda = racha.to_vec();
-                    }
-                }
-                let n_vaciar = if !previas_banda.is_empty() {
-                    texto_pendiente.len() - previas_banda.len()
-                } else if es_candidato {
-                    titulo_candidato = Some(ultimo.clone());
-                    texto_pendiente.len() - 1
-                } else if !continua_parrafo && previa_en_region(
-                    ultimo,
-                    &lineas[i],
-                    &columnas,
-                    config.hueco_segmento_min_pt,
-                ) {
-                    previa = Some(ultimo.clone());
-                    texto_pendiente.len() - 1
-                } else {
-                    texto_pendiente.len()
-                };
-                if n_vaciar > 0 {
-                    let antes = antes_tras(prev_fin, &texto_pendiente[0]);
-                    bloques.extend(lineas_a_parrafos(
-                        &texto_pendiente[..n_vaciar],
-                        estado_listas,
-                        muestras_paso,
-                        muestras_despues,
-                        muestras_despues_lista,
-                        primera_info,
-                        Some((lineas[i].y, lineas[i].tamano, true)),
-                        ancho_pagina / 2.0,
-                        factor_paso,
-                        antes,
-                        degradados,
-                        rellenos,
-                        bordes_imagen,
-                        margenes,
-                        config,
-                        tam_cuerpo,
-                    ));
-                    if let Some(ult) = texto_pendiente[..n_vaciar].last() {
-                        prev_fin = Some((ult.y, ult.tamano, false));
-                    }
-                }
-                texto_pendiente.clear();
-            }
-            let mut j = i;
-            // (v0.51, W3) Columnas de imagen: dos o más imágenes lado
-            // a lado en la misma banda definen las columnas de una
-            // tabla sin bordes, y el texto bajo cada imagen (su pie y
-            // su párrafo) pertenece a la columna de esa imagen aunque
-            // sus renglones no empiecen en una columna conocida de la
-            // página: el pie va centrado bajo su foto y el párrafo
-            // empieza en el borde de la foto, no en el inicio del
-            // pie, así que ni la columna ni el vano los admiten.
-            // Solo valen imágenes que quedan justo encima de la línea
-            // ancla (su borde inferior a 40 pt como mucho por encima
-            // de ella), que solapan en x con un segmento del ancla y
-            // que no se solapan entre sí en x (lado a lado, no una
-            // encima de otra ni una sola imagen ancha): sin esas
-            // guardas, una imagen de fondo o una figura suelta
-            // admitiría el cuerpo que sigue. (bordes_imagen ya trae
-            // solo imágenes de menos del 90% del ancho de página.)
-            let columnas_imagen: Vec<(f32, f32)> = {
-                let segs_ancla =
-                    segmentos_de_linea(&lineas[i], config.hueco_segmento_min_pt);
-                let mut cols: Vec<(f32, f32)> = Vec::new();
-                for &(ix0, ix1, _iy0, iy1) in bordes_imagen {
-                    if iy1 > lineas[i].y || lineas[i].y - iy1 > 40.0 {
-                        continue;
-                    }
-                    let solapa_ancla = segs_ancla.iter().any(|(sx, frags)| {
-                        let sfin = frags
-                            .iter()
-                            .map(|f| f.x + f.ancho)
-                            .fold(0.0f32, f32::max);
-                        ix0 <= sfin && ix1 >= *sx
-                    });
-                    if solapa_ancla {
-                        cols.push((ix0, ix1));
-                    }
-                }
-                cols.sort_by(|a, b| {
-                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                });
-                cols.dedup();
-                // Lado a lado: al menos dos imágenes sin solape en x.
-                let lado_a_lado =
-                    cols.len() >= 2 && cols.windows(2).all(|w| w[1].0 >= w[0].1 - 6.0);
-                if lado_a_lado {
-                    cols
-                } else {
-                    Vec::new()
-                }
-            };
-            // Huecos entre líneas consecutivas de la región, para saber
-            // cuál es el paso normal de sus filas.
-            let mut huecos_region: Vec<f32> = Vec::new();
-            while j < lineas.len() {
-                // La línea pertenece a la región si algún fragmento cae
-                // en una columna conocida (no solo el inicio de línea).
-                // (v0.47, WD) O si empieza dentro del vano horizontal
-                // de las líneas ancla de la región: en la boleta, las
-                // filas de observaciones y de calificaciones son de un
-                // solo segmento y su columna no existe en las columnas
-                // de página (en unas páginas el marcador de periodo
-                // comparte base con el campo y crea la columna, en
-                // otras no), pero caen dentro del vano de la tabla.
-                // El vano se mide solo con las anclas para que las
-                // líneas sueltas no lo ensanchen poco a poco. Y el
-                // borde izquierdo medido de la línea (su x) también
-                // vale: el x de un fragmento puede quedar desfasado
-                // tras reubicarlo de línea (el motor reubica
-                // superíndices sin actualizar el x de la línea de
-                // origen), y el x medido de la línea es la posición
-                // visual que manda.
-                let en_columna = lineas[j].fragmentos.iter().any(|f| {
-                    columnas.iter().any(|c| (f.x - *c).abs() <= 6.0)
-                }) || columnas
-                    .iter()
-                    .any(|c| (lineas[j].x - *c).abs() <= 6.0)
-                    || {
-                        // (v0.47, WD) Vano de anclas, SOLO para
-                        // renglones de un solo segmento y estrechos:
-                        // el marcador de una fila de tabla («3er»,
-                        // «CIENTÍFICO», el nombre envuelto de un
-                        // campo) cae dentro del vano de la tabla
-                        // aunque su columna no exista en las columnas
-                        // de página. Sin el límite de segmento y
-                        // ancho, el vano tragaba renglones de texto
-                        // corrido (anchos, de varios segmentos) dentro
-                        // de la región de una figura y la región
-                        // crecía hasta dejar de parecer texto en
-                        // columnas ni tabla (Cosmos: 10 tablas
-                        // perdidas; el vano sin límite admitía el
-                        // cuerpo bajo las figuras).
-                        let segs = segmentos_de_linea(
-                            &lineas[j],
-                            config.hueco_segmento_min_pt,
-                        );
-                        if segs.len() != 1 {
-                            false
-                        } else {
-                            let (x_ini, frags) = &segs[0];
-                            let ancho = frags
-                                .iter()
-                                .map(|f| f.x + f.ancho)
-                                .fold(0.0f32, f32::max)
-                                - *x_ini;
-                            if ancho > 80.0 {
-                                false
-                            } else {
-                                let (mut smin, mut smax) =
-                                    (f32::INFINITY, 0.0f32);
-                                for k in i..j {
-                                    if es_ancla[k] {
-                                        for f in &lineas[k].fragmentos {
-                                            smin = smin.min(f.x);
-                                            smax = smax.max(f.x + f.ancho);
-                                        }
-                                    }
-                                }
-                                smin.is_finite()
-                                    && (lineas[j].fragmentos.iter().any(|f| {
-                                        f.x >= smin - 6.0 && f.x <= smax + 6.0
-                                    }) || (lineas[j].x >= smin - 6.0
-                                        && lineas[j].x <= smax + 6.0))
-                            }
-                        }
-                    }
-                    || {
-                        // (v0.51, W3) Columna de imagen (ver
-                        // columnas_imagen): el renglón vive bajo una
-                        // de las fotos de la tabla si su intervalo
-                        // horizontal cabe dentro del de la foto (12 pt
-                        // de holgura: el texto empieza en el margen
-                        // de la celda y la foto va centrada en ella).
-                        // Un renglón a todo lo ancho no cabe en
-                        // ninguna foto y no entra por aquí.
-                        if columnas_imagen.is_empty() {
-                            false
-                        } else {
-                            let x0 = lineas[j]
-                                .fragmentos
-                                .iter()
-                                .map(|f| f.x)
-                                .fold(f32::INFINITY, f32::min);
-                            let x1 = lineas[j]
-                                .fragmentos
-                                .iter()
-                                .map(|f| f.x + f.ancho)
-                                .fold(0.0f32, f32::max);
-                            columnas_imagen.iter().any(|(ix0, ix1)| {
-                                x0 >= ix0 - 12.0 && x1 <= ix1 + 12.0
-                            })
-                        }
-                    };
-                if j > i {
-                    if !en_columna {
-                        if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
-                            let texto: String = lineas[j]
-                                .fragmentos
-                                .iter()
-                                .map(|f| f.texto.as_str())
-                                .collect::<Vec<_>>()
-                                .join("");
-                            // (v0.47, WD, diagnóstico) Span de anclas de
-                            // la región, para ver por qué falla el vano.
-                            let (mut smin, mut smax) =
-                                (f32::INFINITY, 0.0f32);
-                            for k in i..j {
-                                if es_ancla[k] {
-                                    for f in &lineas[k].fragmentos {
-                                        smin = smin.min(f.x);
-                                        smax = smax.max(f.x + f.ancho);
-                                    }
-                                }
-                            }
-                            eprintln!(
-                                "[region] corte en L{} (region L{}..L{}): sin columna x0={:.1} span_anclas=[{:.1},{:.1}] frags={:?} {:?}",
-                                j,
-                                i,
-                                j - 1,
-                                lineas[j].x,
-                                smin,
-                                smax,
-                                lineas[j]
-                                    .fragmentos
-                                    .iter()
-                                    .map(|f| (f.x, f.ancho))
-                                    .collect::<Vec<_>>(),
-                                texto.chars().take(50).collect::<String>()
-                            );
-                        }
-                        break;
-                    }
-                    // (v0.78, R89) La fila continúa la rejilla: ni el
-                    // hueco con padding de celda ni el borde por
-                    // celda cortan la región (ver fila_continua_rejilla).
-                    let fila_continua =
-                        fila_continua_rejilla(lineas, &es_ancla, i, j, rellenos, config);
-                    // (v0.47, WD) Divisoria interna de una tabla:
-                    // un nivel ancho entre las dos bases cuya
-                    // rejilla vertical continúa por debajo de él
-                    // (un lado empieza en él o lo cruza y se
-                    // extiende al menos 15 pt hacia abajo) es la
-                    // divisoria entre el encabezado y los datos de
-                    // la MISMA tabla, no un cambio de tabla: los
-                    // cortes por hueco y por línea de un solo
-                    // segmento no se aplican ahí. Sin esto, la
-                    // región se partía entre el encabezado y los
-                    // datos (la boleta: el encabezado de
-                    // calificaciones, con renglones a 2,8-5,3 pt,
-                    // y los datos a 7,8-17 pt, y el hueco entre
-                    // ambos superaba el paso del encabezado). Y el
-                    // lado que continúa tiene que ser una divisoria
-                    // INTERIOR de la rejilla (caer estrictamente
-                    // dentro del vano del nivel), no un lado
-                    // exterior: el borde superior del cuadro de una
-                    // figura, con solo sus dos lados exteriores,
-                    // no es la divisoria de una tabla (Cosmos: el
-                    // cuadro «Hoy» de la figura 7.5 suprimía el
-                    // corte por hueco y la región tragaba la página
-                    // entera como párrafos).
-                    let mut divisoria_interna: bool;
-                    // (v0.47, WD) Doble borde entre dos renglones: el
-                    // borde inferior de una tabla y el borde superior
-                    // de la siguiente son dos reglas horizontales
-                    // anchas entre las dos bases; entre dos filas de
-                    // la misma tabla solo hay una, el separador
-                    // compartido. Sin este corte, al dejar de robar
-                    // la rejilla el cuadro, la región tragaba la
-                    // tabla siguiente (la boleta: entre el final de
-                    // calificaciones y el encabezado de observaciones
-                    // hay dos bordes, y entre la última fila de
-                    // observaciones y Autoridad, otros dos). Y dos
-                    // niveles solo separan dos tablas si el de arriba
-                    // es el borde INFERIOR de un marco y el de abajo
-                    // es el borde SUPERIOR de otro marco: el marco se
-                    // reconoce porque sus lados verticales terminan
-                    // en el borde inferior y empiezan en el superior.
-                    // Una línea suelta dentro del encabezado de una
-                    // tabla (la boleta: la divisoria bajo «CAMPOS
-                    // FORMATIVOS», a 12 pt del borde superior de su
-                    // tabla) no es borde de tabla y no corta, aunque
-                    // haya otra regla encima de ella.
-                    {
-                        let y_ant = lineas[j - 1].y;
-                        let y_sig = lineas[j].y;
-                        let mut niveles: Vec<(f32, f32, f32)> = reglas
-                            .iter()
-                            .filter(|r| {
-                                r.y > y_ant + 1.0
-                                    && r.y < y_sig - 1.0
-                                    && (r.x1 - r.x0) >= 150.0
-                            })
-                            .map(|r| (r.y, r.x0, r.x1))
-                            .collect();
-                        niveles.sort_by(|a, b| {
-                            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        // Niveles distintos (3 pt) con el vano x del
-                        // grupo: (y, x0 mínimo, x1 máximo).
-                        let mut grupos: Vec<(f32, f32, f32)> = Vec::new();
-                        for (y, x0, x1) in niveles {
-                            if let Some(g) = grupos.last_mut() {
-                                if y - g.0 <= 3.0 {
-                                    g.1 = g.1.min(x0);
-                                    g.2 = g.2.max(x1);
-                                    continue;
-                                }
-                            }
-                            grupos.push((y, x0, x1));
-                        }
-                        // ¿Algún par de niveles seguidos cierra un
-                        // marco por abajo (un lado vertical termina
-                        // en él, dentro de su vano) y abre otro por
-                        // arriba (un lado vertical empieza en él)?
-                        let doble_borde = grupos.windows(2).any(|par| {
-                            let (ya, xa0, xa1) = par[0];
-                            let (yb, xb0, xb1) = par[1];
-                            let cierra = reglas_v.iter().any(|v| {
-                                (v.y1 - ya).abs() <= 1.5
-                                    && v.x >= xa0 - 6.0
-                                    && v.x <= xa1 + 6.0
-                            });
-                            let abre = reglas_v.iter().any(|v| {
-                                (v.y0 - yb).abs() <= 1.5
-                                    && v.x >= xb0 - 6.0
-                                    && v.x <= xb1 + 6.0
-                            });
-                            cierra && abre
-                        });
-                        if doble_borde {
-                            if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
-                                eprintln!(
-                                    "[region] corte en L{} (region L{}..L{}): doble borde niveles={:?}",
-                                    j,
-                                    i,
-                                    j - 1,
-                                    grupos
-                                        .iter()
-                                        .map(|g| (g.0 * 10.0).round() / 10.0)
-                                        .collect::<Vec<_>>()
-                                );
-                            }
-                            break;
-                        }
-                        // (v0.47, WD) Borde superior de un marco: un
-                        // solo nivel ancho entre dos renglones en el
-                        // que EMPIEZAN lados verticales (de al menos
-                        // 15 pt, los lados de una tabla) sin que
-                        // ninguno TERMINE es el borde superior de una
-                        // tabla nueva: lo de arriba es el bloque
-                        // anterior (título, datos de encabezado), no
-                        // una fila de la tabla. Sin este corte, la
-                        // región tragaba el bloque superior junto con
-                        // la tabla (la boleta: el encabezado
-                        // SISTEMA/NOMBRE entraba en la tabla de
-                        // calificaciones). No corta en una divisoria
-                        // interior: ahí los lados de arriba TERMINAN
-                        // y los de abajo empiezan. Y el marco tiene
-                        // que ser de una tabla de 2+ columnas: al
-                        // menos un lado que empieza en el nivel tiene
-                        // que caer ESTRICTAMENTE DENTRO del vano del
-                        // nivel (una divisoria interior, no un borde
-                        // exterior). Un marco de una sola columna (el
-                        // borde superior del cuadro de una figura,
-                        // con solo sus dos lados exteriores) no es
-                        // una tabla nueva: cortar ahí parte el bloque
-                        // figura+pie y la mitad sola ya no forma
-                        // tabla (Cosmos: el cuadro «Hoy» de la
-                        // figura 7.5, con solo sus lados en 419,9 y
-                        // 581,9, partía el bloque Pangaea/Hoy). Y no
-                        // corta si un
-                        // lado vertical CRUZA el hueco entre los dos
-                        // renglones (empieza por encima del renglón
-                        // anterior y termina por debajo del
-                        // siguiente, a la altura de los fragmentos
-                        // de la rejilla que la región lleva hasta
-                        // ahí): ese lado ata los dos renglones a la
-                        // misma rejilla, y el nivel es interior a
-                        // la tabla, no su borde superior (la boleta:
-                        // el borde superior de la casilla FOLIO, a
-                        // la misma altura que la fila 3er de
-                        // calificaciones, con los lados de
-                        // calificaciones cruzando el hueco; y el
-                        // borde inferior de la fila 3er, con los
-                        // mismos lados cruzándolo). El vano del
-                        // nivel no basta para decidirlo: el nivel
-                        // pertenece a una casilla lateral estrecha
-                        // mientras la rejilla que lo cruza es la de
-                        // la tabla principal, fuera de ese vano. Y
-                        // el vano de los dos renglones tampoco
-                        // basta: las filas 2do/3er/PROMEDIO son de
-                        // un solo segmento (solo el marcador «3er»,
-                        // las celdas van vacías) y su vano no cubre
-                        // los lados de la tabla; vale el vano de
-                        // las anclas de la región, que es el vano
-                        // de la rejilla.
-                        let (mut xmin_hueco, mut xmax_hueco) =
-                            (f32::INFINITY, 0.0f32);
-                        for k in i..=j {
-                            if k < lineas.len()
-                                && (es_ancla[k] || k == j - 1 || k == j)
-                            {
-                                let l = &lineas[k];
-                                xmin_hueco = xmin_hueco.min(l.x);
-                                for f in &l.fragmentos {
-                                    xmin_hueco = xmin_hueco.min(f.x);
-                                    xmax_hueco =
-                                        xmax_hueco.max(f.x + f.ancho);
-                                }
-                            }
-                        }
-                        let cruza_hueco = xmin_hueco.is_finite()
-                            && reglas_v.iter().any(|v| {
-                                v.x >= xmin_hueco - 6.0
-                                    && v.x <= xmax_hueco + 6.0
-                                    && v.y0 <= y_ant - 1.5
-                                    && v.y1 >= y_sig + 1.5
-                            });
-                        let abre_marco = grupos.iter().any(|(y, xa0, xa1)| {
-                            let abre = reglas_v.iter().any(|v| {
-                                (v.y0 - *y).abs() <= 1.5
-                                    && v.x > *xa0 + 3.0
-                                    && v.x < *xa1 - 3.0
-                                    && v.y1 - v.y0 >= 15.0
-                            });
-                            let cierra = reglas_v.iter().any(|v| {
-                                (v.y1 - *y).abs() <= 1.5
-                                    && v.x >= *xa0 - 6.0
-                                    && v.x <= *xa1 + 6.0
-                            });
-                            abre && !cierra && !cruza_hueco
-                        });
-                        if abre_marco && !fila_continua {
-                            if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
-                                eprintln!(
-                                    "[region] corte en L{} (region L{}..L{}): borde superior marco niveles={:?}",
-                                    j,
-                                    i,
-                                    j - 1,
-                                    grupos
-                                        .iter()
-                                        .map(|g| (g.0 * 10.0).round() / 10.0)
-                                        .collect::<Vec<_>>()
-                                );
-                                // (v0.47, WD, diagnóstico) Verticales
-                                // que empiezan en cada nivel.
-                                for (y, xa0, xa1) in &grupos {
-                                    let empieza: Vec<f32> = reglas_v
-                                        .iter()
-                                        .filter(|v| {
-                                            (v.y0 - *y).abs() <= 1.5
-                                                && v.x >= *xa0 - 6.0
-                                                && v.x <= *xa1 + 6.0
-                                                && v.y1 - v.y0 >= 15.0
-                                        })
-                                        .map(|v| (v.x * 10.0).round() / 10.0)
-                                        .collect();
-                                    eprintln!(
-                                        "[region] marco nivel={:.1} vano=[{:.1},{:.1}] empiezan={:?}",
-                                        y, xa0, xa1, empieza
-                                    );
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    // (v0.47, WD) La divisoria interna se mide con
-                    // las reglas entre las dos bases (sin el margen
-                    // de 1 pt del doble borde: la divisoria del
-                    // encabezado cae 0,3 pt bajo la última base del
-                    // encabezado) y con la rejilla que continúa por
-                    // debajo de ella.
-                    {
-                        let y_ant = lineas[j - 1].y;
-                        let y_sig = lineas[j].y;
-                        divisoria_interna = reglas.iter().any(|r| {
-                            r.y > y_ant
-                                && r.y < y_sig - 1.0
-                                && (r.x1 - r.x0) >= 150.0
-                                && reglas_v.iter().any(|v| {
-                                    v.x > r.x0 + 3.0
-                                        && v.x < r.x1 - 3.0
-                                        && v.y1 - r.y >= 15.0
-                                        && ((v.y0 - r.y).abs() <= 1.5
-                                            || v.y0 < r.y - 1.5)
-                                })
-                        });
-                        // (v0.47, WD) Y el renglón que sigue a la
-                        // divisoria tiene que ser del mismo cuerpo que
-                        // la tabla (no mayor que el mayor de la región
-                        // + 1 pt): una etiqueta de figura en cuerpo
-                        // mayor que el texto menudo de la tabla no es
-                        // una fila más de esa tabla (Cosmos: la tabla
-                        // «Polvo», en cuerpo 4,1, tragaba las etiquetas
-                        // «NEBULOSAS…» en 6,2 y el cuerpo siguiente, y
-                        // salía de 8 filas en vez de 3); los datos de
-                        // una tabla son del mismo cuerpo que su
-                        // encabezado o menores.
-                        if divisoria_interna {
-                            let mayor_tam = (i..j)
-                                .map(|k| lineas[k].tamano)
-                                .fold(0.0f32, f32::max);
-                            if lineas[j].tamano > mayor_tam + 1.0 {
-                                divisoria_interna = false;
-                            }
-                        }
-                        if divisoria_interna
-                            && std::env::var_os("NWISH_DEBUG_REGION").is_some()
-                        {
-                            eprintln!(
-                                "[region] divisoria interna en L{} (region L{}..L{})",
-                                j, i, j - 1
-                            );
-                        }
-                    }
-                    let hueco_y = lineas[j].y - lineas[j - 1].y;
-                    // Mediana del paso de la región (si ya hay muestras):
-                    // un hueco mucho mayor que el paso es un cambio de
-                    // párrafo, no una fila más (p. ej. la fecha tras la
-                    // última fila de la tabla, a 27 pt de un paso de 14).
-                    let mut huecos_ord = huecos_region.clone();
-                    huecos_ord
-                        .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    // Paso de fila de la región: el hueco MAYOR de los
-                    // vistos. Los pasos entre filas son siempre mayores
-                    // que las sub-líneas dentro de una fila, y en una
-                    // región joven (una sola fila) la mediana la dominan
-                    // los huecos pequeños y rompería la tabla en filas
-                    // cuya primera línea es de un solo segmento (p. ej.
-                    // el título de una ponencia).
-                    // Límite de hueco de la región: 1.8× el paso de
-                    // fila, con tope de 30 pt. Un hueco mayor es un
-                    // cambio de párrafo, no una fila más.
-                    let limite_hueco = match huecos_ord.last().copied() {
-                        Some(m) if huecos_ord.len() >= 2 => (1.8 * m).min(30.0),
-                        _ => 30.0,
-                    };
-                    // (v0.61, R16b) Encabezado tras un hueco grande:
-                    // el renglón siguiente es de un solo segmento y
-                    // estrecho, empieza en un inicio de segmento de
-                    // la región, tiene su mismo tamaño y le sigue un
-                    // renglón ancla en esas columnas: es la última
-                    // línea del encabezado de la misma tabla, no un
-                    // cambio de párrafo (OmniDocBench Table 1: hueco
-                    // 13,8 entre las líneas del encabezado; el límite
-                    // 7,1 venía del paso interno del encabezado, no
-                    // del paso de fila, que es 12,5). El renglón
-                    // suelto tras una tabla no cumple esto: tras él
-                    // viene cuerpo, no un ancla en las columnas de
-                    // la región.
-                    let sigue_tabla = j + 1 < lineas.len()
-                        && es_ancla[j + 1]
-                        && {
-                            let x_j = lineas[j]
-                                .fragmentos
-                                .iter()
-                                .map(|f| f.x)
-                                .fold(f32::INFINITY, f32::min);
-                            let ancho_j = lineas[j]
-                                .fragmentos
-                                .iter()
-                                .map(|f| f.x + f.ancho)
-                                .fold(0.0f32, f32::max)
-                                - x_j;
-                            let un_segmento =
-                                segmentos_de_linea(
-                                    &lineas[j],
-                                    config.hueco_segmento_min_pt,
-                                )
-                                .len()
-                                    == 1;
-                            let en_columna_region =
-                                (i..j).any(|k| {
-                                    segmentos_de_linea(
-                                        &lineas[k],
-                                        config.hueco_segmento_min_pt,
-                                    )
-                                    .iter()
-                                    .any(|(x, _)| (*x - x_j).abs() <= 2.0)
-                                });
-                            let tam_region = lineas[i..j]
-                                .iter()
-                                .map(|l| l.tamano)
-                                .fold(0.0f32, f32::max);
-                            let mismo_tam =
-                                (lineas[j].tamano - tam_region).abs()
-                                    <= 1.0;
-                            let paso_sig =
-                                lineas[j + 1].y - lineas[j].y;
-                            let ancla_en_region =
-                                segmentos_de_linea(
-                                    &lineas[j + 1],
-                                    config.hueco_segmento_min_pt,
-                                )
-                                .iter()
-                                .any(|(x, _)| {
-                                    (i..=j).any(|k| {
-                                        segmentos_de_linea(
-                                            &lineas[k],
-                                            config.hueco_segmento_min_pt,
-                                        )
-                                        .iter()
-                                        .any(|(x2, _)| {
-                                            (*x2 - *x).abs() <= 6.0
-                                        })
-                                    })
-                                });
-                            un_segmento
-                                && ancho_j <= 120.0
-                                && en_columna_region
-                                && mismo_tam
-                                && ancla_en_region
-                                && paso_sig <= 30.0
-                        };
-                    if hueco_y > limite_hueco
-                        && !divisoria_interna
-                        && !sigue_tabla
-                        && !fila_continua
-                        && !es_flujo_dos_columnas(
-                            lineas,
-                            &es_ancla,
-                            i,
-                            j,
-                            ancho_pagina,
-                            config,
-                        )
-                    {
-                        // Excepción: bloque de dos columnas (firmas),
-                        // donde la última línea se separa con un hueco
-                        // grande por el espacio de la firma.
-                        let sigue_dos_col = hueco_y < 80.0
-                            && canal_dos_columnas(&lineas[i..j], config).is_some()
-                            && {
-                                let segs = segmentos_de_linea(&lineas[j], config.hueco_segmento_min_pt);
-                                if segs.len() != 2 {
-                                    false
-                                } else {
-                                    let (c0, c1) =
-                                        canal_dos_columnas(&lineas[i..j], config).unwrap();
-                                    let fin_izq = segs[0]
-                                        .1
-                                        .iter()
-                                        .map(|f| f.x + f.ancho)
-                                        .fold(0.0f32, f32::max);
-                                    fin_izq < c1 && segs[1].0 > c0
-                                }
-                            };
-                        if !sigue_dos_col {
-                            if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
-                                eprintln!(
-                                    "[region] corte en L{} (region L{}..L{}): hueco {:.1} > limite {:.1}",
-                                    j,
-                                    i,
-                                    j - 1,
-                                    hueco_y,
-                                    limite_hueco
-                                );
-                            }
-                            break;
-                        }
-                    }
-                    // Una línea de un solo segmento tras un hueco mayor
-                    // que el paso de fila no es una fila de tabla: es un
-                    // párrafo suelto (la fecha tras la tabla). El paso de
-                    // fila es el hueco MAYOR de la región: los pasos
-                    // entre filas son siempre mayores que las sub-líneas
-                    // dentro de una fila, y en una región joven (una sola
-                    // fila) la mediana la dominan los huecos pequeños.
-                    // (v0.47, WD) El corte solo se aplica a un renglón
-                    // ESTRECHO (80 pt como mucho) o que cae en una
-                    // columna que la región ya usa (su inicio coincide
-                    // con el de un segmento de la región, a 2 pt): un
-                    // renglón ancho de un solo segmento que NO cae en
-                    // columna es el título del bloque (la boleta:
-                    // «BOLETA DE EVALUACIÓN», 120-145 pt, a 3,2-3,4 pt
-                    // de la columna más cercana, tras un hueco de 14,5
-                    // pt sobre un paso de 8,8, y la región se partía
-                    // ahí en pp. 7-12 y no en pp. 1-6), no un párrafo
-                    // suelto; un resto suelto es estrecho (la fecha
-                    // tras una tabla, la continuación de una columna:
-                    // Cosmos, «Tierra y el Sol).», 54 pt, tras un
-                    // hueco de 11,7 sobre un paso de 6,8) o cae en
-                    // columna (Cosmos, «supernovas muy distantes a
-                    // la», 122 pt pero en la columna de la región, y
-                    // sin el corte la región tragaba el recuadro y se
-                    // perdía su tabla).
-                    if !es_ancla[j] {
-                        if let Some(mayor) = huecos_ord.last().copied() {
-                            let ancho_j = lineas[j]
-                                .fragmentos
-                                .iter()
-                                .map(|f| f.x + f.ancho)
-                                .fold(0.0f32, f32::max)
-                                - lineas[j]
-                                    .fragmentos
-                                    .iter()
-                                    .map(|f| f.x)
-                                    .fold(f32::INFINITY, f32::min);
-                            let x_j = lineas[j]
-                                .fragmentos
-                                .iter()
-                                .map(|f| f.x)
-                                .fold(f32::INFINITY, f32::min);
-                            // (v0.47, WD) Inicios de SEGMENTO, no de
-                            // fragmento: un fragmento es un racimo de
-                            // glifos dentro de una palabra («EMA» de
-                            // «SISTEMA», a 235,0) y coincide por azar
-                            // con el título centrado (233,3); el inicio
-                            // de un segmento es el inicio de un tramo de
-                            // texto tras un hueco, y es lo que marca una
-                            // columna.
-                            let en_columna_region = {
-                                let segs_j = segmentos_de_linea(
-                                    &lineas[j],
-                                    config.hueco_segmento_min_pt,
-                                );
-                                let x_seg_j = segs_j
-                                    .first()
-                                    .map(|(x, _)| *x)
-                                    .unwrap_or(x_j);
-                                (i..j).any(|k| {
-                                    segmentos_de_linea(
-                                        &lineas[k],
-                                        config.hueco_segmento_min_pt,
-                                    )
-                                    .iter()
-                                    .any(|(x, _)| (*x - x_seg_j).abs() <= 2.0)
-                                })
-                            };
-                            if huecos_ord.len() >= 2
-                                && hueco_y > 1.3 * mayor
-                                && (ancho_j <= 80.0 || en_columna_region)
-                                && !divisoria_interna
-                                && !sigue_tabla
-                                && !es_flujo_dos_columnas(
-                                    lineas,
-                                    &es_ancla,
-                                    i,
-                                    j,
-                                    ancho_pagina,
-                                    config,
-                                )
-                            {
-                                if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
-                                    eprintln!(
-                                        "[region] corte en L{} (region L{}..L{}): 1-seg hueco {:.1} > 1.3*{:.1}",
-                                        j,
-                                        i,
-                                        j - 1,
-                                        hueco_y,
-                                        mayor
-                                    );
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    // (v0.61, R16) Cierre de tabla: una línea de un solo
-                    // segmento a todo lo ancho tras una regla horizontal
-                    // que cierra la tabla no es una fila: es el párrafo
-                    // que sigue a la tabla. La regla es el borde
-                    // inferior dibujado (cubre el vano de las anclas) y
-                    // la línea es texto corrido (un segmento que cubre
-                    // el vano entero, no una fila, que lleva un segmento
-                    // por columna). Sin esto, el cierre de oficio-1
-                    // («Con estos tres capítulos…») se pegaba en la
-                    // última celda de «Pares de apriete». Una fila de
-                    // una sola celda no dispara el corte: no cubre el
-                    // vano entero.
-                    if !es_ancla[j] && j > i {
-                        let segs_j = segmentos_de_linea(
-                            &lineas[j],
-                            config.hueco_segmento_min_pt,
-                        );
-                        if segs_j.len() == 1 {
-                            let (mut smin, mut smax) = (f32::INFINITY, 0.0f32);
-                            let mut n_ancla = 0usize;
-                            for k in i..j {
-                                if es_ancla[k] {
-                                    n_ancla += 1;
-                                    for f in &lineas[k].fragmentos {
-                                        smin = smin.min(f.x);
-                                        smax = smax.max(f.x + f.ancho);
-                                    }
-                                }
-                            }
-                            if n_ancla >= 2 && smin.is_finite() {
-                                let x0_j = lineas[j]
-                                    .fragmentos
-                                    .iter()
-                                    .map(|f| f.x)
-                                    .fold(f32::INFINITY, f32::min);
-                                let x1_j = lineas[j]
-                                    .fragmentos
-                                    .iter()
-                                    .map(|f| f.x + f.ancho)
-                                    .fold(0.0f32, f32::max);
-                                let ancho_vano = smax - smin;
-                                let cierra_tabla = x0_j <= smin + 6.0
-                                    && x1_j - x0_j >= 0.8 * ancho_vano
-                                    && reglas.iter().any(|r| {
-                                        r.y > lineas[j - 1].y
-                                            && r.y < lineas[j].y
-                                            && r.x0 <= smin + 6.0
-                                            && r.x1 >= smax - 6.0
-                                    });
-                                if cierra_tabla {
-                                    if std::env::var_os("NWISH_DEBUG_REGION")
-                                        .is_some()
-                                    {
-                                        eprintln!(
-                                            "[region] corte en L{} (region L{}..L{}): cierre de tabla por regla",
-                                            j, i, j - 1
-                                        );
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    huecos_region.push(hueco_y);
-                }
-                j += 1;
-            }
-            // (v0.47, WB-4) La previa, si la hay, encabeza la región.
-            let mut region_vec: Vec<Linea> = Vec::with_capacity(j - i + 1);
-            if let Some(p) = previa {
-                region_vec.push(p);
-            }
-            region_vec.extend_from_slice(&lineas[i..j]);
-            // (v0.62, R25) Una sola línea con varios segmentos no
-            // es una región de tabla: es una línea suelta de
-            // rótulos (los de las figuras del apéndice) o un
-            // fragmento suelto. Sin esta guarda, cada una contaba
-            // como «región degradada» (40 de las 46 de
-            // OmniDocBench) aunque su salida correcta ya son
-            // párrafos. Vuelve al texto pendiente con su candidata
-            // a título, si la hay, delante.
-            if region_vec.len() < 2 {
-                texto_pendiente.extend(previas_banda);
-                if let Some(cand) = titulo_candidato {
-                    texto_pendiente.push(cand);
-                }
-                texto_pendiente.extend(region_vec);
-                i = j;
-                continue;
-            }
-            // (v0.82, R113) Región mixta cuerpo+tabla: se parte
-            // por banda y cada parte sigue su camino; si no es
-            // mixta, una sola subregión como antes.
-            let subregiones: Vec<Vec<Linea>> =
-                partir_region_mixta(&region_vec, bandas_pagina, config)
-                    .unwrap_or_else(|| vec![region_vec.clone()]);
-            for (idx_sub, sub_vec) in subregiones.into_iter().enumerate() {
-                let es_primera = idx_sub == 0;
-                let titulo_candidato = if es_primera {
-                    titulo_candidato.clone()
-                } else {
-                    None
-                };
-                let region_vec = sub_vec;
-                let region: &[Linea] = &region_vec;
-                if std::env::var_os("NWISH_DEBUG_REGION").is_some() {
-                    let primera: String = region
-                        .first()
-                        .map(|l| {
-                            l.fragmentos
-                                .iter()
-                                .map(|f| f.texto.as_str())
-                                .collect::<Vec<_>>()
-                                .join("")
-                        })
-                        .unwrap_or_default();
-                    let ultima: String = region
-                        .last()
-                        .map(|l| {
-                            l.fragmentos
-                                .iter()
-                                .map(|f| f.texto.as_str())
-                                .collect::<Vec<_>>()
-                                .join("")
-                        })
-                        .unwrap_or_default();
-                    eprintln!(
-                        "[region] region L{}..L{} ({} lineas) {:?} -> {:?}",
-                        i,
-                        j.saturating_sub(1),
-                        region.len(),
-                        primera.chars().take(40).collect::<String>(),
-                        ultima.chars().take(40).collect::<String>()
-                    );
-                }
-                let y_region = region[0].y;
-                // (v0.85, R126) Las previas de banda solo encabezan
-                // la región si esta se clasifica como flujo en
-                // columnas: ante una tabla real serían celdas
-                // inventadas (medido sin esta guarda: pesado
-                // presentes 94,6→94,3%). Sonda de clasificación
-                // sin efectos (las muestras se truncan) y llamada
-                // real sobre la región elegida; si no es columnas,
-                // las previas salen como párrafos antes, como
-                // antes de R126.
-                let mut region_con_previas: Vec<Linea> = Vec::new();
-                let destino = if es_primera && !previas_banda.is_empty() {
-                    let n_muestras = muestras_interlineado.len();
-                    let sonda = region_a_tabla(
-                        region,
-                        &columnas,
-                        ancho_pagina,
-                        reglas,
-                        reglas_v,
-                        rellenos,
-                        degradados,
-                        titulo_candidato.clone(),
-                        muestras_interlineado,
-                        bandas_pagina,
-                        config,
-                    );
-                    muestras_interlineado.truncate(n_muestras);
-                    if matches!(sonda, DestinoRegion::Columnas(_)) {
-                        region_con_previas.extend(previas_banda.iter().cloned());
-                        region_con_previas.extend_from_slice(region);
-                        region_a_tabla(
-                            &region_con_previas,
-                            &columnas,
-                            ancho_pagina,
-                            reglas,
-                            reglas_v,
-                            rellenos,
-                            degradados,
-                            titulo_candidato.clone(),
-                            muestras_interlineado,
-                            bandas_pagina,
-                            config,
-                        )
-                    } else {
-                        let antes = antes_tras(prev_fin, &previas_banda[0]);
-                        bloques.extend(lineas_a_parrafos(
-                            &previas_banda,
-                            estado_listas,
-                            muestras_paso,
-                            muestras_despues,
-                            muestras_despues_lista,
-                            primera_info,
-                            Some((region[0].y, region[0].tamano, true)),
-                            ancho_pagina / 2.0,
-                            factor_paso,
-                            antes,
-                            degradados,
-                            rellenos,
-                            bordes_imagen,
-                            margenes,
-                            config,
-                            tam_cuerpo,
-                        ));
-                        if let Some(ult) = previas_banda.last() {
-                            prev_fin = Some((ult.y, ult.tamano, false));
-                        }
-                        sonda
-                    }
-                } else {
-                    region_a_tabla(
-                        region,
-                        &columnas,
-                        ancho_pagina,
-                        reglas,
-                        reglas_v,
-                        rellenos,
-                        degradados,
-                        if es_primera { titulo_candidato.clone() } else { None },
-                        muestras_interlineado,
-                        bandas_pagina,
-                        config,
-                    )
-                };
-                match destino {
-                    DestinoRegion::Tabla(tabla) => {
-                        // Si la candidata no se aceptó como título, sale
-                        // como párrafo normal antes de la tabla.
-                        let aceptado =
-                            matches!(&tabla, Bloque::Tabla { titulo: Some(_), .. });
-                        if !aceptado {
-                            if let Some(cand) = titulo_candidato {
-                                let antes = antes_tras(prev_fin, &cand);
-                                bloques.extend(lineas_a_parrafos(
-                                    std::slice::from_ref(&cand),
-                                    estado_listas,
-                                    muestras_paso,
-                                    muestras_despues,
-                                    muestras_despues_lista,
-                                    primera_info,
-                                    Some((region[0].y, region[0].tamano, true)),
-                                    ancho_pagina / 2.0,
-                                    factor_paso,
-                                    antes,
-                                    degradados,
-                                    rellenos,
-                                    bordes_imagen,
-                                    margenes,
-                                    config,
-                                    tam_cuerpo,
-                                ));
-                                prev_fin = Some((cand.y, cand.tamano, false));
-                            }
-                        }
-                        reporte.tablas += 1;
-                        if let Bloque::Tabla { filas, .. } = &tabla {
-                            reporte.filas_tabla += filas.len();
-                        }
-                        bloques.push((tabla, y_region));
-                        if let Some(ult) = region.last() {
-                            prev_fin = Some((ult.y, ult.tamano, true));
-                        }
-                    }
-                    DestinoRegion::Columnas(cols) => {
-                        // Texto corrido a dos columnas (v0.20): cada columna
-                        // sale como párrafos en orden de lectura (izquierda
-                        // y luego derecha). La candidata a título, si la
-                        // hay, sale antes como párrafo normal.
-                        if let Some(cand) = titulo_candidato {
-                            let antes = antes_tras(prev_fin, &cand);
-                            bloques.extend(lineas_a_parrafos(
-                                std::slice::from_ref(&cand),
-                                estado_listas,
-                                muestras_paso,
-                                muestras_despues,
-                                muestras_despues_lista,
-                                primera_info,
-                                Some((region[0].y, region[0].tamano, false)),
-                                ancho_pagina / 2.0,
-                                factor_paso,
-                                antes,
-                                degradados,
-                                rellenos,
-                                bordes_imagen,
-                                margenes,
-                                config,
-                                tam_cuerpo,
-                            ));
-                            prev_fin = Some((cand.y, cand.tamano, false));
-                        }
-                        reporte.columnas_texto += 1;
-                        // (v0.31) Sección real a N columnas: los párrafos
-                        // de las columnas van dentro de una sección Word
-                        // a N columnas (w:cols) en vez de a una columna a
-                        // todo lo ancho; al terminar se vuelve a 1 columna.
-                        // (v0.39) Antes solo con exactamente 2 columnas
-                        // ("el caso del libro"); con más se apilaban los
-                        // párrafos a todo lo ancho y la página salía
-                        // aplanada (Cosmos p150: 3 columnas estrechas
-                        // convertidas en 3 párrafos anchos apilados).
-                        // Solo si TODAS las columnas llevan flujo (ver
-                        // todas_columnas_con_flujo): una columna extraña
-                        // corta (el pie de una figura en la columna
-                        // lateral) no convierte el cuerpo en 3 columnas.
-                        let n_columnas = cols.len();
-                        let seccion_columnas =
-                            n_columnas >= 2 && todas_columnas_con_flujo(&cols);
-                        if seccion_columnas {
-                            // El hueco de la sección es el menor entre
-                            // columnas consecutivas (w:cols lleva un solo
-                            // espacio para todas).
-                            let espacio = cols
-                                .windows(2)
-                                .map(|w| hueco_entre_columnas(&w[0], &w[1]))
-                                .fold(f32::INFINITY, f32::min);
-                            let espacio = if espacio.is_finite() { espacio } else { 18.0 };
-                            let y_abre = cols[0].first().map(|l| l.y - 0.5).unwrap_or(region[0].y);
-                            bloques.push((
-                                Bloque::CambioColumnas {
-                                    num: n_columnas as u32,
-                                    espacio_pt: espacio,
-                                    ancho_pt: ancho_pagina,
-                                    alto_pt: alto_pagina,
-                                    minimo: false,
-                                },
-                                y_abre,
-                            ));
-                        }
-                        // (v0.42, punto 3) Reapertura tras figura: si la
-                        // sección completa se vetó por una columna corta
-                        // (pie de figura en columna lateral), se reabre
-                        // solo el tramo donde el cuerpo sigue siendo
-                        // multicolumna (ver reapertura_tras_figura). Sin
-                        // tramo no se inventa ninguna sección: si el
-                        // cuerpo que sigue es de una columna, sale a una
-                        // columna como antes.
-                        let reapertura = if seccion_columnas {
-                            None
-                        } else {
-                            reapertura_tras_figura(&cols)
-                        };
-                        let mut primero = true;
-                        // Lotes de párrafos por columna, en orden de
-                        // emisión (los mismos que antes; solo se recogen
-                        // para poder insertar la reapertura).
-                        let mut lotes: Vec<Vec<(Bloque, f32)>> = Vec::new();
-                        for col in &cols {
-                            let antes = if primero {
-                                antes_tras(prev_fin, &col[0])
-                            } else {
-                                0.0
-                            };
-                            lotes.push(lineas_a_parrafos(
-                                col,
-                                estado_listas,
-                                muestras_paso,
-                                muestras_despues,
-                                muestras_despues_lista,
-                                primera_info,
-                                lineas.get(j).map(|l| (l.y, l.tamano, false)),
-                                ancho_pagina / 2.0,
-                                factor_paso,
-                                antes,
-                                degradados,
-                                rellenos,
-                                bordes_imagen,
-                                margenes,
-                                config,
-                                tam_cuerpo,
-                            ));
-                            if let Some(ult) = col.last() {
-                                prev_fin = Some((ult.y, ult.tamano, false));
-                            }
-                            primero = false;
-                        }
-                        // Párrafo del tramo de reapertura: de una columna
-                        // fuerte (las débiles —pies— nunca entran) cuya
-                        // última baseline se adentra ≥40 pt en el tramo
-                        // y que empieza antes de que el tramo termine.
-                        // Un párrafo que solo roza el inicio del tramo
-                        // (termina justo al empezar) no es del tramo.
-                        // La sección se abre antes del primer párrafo
-                        // del tramo y se cierra tras el último: el
-                        // escritor adosa el sectPr al último párrafo
-                        // del tramo (ver docx_salida.rs, v0.36). Si el
-                        // tramo tiene un solo párrafo no se abre nada:
-                        // una sección de N columnas con un solo párrafo
-                        // lo estrecharía sin necesidad.
-                        let (idx_abrir, idx_cerrar, y_abre_tramo, y_cierra_tramo) =
-                            match &reapertura {
-                                Some((fuertes, _, y_ini, y_fin)) => {
-                                    let en_tramo =
-                                        |lote: usize, b: &Bloque, y: f32| -> bool {
-                                            if !fuertes.contains(&lote) {
-                                                return false;
-                                            }
-                                            // Solo cuerpo: un pie o un
-                                            // párrafo vacío no abre ni
-                                            // cierra el tramo (ver
-                                            // es_parrafo_tramo).
-                                            if !es_parrafo_tramo(b) {
-                                                return false;
-                                            }
-                                            let fin_y = match b {
-                                                Bloque::Parrafo { fin, .. } => fin.0,
-                                                _ => y,
-                                            };
-                                            fin_y >= *y_ini + 40.0 && y <= *y_fin
-                                        };
-                                    let mut primero_tramo: Option<((usize, usize), f32)> =
-                                        None;
-                                    let mut ultimo_tramo: Option<((usize, usize), f32)> =
-                                        None;
-                                    for (li, lote) in lotes.iter().enumerate() {
-                                        for (pi, (b, y)) in lote.iter().enumerate() {
-                                            if en_tramo(li, b, *y) {
-                                                if primero_tramo.is_none() {
-                                                    primero_tramo =
-                                                        Some(((li, pi), *y));
-                                                }
-                                                let fin_y = match b {
-                                                    Bloque::Parrafo { fin, .. } => fin.0,
-                                                    _ => *y,
-                                                };
-                                                ultimo_tramo =
-                                                    Some(((li, pi), fin_y));
-                                            }
-                                        }
-                                    }
-                                    match (primero_tramo, ultimo_tramo) {
-                                        (Some((p, y_abre)), Some((u, y_fin_tramo)))
-                                            if p != u =>
-                                        {
-                                            (Some(p), Some(u), y_abre, y_fin_tramo)
-                                        }
-                                        _ => (None, None, 0.0, 0.0),
-                                    }
-                                }
-                                None => (None, None, 0.0, 0.0),
-                            };
-                        for (li, lote) in lotes.into_iter().enumerate() {
-                            for (pi, (b, y)) in lote.into_iter().enumerate() {
-                                if idx_abrir == Some((li, pi)) {
-                                    let (fuertes, espacio, _, _) =
-                                        reapertura.as_ref().unwrap();
-                                    bloques.push((
-                                        Bloque::CambioColumnas {
-                                            num: fuertes.len() as u32,
-                                            espacio_pt: *espacio,
-                                            ancho_pt: ancho_pagina,
-                                            alto_pt: alto_pagina,
-                                            minimo: false,
-                                        },
-                                        y_abre_tramo - 0.5,
-                                    ));
-                                }
-                                bloques.push((b, y));
-                                if idx_cerrar == Some((li, pi)) {
-                                    bloques.push((
-                                        Bloque::CambioColumnas {
-                                            num: 1,
-                                            espacio_pt: 18.0,
-                                            ancho_pt: ancho_pagina,
-                                            alto_pt: alto_pagina,
-                                            minimo: false,
-                                        },
-                                        y_cierra_tramo + 0.5,
-                                    ));
-                                }
-                            }
-                        }
-                        if seccion_columnas {
-                            let y_cierra = region.last().map(|l| l.y + 0.5).unwrap_or(region[0].y);
-                            bloques.push((
-                                Bloque::CambioColumnas {
-                                    num: 1,
-                                    espacio_pt: 18.0,
-                                    ancho_pt: ancho_pagina,
-                                    alto_pt: alto_pagina,
-                                    minimo: false,
-                                },
-                                y_cierra,
-                            ));
-                        }
-                        if let Some(ult) = region.last() {
-                            prev_fin = Some((ult.y, ult.tamano, false));
-                        }
-                    }
-                    DestinoRegion::Ninguna => {
-                        if let Some(cand) = titulo_candidato {
-                            let antes = antes_tras(prev_fin, &cand);
-                            bloques.extend(lineas_a_parrafos(
-                                std::slice::from_ref(&cand),
-                                estado_listas,
-                                muestras_paso,
-                                muestras_despues,
-                                muestras_despues_lista,
-                                primera_info,
-                                Some((region[0].y, region[0].tamano, false)),
-                                ancho_pagina / 2.0,
-                                factor_paso,
-                                antes,
-                                degradados,
-                                rellenos,
-                                bordes_imagen,
-                                margenes,
-                                config,
-                                tam_cuerpo,
-                            ));
-                            prev_fin = Some((cand.y, cand.tamano, false));
-                        }
-                        reporte.regiones_degradadas += 1;
-                        let antes = antes_tras(prev_fin, &region[0]);
-                        bloques.extend(lineas_a_parrafos(
-                            region,
-                            estado_listas,
-                            muestras_paso,
-                            muestras_despues,
-                            muestras_despues_lista,
-                            primera_info,
-                            lineas.get(j).map(|l| (l.y, l.tamano, false)),
-                            ancho_pagina / 2.0,
-                            factor_paso,
-                            antes,
-                            degradados,
-                            rellenos,
-                            bordes_imagen,
-                            margenes,
-                            config,
-                            tam_cuerpo,
-                        ));
-                        if let Some(ult) = region.last() {
-                            prev_fin = Some((ult.y, ult.tamano, false));
-                        }
-                    }
-                }
-            }
-            i = j;
+    while i < ctx.lineas.len() {
+        if !ctx.sin_tablas && ctx.es_ancla[i] {
+            i = procesar_region_pagina(&ctx, &mut estado, i);
         } else {
-            texto_pendiente.push(lineas[i].clone());
+            estado.texto_pendiente.push(ctx.lineas[i].clone());
             i += 1;
         }
     }
-    if !texto_pendiente.is_empty() {
-        let antes = antes_tras(prev_fin, &texto_pendiente[0]);
-        bloques.extend(lineas_a_parrafos(
-            &texto_pendiente,
-            estado_listas,
-            muestras_paso,
-            muestras_despues,
-            muestras_despues_lista,
-            primera_info,
+    if !estado.texto_pendiente.is_empty() {
+        let antes = antes_tras_tabla_pagina(ctx.tam_cuerpo, estado.prev_fin, &estado.texto_pendiente[0]);
+        estado.bloques.extend(lineas_a_parrafos(
+            &estado.texto_pendiente,
+            estado.listas,
+            estado.muestras_paso,
+            estado.muestras_despues,
+            estado.muestras_despues_lista,
+            estado.primera_info,
             None,
-            ancho_pagina / 2.0,
-            factor_paso,
+            ctx.ancho_pagina / 2.0,
+            ctx.factor_paso,
             antes,
-            degradados,
-            rellenos,
-            bordes_imagen,
-            margenes,
-            config,
-            tam_cuerpo,
+            ctx.degradados,
+            ctx.rellenos,
+            ctx.bordes_imagen,
+            ctx.margenes,
+            ctx.config,
+            ctx.tam_cuerpo,
         ));
     }
     // Texto claro sin fondo (v0.21): el sombreado por relleno ya se
@@ -5425,23 +5814,23 @@ fn reconstruir_pagina(
     // Mismo umbral que `fondo_color_pagina` (≥80% en ambas
     // dimensiones): si el relleno es el fondo de la página, la
     // página ya es de ese color y no hay nada que pintar.
-    for r in rellenos {
+    for r in ctx.rellenos {
         let (rx0, ry0, rx1, ry1) =
             crate::reconstruccion_tablas::rect_pintado_relleno(r);
-        if rx1 - rx0 >= 0.8 * ancho_pagina && ry1 - ry0 >= 0.8 * alto_pagina {
+        if rx1 - rx0 >= 0.8 * ctx.ancho_pagina && ry1 - ry0 >= 0.8 * ctx.alto_pagina {
             cajas_tarjeta.push((rx0, ry0, rx1, ry1));
         }
     }
     // (v0.78, R91) Fondos oscuros dibujados (panel/píldora): su
     // texto claro conserva el color (ver el parámetro cajas_fondo).
-    cajas_tarjeta.extend_from_slice(cajas_fondo);
-    reporte.texto_claro_oscurecido +=
-        oscurecer_texto_claro_sin_fondo(&mut bloques, &cajas_tarjeta);
+    cajas_tarjeta.extend_from_slice(ctx.cajas_fondo);
+    estado.reporte.texto_claro_oscurecido +=
+        oscurecer_texto_claro_sin_fondo(&mut estado.bloques, &cajas_tarjeta);
     // Reglas bajo títulos (v0.37, Planetas): la regla larga justo
     // debajo de un título es su borde inferior (w:pBdr).
-    reporte.bordes_titulo +=
-        marcar_bordes_titulo(&mut bloques, lineas, reglas, reglas_v, alto_pagina);
-    (bloques, reporte)
+    estado.reporte.bordes_titulo +=
+        marcar_bordes_titulo(&mut estado.bloques, ctx.lineas, ctx.reglas, ctx.reglas_v, ctx.alto_pagina);
+    (estado.bloques, estado.reporte)
 }
 
 // (v0.41) Este grupo vive ahora en `crate::reconstruccion_orden`.
@@ -5469,6 +5858,3129 @@ fn clave_medio(img: &ImagenExtraida) -> (lopdf::ObjectId, u64) {
     let mut h = DefaultHasher::new();
     img.datos.hash(&mut h);
     (img.id_objeto, h.finish())
+}
+
+/// (v0.97, R152) Pre-pase de imágenes repetidas iguales (fondo común:
+/// membrete o logo de encabezado). Extraído verbatim de `reconstruir`.
+fn imagenes_repetidas_iguales(
+    paginas: &[crate::pdf_entrada::PaginaExtraida],
+) -> HashMap<lopdf::ObjectId, bool> {
+// --- Pre-pase: imágenes repetidas iguales ---
+// Por cada objeto de imagen, en qué páginas aparece y con qué
+// rectángulo. Una imagen repetida igual (mismo objeto, mismo
+// rectángulo ±2 pt) en 2+ páginas es un fondo común (membrete o
+// logo de encabezado).
+let mut repetida_igual: HashMap<lopdf::ObjectId, bool> = HashMap::new();
+{
+    let mut apariciones: HashMap<lopdf::ObjectId, Vec<(u32, f32, f32, f32, f32)>> =
+        HashMap::new();
+    for pagina in paginas {
+        for img in &pagina.imagenes {
+            // (v0.42, punto 4) La identidad se mide con la caja
+            // como se pintó: el recorte del ráster al CropBox es
+            // distinto en cada página y dos apariciones del mismo
+            // objeto dejarían de reconocerse como repetidas.
+            let (ix0, iy0, ix1, iy1) = rect_pintado_imagen(img);
+            apariciones.entry(img.id_objeto).or_default().push((
+                pagina.numero,
+                ix0,
+                iy0,
+                ix1 - ix0,
+                iy1 - iy0,
+            ));
+        }
+    }
+    for (id, lista) in &apariciones {
+        let mut repetida = false;
+        for i in 0..lista.len() {
+            for j in i + 1..lista.len() {
+                let (p0, x0, y0, a0, h0) = lista[i];
+                let (p1, x1, y1, a1, h1) = lista[j];
+                if p0 != p1
+                    && (x0 - x1).abs() <= 2.0
+                    && (y0 - y1).abs() <= 2.0
+                    && (a0 - a1).abs() <= 2.0
+                    && (h0 - h1).abs() <= 2.0
+                {
+                    repetida = true;
+                }
+            }
+        }
+        repetida_igual.insert(*id, repetida);
+    }
+}
+
+    repetida_igual
+}
+
+/// (v0.97, R152) Pre-pase de fondos de cada página: conjunto de
+/// fondos por página para cortar sección cuando cambia. Extraído
+/// verbatim de `reconstruir`.
+fn fondos_de_cada_pagina(
+    paginas: &[crate::pdf_entrada::PaginaExtraida],
+    es_portada: bool,
+    repetida_igual: &HashMap<lopdf::ObjectId, bool>,
+) -> Vec<Vec<String>> {
+// --- Pre-pase: fondos de cada página ---
+// Conjunto de fondos de cada página, en orden, para saber cuándo
+// cambia el fondo entre dos páginas consecutivas: ahí se corta
+// una sección nueva del .docx. La clasificación es la misma que
+// usa el bucle principal. La clave es el objeto de la imagen de
+// fondo ("i<num>:<gen>") o el color sólido con su geometría
+// ("cRRGGBB@x,y,wxh"); si cambia entre dos páginas, hay sección
+// nueva y cada página conserva su fondo.
+let fondos_por_pagina: Vec<Vec<String>> = paginas
+    .iter()
+    .enumerate()
+    .map(|(idx, pagina)| {
+        let mut claves: Vec<String> = pagina
+            .imagenes
+            .iter()
+            .filter(|img| {
+                let repetida = repetida_igual
+                    .get(&img.id_objeto)
+                    .copied()
+                    .unwrap_or(false);
+                matches!(
+                    clasificar_imagen(
+                        img,
+                        &pagina.fragmentos,
+                        pagina.ancho_efectivo(),
+                        pagina.alto_efectivo(),
+                        repetida,
+                    ),
+                    ClaseImagen::Fondo
+                )
+            })
+            .map(|img| format!("i{}:{}", img.id_objeto.0, img.id_objeto.1))
+            .collect();
+        let tiene_fondo_imagen = !claves.is_empty();
+        if let Some(f) =
+            fondo_color_pagina(pagina, tiene_fondo_imagen, es_portada && idx == 0)
+        {
+            claves.push(clave_fondo_color(&f));
+        }
+        claves.sort();
+        claves.dedup();
+        claves
+    })
+    .collect();
+
+    fondos_por_pagina
+}
+
+/// (v0.97, R152) Contexto inmutable de la reconstrucción del
+/// documento: páginas expandidas, destinos/etiquetas/índice del PDF,
+/// configuración y pre-pases (repetidos, imágenes repetidas, fondos).
+struct ContextoReconstruccion<'a> {
+    paginas: &'a [crate::pdf_entrada::PaginaExtraida],
+    destinos_paginas: &'a [u32],
+    indice_marcadores: &'a [(String, u32, u32)],
+    config: &'a Config,
+    repetidos: crate::reconstruccion_encabezado_pie::RepetidosDetectados,
+    repetida_igual: HashMap<lopdf::ObjectId, bool>,
+    fondos_por_pagina: Vec<Vec<String>>,
+    es_portada: bool,
+}
+
+/// (v0.97, R152) Estado mutable de la reconstrucción: documento y
+/// reporte en curso, muestras compartidas entre páginas, medios ya
+/// registrados y memoria entre páginas (fondos de la sección,
+/// marcadores emitidos, columnas de la página anterior, arranque
+/// forzado previo).
+struct EstadoReconstruccion {
+    doc: DocumentoSalida,
+    reporte: ReporteReconstruccion,
+    pie_numeros: Vec<(u32, (String, String, String))>,
+    folios_medidos: Vec<(u32, u32)>,
+    cierres_pagina: Vec<u32>,
+    muestras_interlineado: Vec<(f32, f32)>,
+    muestras_paso: Vec<(f32, f32)>,
+    muestras_despues: Vec<(f32, f32)>,
+    muestras_despues_lista: Vec<(f32, f32)>,
+    primera_info: Option<(f32, f32)>,
+    listas: EstadoListas,
+    medios_por_objeto: HashMap<(lopdf::ObjectId, u64), usize>,
+    medios_por_color: HashMap<(u8, u8, u8), usize>,
+    siguiente_nota: usize,
+    paginas_con_fondo: std::collections::HashSet<u32>,
+    fondos_seccion_actual: Option<Vec<usize>>,
+    marcadores_emitidos: HashSet<u32>,
+    columnas_pagina_previa: Option<(f32, f32, f32)>,
+    arranque_forzado_previo: bool,
+}
+
+/// (v0.97, R152) Una página del documento: fondos, fragmentos,
+/// notas, cuadros, columnas, figuras y post-pases de página, hasta
+/// volcar sus bloques en el documento. Extraído verbatim del bucle
+/// de páginas de `reconstruir`.
+/// (v0.97, R152) Página en curso dentro de `procesar_pagina_documento`:
+/// fondos e imágenes clasificados, fragmentos repartidos
+/// (pie/cuerpo/girados), notas sin referencia, cuadros de texto,
+/// grupos de columnas y bloques de la página ya emitidos.
+struct PaginaEnCurso<'a> {
+    fondos_pagina_actual: Vec<usize>,
+    imagenes_contenido: Vec<&'a ImagenExtraida>,
+    imagenes_fondo_pagina: Vec<&'a ImagenExtraida>,
+    fragmentos_pagina: Vec<Fragmento>,
+    repetido: Vec<bool>,
+    pie: Vec<Fragmento>,
+    cuerpo: Vec<Fragmento>,
+    rotados: Vec<Fragmento>,
+    notas_sin_referencia: Vec<(u32, Vec<Corrida>, f32, f32, f32)>,
+    dibujos_usados: std::collections::HashSet<usize>,
+    cuadros_texto: Vec<(Bloque, f32)>,
+    bandas_pagina: Vec<(f32, f32)>,
+    grupos: Vec<crate::reconstruccion_orden::GrupoColumna>,
+    bloques_pagina: Vec<(Bloque, f32)>,
+    imagenes_usadas: HashSet<usize>,
+    diapositiva: bool,
+    bordes_imagen: Vec<(f32, f32, f32, f32)>,
+    cajas_fondo: Vec<(f32, f32, f32, f32)>,
+    cajas_tarjeta_pagina: Vec<(f32, f32, f32, f32)>,
+}
+
+/// (v0.97, R152) Orden de lectura, clasificación de imágenes (fondo/contenido) y fondo de color sólido de la página.
+/// Extraído verbatim de `procesar_pagina_documento`.
+fn clasificar_imagenes_pagina<'a>(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+    pag: &mut PaginaEnCurso<'a>,
+    indice_pagina: usize,
+    pagina: &'a crate::pdf_entrada::PaginaExtraida,
+) {
+    // Orden de lectura por estructura (v0.14): si al menos la mitad
+    // de los fragmentos de texto de la página trae orden del árbol,
+    // esta página se lee en orden lógico, no por coordenadas.
+    let con_orden = pagina
+        .fragmentos
+        .iter()
+        .filter(|f| f.orden_estructura.is_some())
+        .count();
+    if con_orden > 0 && con_orden * 2 >= pagina.fragmentos.len() {
+        estado.reporte.paginas_orden_estructura += 1;
+    }
+    // Fondos de esta página (índices en doc.fondos), para fijar
+    // los de la sección que empieza aquí.
+    pag.fondos_pagina_actual = Vec::new();
+    // --- Imágenes: fondo al encabezado, contenido en su lugar ---
+    pag.imagenes_contenido = Vec::new();
+    // Fondos de una sola página (v0.42, punto 9): van en el
+    // cuerpo, anclados detrás del texto (ver abajo, al crear
+    // bloques_pagina); no van a imagenes_contenido para no
+    // emitirse dos veces (en línea y ancladas).
+    pag.imagenes_fondo_pagina = Vec::new();
+    for img in &pagina.imagenes {
+        let repetida = ctx.repetida_igual
+            .get(&img.id_objeto)
+            .copied()
+            .unwrap_or(false);
+        match clasificar_imagen(
+            img,
+            &pagina.fragmentos,
+            pagina.ancho_efectivo(),
+            pagina.alto_efectivo(),
+            repetida,
+        ) {
+            ClaseImagen::EnLinea => pag.imagenes_contenido.push(img),
+            ClaseImagen::FondoPagina => pag.imagenes_fondo_pagina.push(img),
+            ClaseImagen::Dudosa => {
+                estado.reporte.imagenes_dudosas += 1;
+                estado.reporte.avisos.push(format!(
+                    "Página {}: la imagen {} cubre casi toda la página pero tapa texto (se dibujó encima de él); no se pudo clasificar como fondo y se dejó en línea.",
+                    pagina.numero, img.nombre
+                ));
+                pag.imagenes_contenido.push(img);
+            }
+            ClaseImagen::Fondo => {
+                if estado.paginas_con_fondo.insert(pagina.numero) {
+                    estado.reporte.paginas_fondo += 1;
+                }
+                // Cada fondo distinto se registra una sola vez (por
+                // objeto) y se anota en los fondos de esta página:
+                // un PDF con fondo distinto por página conserva
+                // cada fondo en su página (las secciones se cortan
+                // donde cambia el conjunto de fondos).
+                //
+                // (v0.46) Un fondo es (medio, geometría), no solo
+                // medio: la misma imagen repetida puede cambiar
+                // de sitio o de tamaño entre páginas (el QR de la
+                // boleta: 43,8 pt a 455,7 pt en las pp. 1-6 y
+                // 56,7 pt a 666 pt en las 7-12) y la geometría de
+                // su primera aparición no vale para las demás: el
+                // encabezado de la segunda sección lo dibujaba
+                // ~210 pt demasiado arriba y más pequeño. El medio
+                // (los bytes) se sigue compartiendo: una sola
+                // imagen en word/media, dos fondos que apuntan a
+                // ella, cada uno con su geometría medida. El
+                // cambio de fondo corta la sección como antes, así
+                // que cada sección lleva su propio encabezado con
+                // su geometría.
+                let idx_medio = match estado.medios_por_objeto.get(&clave_medio(img)) {
+                    Some(&i) => i,
+                    None => {
+                        let idx = estado.doc.medios.len();
+                        estado.doc.medios.push(Medio {
+                            datos: img.datos.clone(),
+                            formato: img.formato,
+                        });
+                        estado.medios_por_objeto.insert(clave_medio(img), idx);
+                        idx
+                    }
+                };
+                let misma_geometria = |f: &Fondo| {
+                    f.medio == idx_medio
+                        && (f.x_pt - img.x).abs() <= 1.0
+                        && (f.y_pt - img.y).abs() <= 1.0
+                        && (f.ancho_pt - img.ancho_pt).abs() <= 1.0
+                        && (f.alto_pt - img.alto_pt).abs() <= 1.0
+                };
+                let idx_fondo = match estado.doc.fondos.iter().position(misma_geometria) {
+                    Some(i) => i,
+                    None => {
+                        let i = estado.doc.fondos.len();
+                        estado.doc.fondos.push(Fondo {
+                            medio: idx_medio,
+                            x_pt: img.x,
+                            y_pt: img.y,
+                            ancho_pt: img.ancho_pt,
+                            alto_pt: img.alto_pt,
+                            // (v0.45, WC) El borde inferior
+                            // pintado (no la altura declarada)
+                            // manda en el margen superior.
+                            pintado: crate::reconstruccion_tablas::rect_pintado_imagen(
+                                img,
+                            ),
+                        });
+                        if estado.doc.fondo_tamano_pagina.is_none() {
+                            estado.doc.fondo_tamano_pagina = Some((
+                                pagina.ancho_efectivo(),
+                                pagina.alto_efectivo(),
+                            ));
+                        }
+                        estado.reporte.imagenes_membrete += 1;
+                        estado.reporte.imagenes_fondo += 1;
+                        i
+                    }
+                };
+                if !pag.fondos_pagina_actual.contains(&idx_fondo) {
+                    pag.fondos_pagina_actual.push(idx_fondo);
+                }
+            }
+        }
+    }
+    // --- Fondo de color sólido de la página ---
+    // Un rectángulo de color que cubre la página se escribe como
+    // imagen de fondo (PNG 1×1 de ese color, estirado a la página
+    // por el anclado del encabezado), por el mismo camino que las
+    // imágenes de fondo: detrás del texto y con sección propia
+    // cuando el color cambia. Las demás imágenes van encima (en
+    // línea, como hasta ahora) y el texto encima de todo.
+    if let Some(((r, g, b), x0, y0, w, h)) = fondo_color_pagina(
+        pagina,
+        !pag.fondos_pagina_actual.is_empty(),
+        ctx.es_portada && indice_pagina == 0,
+    ) {
+        let idx_medio = match estado.medios_por_color.get(&(r, g, b)) {
+            Some(&i) => i,
+            None => {
+                let i = estado.doc.medios.len();
+                estado.doc.medios.push(Medio {
+                    datos: png_color_solido((r, g, b)),
+                    formato: crate::pdf_entrada::FormatoImagen::Png,
+                });
+                estado.medios_por_color.insert((r, g, b), i);
+                i
+            }
+        };
+        let idx_fondo = match estado.doc.fondos.iter().position(|f| {
+            f.medio == idx_medio
+                && (f.x_pt - x0).abs() <= 1.0
+                && (f.y_pt - y0).abs() <= 1.0
+                && (f.ancho_pt - w).abs() <= 1.0
+                && (f.alto_pt - h).abs() <= 1.0
+        }) {
+            Some(i) => i,
+            None => {
+                let i = estado.doc.fondos.len();
+                estado.doc.fondos.push(Fondo {
+                    medio: idx_medio,
+                    x_pt: x0,
+                    y_pt: y0,
+                    ancho_pt: w,
+                    alto_pt: h,
+                    // Un fondo de color sólido se pinta entero:
+                    // su rectángulo pintado es su propia caja.
+                    pintado: (x0, y0, x0 + w, y0 + h),
+                });
+                if estado.doc.fondo_tamano_pagina.is_none() {
+                    estado.doc.fondo_tamano_pagina = Some((
+                        pagina.ancho_efectivo(),
+                        pagina.alto_efectivo(),
+                    ));
+                }
+                estado.reporte.imagenes_fondo += 1;
+                i
+            }
+        };
+        if !pag.fondos_pagina_actual.contains(&idx_fondo) {
+            pag.fondos_pagina_actual.push(idx_fondo);
+        }
+        if estado.paginas_con_fondo.insert(pagina.numero) {
+            estado.reporte.paginas_fondo += 1;
+        }
+        estado.reporte.paginas_fondo_color += 1;
+        estado.reporte
+            .colores_fondo
+            .push(format!("{:02X}{:02X}{:02X}", r, g, b));
+    }
+    for f in &pagina.imagenes_fallidas {
+        estado.reporte
+            .imagenes_fallidas
+            .push(format!("Página {}: {}", pagina.numero, f));
+    }
+    }
+
+/// (v0.97, R152) Fragmentos de la página: resaltados, repetidos, slug, folio y reparto en pie/cuerpo/girados.
+/// Extraído verbatim de `procesar_pagina_documento`.
+fn repartir_fragmentos_pagina<'a>(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+    pag: &mut PaginaEnCurso<'a>,
+    indice_pagina: usize,
+    pagina: &'a crate::pdf_entrada::PaginaExtraida,
+) {
+    // --- Fragmentos: pie, girados, cuerpo ---
+    // Antes de repartirlos se marca el subrayado/tachado de cada
+    // uno con las líneas finas dibujadas de la página.
+    pag.fragmentos_pagina = pagina.fragmentos.clone();
+    marcar_subrayados(&mut pag.fragmentos_pagina, &pagina.lineas_finas);
+    // Resaltados de anotaciones /Highlight (v0.11): se marcan los
+    // fragmentos cubiertos por cada quad, con el color de /C.
+    for anot in pagina
+        .anotaciones
+        .iter()
+        .filter(|a| a.tipo == TipoAnotacion::Resaltado)
+    {
+        if anot.quads.is_empty() {
+            estado.reporte.anotaciones_sin_equivalente += 1;
+            estado.reporte.avisos.push(format!(
+                "Página {}: un resaltado sin QuadPoints no se pudo convertir.",
+                pagina.numero
+            ));
+            continue;
+        }
+        let color = anot
+            .color
+            .map(color_resaltado)
+            .unwrap_or("yellow")
+            .to_string();
+        let quads: Vec<(f32, f32, f32, f32, String)> = anot
+            .quads
+            .iter()
+            .map(|q| {
+                (
+                    q.0,
+                    pagina.alto_efectivo() - q.3,
+                    q.2,
+                    pagina.alto_efectivo() - q.1,
+                    color.clone(),
+                )
+            })
+            .collect();
+        if marcar_resaltados(&mut pag.fragmentos_pagina, &quads) > 0 {
+            estado.reporte.resaltados += 1;
+        } else {
+            estado.reporte.avisos.push(format!(
+                "Página {}: un resaltado no cubre ningún texto y no se convirtió.",
+                pagina.numero
+            ));
+        }
+    }
+    // Anotaciones sin equivalente en Word (v0.11): solo se avisan.
+    for anot in pagina.anotaciones.iter() {
+        if let TipoAnotacion::Otro(sub) = &anot.tipo {
+            estado.reporte.anotaciones_sin_equivalente += 1;
+            estado.reporte.avisos.push(format!(
+                "Página {}: anotación {} sin equivalente en Word; no se convirtió.",
+                pagina.numero, sub
+            ));
+        }
+    }
+    // (v0.56, P0) Fragmentos del encabezado/pie repetido de esta
+    // página: ya viven en la parte header/footer del Word (ver el
+    // pre-pase `detectar_repetidos`); no entran al cuerpo, no son
+    // folio y no alimentan `pie_numero`. Tiene prioridad sobre
+    // `solo_numero`: el número de un pie repetido es campo PAGE,
+    // no folio suelto.
+    pag.repetido = crate::reconstruccion_encabezado_pie::marcar_repetidos(
+        &pag.fragmentos_pagina,
+        pagina,
+        &ctx.repetidos,
+    );
+    // (v0.42, punto 2) Marcas de producción (slug de
+    // maquetación): una línea que combina fecha + hora +
+    // «Página N» es marca, no contenido (ver
+    // es_marca_produccion). Se calcula antes que solo_numero:
+    // el «Página» del slug no es un folio (no alimenta el
+    // campo PAGE del pie) y ninguno de sus fragmentos llega
+    // al cuerpo.
+    let es_slug: Vec<bool> = pag.fragmentos_pagina
+        .iter()
+        .enumerate()
+        // (v0.87, R135) Lo declarado encabezado/pie por el
+        // productor no es marca de producción: es contenido.
+        .map(|(i, f)| {
+            f.artefacto.is_none() && es_marca_produccion(&pag.fragmentos_pagina, i)
+        })
+        .collect();
+    // Un fragmento que es solo un número ("1") o "Página N", está solo
+    // en su línea base y está en la zona de pie (<55 pt del borde
+    // inferior) o de encabezado (<60 pt del borde superior) es un
+    // número de página: se descarta. Un dígito solo en el cuerpo es
+    // una referencia de nota al pie (superíndice) y se conserva.
+    // (v0.31) También es folio el número solo que es el texto más
+    // bajo de la página y va separado del cuerpo (ver
+    // es_folio_pagina): el folio de un PDF cuya caja visible es
+    // menor que el MediaBox queda fuera de la zona de pie.
+    let solo_numero: Vec<bool> = pag.fragmentos_pagina
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            // (v0.42, punto 2) La marca de producción no es folio:
+            // su «Página N» no alimenta el campo PAGE del pie.
+            if es_slug[i] {
+                return false;
+            }
+            // (v0.56, P0) El número de un pie repetido no es
+            // folio suelto: ya es campo PAGE en la parte footer.
+            if pag.repetido[i] {
+                return false;
+            }
+            // (v0.87, R135) Un número dentro de un encabezado/pie
+            // declarado es parte de ese bloque, no folio suelto
+            // que se descarta en silencio.
+            if f.artefacto.is_some() {
+                return false;
+            }
+            let t = f.texto.trim();
+            let es_numero = (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
+                || t.starts_with("Página");
+            if !es_numero {
+                return false;
+            }
+            if f.y < 60.0
+                || f.y > pagina.alto_efectivo() - 55.0
+                || es_folio_pagina(&pag.fragmentos_pagina, i)
+            {
+                !pag.fragmentos_pagina
+                    .iter()
+                    .enumerate()
+                    .any(|(j, o)| j != i && (o.y - f.y).abs() <= 2.5)
+            } else {
+                false
+            }
+        })
+        .collect();
+    // Número de página del pie (v0.11): un fragmento solo-número
+    // en la zona del pie es el número de página del documento, no
+    // texto. Se guarda su patrón (prefijo/sufijo/alineación) para
+    // escribirlo como campo PAGE en el pie de Word, no como texto
+    // fijo.
+    for (i, es_num) in solo_numero.iter().enumerate() {
+        if !*es_num {
+            continue;
+        }
+        let f = &pag.fragmentos_pagina[i];
+        // Encabezado, no pie: un número solo en la zona superior es
+        // el número de página del encabezado, no el del pie. (v0.31)
+        // El folio detectado por es_folio_pagina es pie aunque su y
+        // no llegue a la zona de 55 pt del borde inferior.
+        if f.y <= pagina.alto_efectivo() - 55.0 && !es_folio_pagina(&pag.fragmentos_pagina, i) {
+            continue;
+        }
+        let t = f.texto.trim();
+        let (prefijo, sufijo) = if let Some(resto) = t.strip_prefix("Página") {
+            let resto = resto.trim();
+            let n_digitos = resto.chars().take_while(|c| c.is_ascii_digit()).count();
+            if n_digitos == 0 {
+                continue;
+            }
+            ("Página ".to_string(), resto[n_digitos..].trim().to_string())
+        } else if t.chars().all(|c| c.is_ascii_digit()) {
+            (String::new(), String::new())
+        } else {
+            continue;
+        };
+        let centro = f.x + f.ancho / 2.0;
+        let ancho_pag = pagina.ancho_efectivo();
+        let alineacion = if centro < 0.4 * ancho_pag {
+            "left"
+        } else if centro > 0.6 * ancho_pag {
+            "right"
+        } else {
+            "center"
+        };
+        // (v0.42) El valor numérico es el folio impreso de esta
+        // página del PDF: se guarda para el pgNumType (el campo
+        // PAGE debe mostrar el folio del libro, no el nº de página
+        // del PDF). "Página N" aporta N; un número solo aporta él.
+        let valor_folio: Option<u32> = if let Some(resto) = t.strip_prefix("Página") {
+            resto
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .ok()
+        } else if t.chars().all(|c| c.is_ascii_digit()) {
+            t.parse().ok()
+        } else {
+            None
+        };
+        if let Some(v) = valor_folio {
+            estado.folios_medidos.push(((indice_pagina + 1) as u32, v));
+        }
+        // (v0.31) Se guarda con el número de página del PDF (1-based)
+        // para detectar si el folio alterna de lado por paridad.
+        estado.pie_numeros.push((
+            (indice_pagina + 1) as u32,
+            (prefijo, sufijo, alineacion.to_string()),
+        ));
+    }
+    pag.pie = Vec::new();
+    pag.cuerpo = Vec::new();
+    pag.rotados = Vec::new();
+    for (i, frag) in pag.fragmentos_pagina.iter().enumerate() {
+        if solo_numero[i] || es_slug[i] || pag.repetido[i] {
+            continue;
+        }
+        // Pie de página en espacio de visualización: en una página
+        // girada se comprueba antes que el ángulo, porque todo su
+        // texto trae ángulo de /Rotate y si no el pie caería en
+        // "rotados" y aparecería en el cuerpo.
+        let en_pie = frag.y > pagina.alto_efectivo() - 55.0;
+        // (v0.87, R135) Encabezado/pie declarado que no se
+        // levantó a la parte header/footer (una sola página,
+        // texto que cambia): se conserva en el cuerpo en su
+        // posición, no cae en el saco de notas al pie.
+        if frag.artefacto.is_some() && frag.angulo.abs() <= 1.0 {
+            pag.cuerpo.push(frag.clone());
+        } else if pagina.rotacion != 0 && en_pie {
+            pag.pie.push(frag.clone());
+        } else if frag.angulo.abs() > 1.0 {
+            pag.rotados.push(frag.clone());
+        } else if en_pie {
+            pag.pie.push(frag.clone());
+        } else {
+            pag.cuerpo.push(frag.clone());
+        }
+    }
+    // Notas al pie que suben más de 55 pt (varias notas): si hay un
+    // hueco grande (>50 pt) y lo que sigue es texto pequeño en los
+    // últimos 200 pt de la página, son notas, no cuerpo. El texto
+    // tiene que ser claramente más pequeño que el cuerpo (una nota
+    // real va en cuerpo menor): sin eso, un bloque de firmas con
+    // espacio para firmar (hueco de 66 pt y nombres a 11 pt, tamaño
+    // de cuerpo) se confundía con notas al pie y se sacaba de la
+    // tabla de firmas.
+    if !pag.cuerpo.is_empty() {
+        let mut tams_cuerpo: Vec<f32> = pag.cuerpo.iter().map(|f| f.tamano).collect();
+        tams_cuerpo.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let tam_mediano = tams_cuerpo
+            .get(tams_cuerpo.len() / 2)
+            .copied()
+            .unwrap_or(11.0);
+        let mut bases: Vec<f32> = pag.cuerpo.iter().map(|f| f.y).collect();
+        bases.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut bases_dedup: Vec<f32> = Vec::new();
+        for y in bases {
+            if bases_dedup
+                .last()
+                .map(|p| (y - *p).abs() > 2.5)
+                .unwrap_or(true)
+            {
+                bases_dedup.push(y);
+            }
+        }
+        let mut umbral: Option<f32> = None;
+        for w in bases_dedup.windows(2) {
+            if w[1] - w[0] > 50.0 && w[1] > pagina.alto_efectivo() - 200.0 {
+                let abajo: Vec<&Fragmento> =
+                    pag.cuerpo.iter().filter(|f| f.y >= w[1] - 2.5).collect();
+                if !abajo.is_empty()
+                    && abajo
+                        .iter()
+                        .all(|f| f.tamano <= 11.5 && f.tamano <= 0.9 * tam_mediano)
+                {
+                    umbral = Some(w[1] - 2.5);
+                }
+            }
+        }
+        if let Some(u) = umbral {
+            let mut resto: Vec<Fragmento> = Vec::new();
+            for frag in pag.cuerpo.drain(..) {
+                if frag.y >= u && frag.angulo == 0.0 {
+                    pag.pie.push(frag);
+                } else {
+                    resto.push(frag);
+                }
+            }
+            pag.cuerpo = resto;
+        }
+    }
+    if !pag.rotados.is_empty() {
+        estado.reporte.texto_rotado += 1;
+        if pagina.rotacion != 0 {
+            // Página girada (v0.18): el orden ya es el de la
+            // página tal como se ve, no aproximado.
+            estado.reporte.avisos.push(format!(
+                "Página {}: hay texto girado (página /Rotate {}); se extrajo en el orden de lectura de la página tal como se ve.",
+                pagina.numero, pagina.rotacion
+            ));
+        } else {
+            estado.reporte.avisos.push(format!(
+                "Página {}: hay texto girado; se extrajo en orden de lectura aproximado.",
+                pagina.numero
+            ));
+        }
+    }
+    }
+
+/// (v0.97, R152) Notas al pie de la página y su enlace con las referencias del cuerpo.
+/// Extraído verbatim de `procesar_pagina_documento`.
+fn notas_al_pie_pagina<'a>(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+    pag: &mut PaginaEnCurso<'a>,
+    _indice_pagina: usize,
+    pagina: &'a crate::pdf_entrada::PaginaExtraida,
+) {
+    // --- Notas al pie ---
+    let notas_pie = procesar_pie(&pag.pie, pagina.alto_efectivo(), ctx.config);
+    let mut mapa_notas: HashMap<u32, usize> = HashMap::new();
+    pag.notas_sin_referencia =
+        Vec::new();
+    if !notas_pie.is_empty() {
+        // Tamaño mediano del cuerpo para detectar referencias (superíndices).
+        let mut tams: Vec<f32> = pag.cuerpo.iter().map(|f| f.tamano).collect();
+        tams.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let tam_mediano = tams.get(tams.len() / 2).copied().unwrap_or(11.0);
+        // Índices de fragmentos candidatos a referencia: dígitos pequeños.
+        let mut candidatos: Vec<usize> = Vec::new();
+        for (i, frag) in pag.cuerpo.iter().enumerate() {
+            let t = frag.texto.trim();
+            if frag.tamano > 0.7 * tam_mediano
+                || t.is_empty()
+                || !t.chars().all(|c| c.is_ascii_digit())
+                || t.len() > 3
+            {
+                continue;
+            }
+            let numero: u32 = match t.parse() {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            if notas_pie.iter().any(|(n, _, _, _, _)| *n == numero) {
+                candidatos.push(i);
+            }
+        }
+        for i in candidatos {
+            let (y_ref, tam_ref, numero) = {
+                let frag = &pag.cuerpo[i];
+                (
+                    frag.y,
+                    frag.tamano,
+                    frag.texto.trim().parse::<u32>().unwrap_or(0),
+                )
+            };
+            // ¿Está elevado sobre una línea cercana? (superíndice).
+            let mut mejor: Option<f32> = None;
+            for (j, otro) in pag.cuerpo.iter().enumerate() {
+                if j == i || otro.nota_pie.is_some() {
+                    continue;
+                }
+                let d = otro.y - y_ref;
+                if d >= 1.0 && d <= 8.0 && (otro.tamano - tam_ref).abs() > 2.0 {
+                    if mejor.map(|m| d < m).unwrap_or(true) {
+                        mejor = Some(otro.y);
+                    }
+                }
+            }
+            if let Some(y_linea) = mejor {
+                // Una misma nota puede referenciarse varias veces: un solo id.
+                let id = match mapa_notas.get(&numero) {
+                    Some(&id) => id,
+                    None => {
+                        let id = estado.siguiente_nota;
+                        estado.siguiente_nota += 1;
+                        mapa_notas.insert(numero, id);
+                        id
+                    }
+                };
+                pag.cuerpo[i].y = y_linea;
+                pag.cuerpo[i].nota_pie = Some(id);
+            }
+        }
+        // Referencias sin nota (la nota no se detectó o está en otra
+        // página): no se dejan como párrafo suelto; se pegan a su
+        // línea para que queden como texto en línea (superíndice).
+        let mut a_pegar: Vec<(usize, f32)> = Vec::new();
+        for (i, frag) in pag.cuerpo.iter().enumerate() {
+            if frag.nota_pie.is_some() {
+                continue;
+            }
+            let t = frag.texto.trim();
+            if frag.tamano > 0.7 * tam_mediano
+                || t.is_empty()
+                || !t.chars().all(|c| c.is_ascii_digit())
+                || t.len() > 3
+            {
+                continue;
+            }
+            let (y_ref, tam_ref) = (frag.y, frag.tamano);
+            let mut mejor: Option<f32> = None;
+            for (j, otro) in pag.cuerpo.iter().enumerate() {
+                if j == i || otro.nota_pie.is_some() {
+                    continue;
+                }
+                let d = otro.y - y_ref;
+                if d >= 1.0 && d <= 8.0 && (otro.tamano - tam_ref).abs() > 2.0 {
+                    if mejor.map(|m| d < m).unwrap_or(true) {
+                        mejor = Some(otro.y);
+                    }
+                }
+            }
+            if let Some(y_linea) = mejor {
+                a_pegar.push((i, y_linea));
+            }
+        }
+        for (i, y_linea) in a_pegar {
+            pag.cuerpo[i].y = y_linea;
+        }
+        // Reparte las notas: con referencia -> notas reales; sin ella ->
+        // párrafos al final de la página.
+        for (numero, corridas, x0, x1, y) in notas_pie {
+            match mapa_notas.get(&numero) {
+                Some(&id) => {
+                    while estado.doc.notas_pie.len() + 2 < id {
+                        estado.doc.notas_pie.push(Vec::new());
+                    }
+                    let pos = id - 2;
+                    if estado.doc.notas_pie.len() == pos {
+                        estado.doc.notas_pie.push(corridas);
+                    } else if estado.doc.notas_pie.len() > pos {
+                        estado.doc.notas_pie[pos] = corridas;
+                    }
+                }
+                None => pag.notas_sin_referencia.push((numero, corridas, x0, x1, y)),
+            }
+        }
+        if !pag.notas_sin_referencia.is_empty() {
+            estado.reporte.avisos.push(format!(
+                "Página {}: {} nota(s) al pie sin referencia en el texto; se anclaron en su posición medida junto a su bloque.",
+                pagina.numero,
+                pag.notas_sin_referencia.len()
+            ));
+        }
+    }
+    }
+
+/// (v0.97, R152) Viñetas dibujadas y cuadros de texto encerrados por rectángulo o relleno.
+/// Extraído verbatim de `procesar_pagina_documento`.
+fn cuadros_texto_pagina<'a>(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+    pag: &mut PaginaEnCurso<'a>,
+    _indice_pagina: usize,
+    pagina: &'a crate::pdf_entrada::PaginaExtraida,
+) {
+    // --- Cuadros de texto (v0.11) ---
+    // Detecta el texto encerrado por un rectángulo dibujado o por
+    // un relleno de color y lo saca del cuerpo antes de dividir en
+    // columnas, para que no se mezcle con los párrafos normales.
+    // Dibujos de vectores ya emitidos en esta página (v0.9).
+    pag.dibujos_usados =
+        std::collections::HashSet::new();
+    // (v0.78, R92) Viñetas dibujadas: qué pasa — algunos
+    // exportadores (Chromium/Skia) pintan el marcador de lista
+    // como un círculo relleno de ~4 pt, sin glifo de texto; sin
+    // marcador, los ítems se fundían en un solo párrafo y los
+    // círculos salían como formas sueltas. Por qué la guarda es
+    // general: un marcador es una forma pequeña rellena, del
+    // color del texto, a la izquierda del inicio de un renglón
+    // y a la altura de su base, repetida en la misma x con el
+    // texto empezando en la misma x en al menos dos renglones
+    // (una lista); un punto decorativo suelto no se repite así.
+    // Se inyecta un fragmento «•» en la posición del dibujo y
+    // el dibujo se marca usado: el camino de listas de siempre
+    // hace el resto (ítems separados con numPr de viñeta).
+    {
+        // Candidatos: (índice dibujo, x marcador, x texto, y base, tamaño, color texto)
+        let mut candidatos: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
+        for (idx, d) in pagina.dibujos.iter().enumerate() {
+            if !d.con_relleno
+                || !(2.0..=7.0).contains(&d.ancho_pt)
+                || !(2.0..=7.0).contains(&d.alto_pt)
+                || d.ancho_pt / d.alto_pt < 0.6
+                || d.ancho_pt / d.alto_pt > 1.6
+            {
+                continue;
+            }
+            let centro_y = d.y + d.alto_pt / 2.0;
+            // Renglón cuyo inicio cae a la derecha del marcador.
+            let mut mejor: Option<&crate::pdf_entrada::Fragmento> = None;
+            for f in pag.cuerpo.iter() {
+                let hueco = f.x - (d.x + d.ancho_pt);
+                if !(2.0..=30.0).contains(&hueco) {
+                    continue;
+                }
+                let dy = f.y - centro_y;
+                if dy < 0.05 * f.tamano || dy > 0.65 * f.tamano {
+                    continue;
+                }
+                // Es el inicio de su renglón: nada a su izquierda
+                // en la misma base.
+                let hay_izquierda = pag.cuerpo.iter().any(|o| {
+                    (o.y - f.y).abs() <= 2.0 && o.x < f.x - 2.0 && o.x > d.x - 2.0
+                });
+                if hay_izquierda {
+                    continue;
+                }
+                // Color del marcador cercano al del texto.
+                if let (Some(cr), Some(ct)) = (d.color_relleno, f.color) {
+                    let dist = (cr.0 as i32 - ct.0 as i32).abs()
+                        + (cr.1 as i32 - ct.1 as i32).abs()
+                        + (cr.2 as i32 - ct.2 as i32).abs();
+                    if dist > 90 {
+                        continue;
+                    }
+                }
+                if mejor.map_or(true, |m| f.x < m.x) {
+                    mejor = Some(f);
+                }
+            }
+            if let Some(f) = mejor {
+                candidatos.push((idx, d.x, f.x, f.y, f.tamano));
+            }
+        }
+        // Solo grupos repetidos: misma x de marcador y de texto.
+        let mut inyectar: Vec<(usize, f32, f32, f32)> = Vec::new();
+        for c in &candidatos {
+            let grupo = candidatos
+                .iter()
+                .filter(|o| (o.1 - c.1).abs() <= 2.0 && (o.2 - c.2).abs() <= 3.0)
+                .count();
+            if grupo >= 2 {
+                inyectar.push((c.0, c.1, c.3, c.4));
+            }
+        }
+        for (idx, x_marcador, y_base, tamano) in inyectar {
+            let d = &pagina.dibujos[idx];
+            let mut frag = pag.cuerpo
+                .iter()
+                .find(|f| (f.y - y_base).abs() <= 0.5 && f.x > x_marcador)
+                .cloned()
+                .unwrap_or_else(|| crate::pdf_entrada::Fragmento {
+                    texto: String::new(),
+                    x: x_marcador,
+                    y: y_base,
+                    ancho: d.ancho_pt,
+                    tamano,
+                    negrita: false,
+                    cursiva: false,
+                    fuente: String::new(),
+                    color: d.color_relleno,
+                    enlace: None,
+                    enlace_interno: None,
+                    nota_pie: None,
+                    campo_formulario: None,
+                    lang: None,
+                    orden_estructura: None,
+                    rol_estructura: None,
+                    desplazamiento: 0.0,
+                    subrayado: false,
+                    tachado: false,
+                    resaltado: None,
+                    de_ocr: false,
+                    artefacto: None,
+                    glifos_x: Vec::new(),
+                    angulo: 0.0,
+                    vertical: false,
+                    orden: 0,
+                    mcid: None,
+                });
+            // (v0.94, R149) El marcador dibujado conserva su
+            // forma: cuadrado relleno es «▪», círculo «•».
+            frag.texto = if d.forma
+                == Some(crate::pdf_entrada::FormaNativa::Rectangulo)
+            {
+                "▪".to_string()
+            } else {
+                "•".to_string()
+            };
+            frag.x = x_marcador;
+            frag.y = y_base;
+            frag.ancho = d.ancho_pt;
+            frag.tamano = tamano;
+            frag.enlace = None;
+            frag.enlace_interno = None;
+            frag.nota_pie = None;
+            pag.cuerpo.push(frag);
+            pag.dibujos_usados.insert(idx);
+            estado.reporte.vinetas_dibujadas += 1;
+        }
+    }
+    pag.cuadros_texto = detectar_cuadros_texto(
+        &mut pag.cuerpo,
+        pagina,
+        &mut pag.dibujos_usados,
+        &mut estado.listas,
+        &mut estado.muestras_paso,
+        &mut estado.muestras_despues,
+        &mut estado.muestras_despues_lista,
+        &mut estado.reporte,
+        ctx.config,
+    );
+    }
+
+/// (v0.97, R152) Bandas y grupos de columnas, fondos de una página y reconstrucción de cada grupo.
+/// Extraído verbatim de `procesar_pagina_documento`.
+fn grupos_columnas_pagina<'a>(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+    pag: &mut PaginaEnCurso<'a>,
+    _indice_pagina: usize,
+    pagina: &'a crate::pdf_entrada::PaginaExtraida,
+) {
+    // --- Columnas y reconstrucción del cuerpo ---
+    // (v0.82, R112) Bandas del cuerpo a nivel página, antes de
+    // partir en grupos: un grupo puede traer una sola columna
+    // (la otra escalonada tras una figura) y aun así la región
+    // se rescata contra las bandas de la página entera.
+    pag.bandas_pagina = if es_diapositiva(pagina) || pagina.es_panel_impuesto {
+        Vec::new()
+    } else {
+        let lineas_pagina = agrupar_lineas(&pag.cuerpo, pagina.alto_efectivo());
+        bandas_columnas_pagina(&lineas_pagina, pagina.ancho_efectivo(), ctx.config)
+    };
+    if std::env::var_os("NWISH_DEBUG_REGION").is_some() && !pag.bandas_pagina.is_empty() {
+        eprintln!("[region] bandas_pagina p{}: {:?}", pagina.numero, pag.bandas_pagina);
+    }
+    pag.grupos = dividir_columnas(&pag.cuerpo, pagina.ancho_efectivo());
+    if pag.grupos.len() > 1 {
+        estado.reporte.columnas += 1;
+        estado.reporte.avisos.push(format!(
+            "Página {}: texto en {} columnas; se reconstruyó columna por columna.",
+            pagina.numero,
+            pag.grupos.len()
+        ));
+    }
+    pag.bloques_pagina = Vec::new();
+    // Fondos de una sola página (v0.42, punto 9): imágenes a
+    // sangre con texto encima que no se repiten — van en el
+    // cuerpo, ancladas detrás del texto en su posición y tamaño
+    // medidos, no al encabezado. Se emiten antes que el resto de
+    // la página: su anclaje es absoluto de página, así que el
+    // párrafo portador solo decide en qué página sale (esta
+    // misma, junto a su texto), y al ir primeras quedan en la
+    // página del panel aunque el texto fluya. No llevan pie
+    // (keep_next=false): no son figuras con leyenda.
+    for img in &pag.imagenes_fondo_pagina {
+        let idx = if let Some(i) = estado.medios_por_objeto.get(&clave_medio(img)) {
+            *i
+        } else {
+            let i = estado.doc.medios.len();
+            estado.doc.medios.push(Medio {
+                datos: img.datos.clone(),
+                formato: img.formato,
+            });
+            estado.medios_por_objeto.insert(clave_medio(img), i);
+            i
+        };
+        estado.reporte.imagenes += 1;
+        estado.reporte.imagenes_fondo_pagina += 1;
+        pag.bloques_pagina.push((
+            Bloque::ImagenAnclada {
+                medio: idx,
+                x_pt: img.x,
+                y_pt: img.y,
+                ancho_pt: img.ancho_pt,
+                alto_pt: img.alto_pt,
+                descripcion: img.descripcion.clone(),
+                detras: true,
+                ancla_parrafo: false,
+                keep_next: false,
+            },
+            img.y,
+        ));
+    }
+    // Imágenes de contenido ya asignadas a un grupo de columnas
+    // (por índice en `imagenes_contenido`, v0.16): las que no
+    // caigan en ningún grupo se emiten después como bloque propio
+    // (figuras de ancho completo entre columnas).
+    pag.imagenes_usadas = HashSet::new();
+    // Diapositiva o no (v0.8): decide si los dibujos de vectores van
+    // anclados en su posición absoluta o en línea. (v0.33) Las
+    // mitades de una imposición partida son contenido posicional
+    // como una diapositiva (una portada: foto, bandas y texto en
+    // su sitio): sus dibujos van anclados y no se detectan tablas.
+    pag.diapositiva = es_diapositiva(pagina) || pagina.es_panel_impuesto;
+    // Rectángulos de las imágenes de la página (v0.18):
+    // (x0, x1, y0, y1) para la alineación derecha de párrafos (p.
+    // ej. el autor bajo la foto de portada). Sin las imágenes que
+    // cubren casi toda la página (fondos): su borde derecho es el
+    // de la página y alinearía a la derecha cualquier línea corta
+    // que terminara cerca del margen derecho. Se calcula una vez
+    // por página: lo usan los grupos y las notas al pie sin
+    // referencia.
+    let ancho_pag = pagina.ancho_efectivo();
+    pag.bordes_imagen = pagina
+        .imagenes
+        .iter()
+        .filter(|img| img.ancho_pt < 0.9 * ancho_pag)
+        .map(|img| (img.x, img.x + img.ancho_pt, img.y, img.y + img.alto_pt))
+        .collect();
+    // (v0.78, R91) Cajas de fondo oscuro dibujado: dibujos con
+    // relleno oscuro (luminancia < 0,65) de tamaño de panel o
+    // píldora y rellenos oscuros equivalentes. El texto claro
+    // sobre ellos conserva su color (ver reconstruir_pagina).
+    let es_oscuro = |c: (u8, u8, u8)| {
+        (0.299 * c.0 as f32 + 0.587 * c.1 as f32 + 0.114 * c.2 as f32) < 0.65 * 255.0
+    };
+    pag.cajas_fondo = pagina
+        .dibujos
+        .iter()
+        .filter(|d| {
+            d.con_relleno
+                && d.color_relleno.map_or(false, es_oscuro)
+                && d.ancho_pt >= 20.0
+                && d.alto_pt >= 12.0
+                && d.forma != Some(crate::pdf_entrada::FormaNativa::Linea)
+        })
+        .map(|d| (d.x, d.y, d.x + d.ancho_pt, d.y + d.alto_pt))
+        .collect();
+    pag.cajas_fondo.extend(
+        pagina
+            .rellenos
+            .iter()
+            .filter(|r| es_oscuro(r.color))
+            .map(|r| crate::reconstruccion_tablas::rect_pintado_relleno(r)),
+    );
+    for grupo in &pag.grupos {
+        let lineas = agrupar_lineas(&grupo.fragmentos, pagina.alto_efectivo());
+        if lineas.is_empty() {
+            continue;
+        }
+        let (bloques, rep_pagina) =
+            reconstruir_pagina(&lineas, pagina.ancho_efectivo(), pagina.alto_efectivo(), &pagina.reglas_horizontales, &pagina.reglas_verticales, &pagina.rellenos, &pagina.degradados, &pag.bordes_imagen, estado.doc.margenes, &mut estado.listas, &mut estado.muestras_interlineado, &mut estado.muestras_paso, &mut estado.muestras_despues, &mut estado.muestras_despues_lista, &mut estado.primera_info, pag.diapositiva, ctx.config, &pag.cajas_fondo, &pag.bandas_pagina);
+        estado.reporte.tablas += rep_pagina.tablas;
+        estado.reporte.filas_tabla += rep_pagina.filas_tabla;
+        estado.reporte.regiones_degradadas += rep_pagina.regiones_degradadas;
+        estado.reporte.columnas_texto += rep_pagina.columnas_texto;
+        estado.reporte.bordes_titulo += rep_pagina.bordes_titulo;
+        estado.reporte.texto_claro_oscurecido += rep_pagina.texto_claro_oscurecido;
+        estado.reporte.degradados += pagina.degradados.len();
+        // Intercala las imágenes de este grupo por su y, en
+        // bandas horizontales (ver `bandas_imagenes`). Una imagen
+        // ya asignada a un grupo anterior no se vuelve a emitir
+        // (su centro puede caer justo en el borde compartido).
+        let mut imgs: Vec<&ImagenExtraida> = pag.imagenes_contenido
+            .iter()
+            .enumerate()
+            .filter(|(idx, img)| {
+                if pag.imagenes_usadas.contains(idx) {
+                    return false;
+                }
+                let cx = img.x + img.ancho_pt / 2.0;
+                let dentro = cx >= grupo.x0 - 1.0 && cx <= grupo.x1 + 1.0;
+                if dentro {
+                    pag.imagenes_usadas.insert(*idx);
+                }
+                dentro
+            })
+            .map(|(_, img)| *img)
+            .collect();
+        imgs.sort_by(|a, b| {
+            a.y.partial_cmp(&b.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let bandas = bandas_imagenes(&imgs);
+        let mut bloques_grupo: Vec<(Bloque, f32)> = Vec::new();
+        let mut usados: Vec<bool> = vec![false; bandas.len()];
+        // Resuelve el medio de una imagen (lo registra si es nuevo).
+        for (bloque, y) in bloques {
+            while let Some((k, banda)) = bandas
+                .iter()
+                .enumerate()
+                .find(|(k, (y0, _))| !usados[*k] && *y0 < y)
+            {
+                let _ = k;
+                let (_y0, lista) = banda;
+                let mut fila: Vec<(usize, f32, f32, Option<String>)> = Vec::new();
+                for img in lista {
+                    let idx = if let Some(i) = estado.medios_por_objeto.get(&clave_medio(img)) {
+                        *i
+                    } else {
+                        let i = estado.doc.medios.len();
+                        estado.doc.medios.push(Medio {
+                            datos: img.datos.clone(),
+                            formato: img.formato,
+                        });
+                        estado.medios_por_objeto.insert(clave_medio(img), i);
+                        i
+                    };
+                    estado.reporte.imagenes += 1;
+                    fila.push((idx, img.ancho_pt, img.alto_pt, img.descripcion.clone()));
+                }
+                let x0_banda = lista
+                    .iter()
+                    .map(|i| i.x)
+                    .fold(f32::INFINITY, f32::min);
+                let x1_banda = lista
+                    .iter()
+                    .map(|i| i.x + i.ancho_pt)
+                    .fold(0.0f32, f32::max);
+                let alineacion =
+                    alineacion_imagen(x0_banda, x1_banda, pagina.ancho_efectivo());
+                // (v0.40) La fila se comprueba que quepa en el ancho
+                // útil: si no cabe, cada foto sale anclada en su
+                // posición medida (ver bloques_para_banda).
+                let ancho_util = (pagina.ancho_efectivo()
+                    - estado.doc.margenes.1
+                    - estado.doc.margenes.3)
+                    .max(100.0);
+                for (bloque_img, y_img) in
+                    bloques_para_banda(lista, fila, alineacion, ancho_util, estado.doc.margenes.3)
+                {
+                    bloques_grupo.push((bloque_img, y_img));
+                }
+                usados[k] = true;
+            }
+            bloques_grupo.push((bloque, y));
+        }
+        // Bandas que quedan después del último bloque del grupo.
+        for (k, (_y0, lista)) in bandas.iter().enumerate() {
+            if usados[k] {
+                continue;
+            }
+            let mut fila: Vec<(usize, f32, f32, Option<String>)> = Vec::new();
+            for img in lista {
+                let idx = if let Some(i) = estado.medios_por_objeto.get(&clave_medio(img)) {
+                    *i
+                } else {
+                    let i = estado.doc.medios.len();
+                    estado.doc.medios.push(Medio {
+                        datos: img.datos.clone(),
+                        formato: img.formato,
+                    });
+                    estado.medios_por_objeto.insert(clave_medio(img), i);
+                    i
+                };
+                estado.reporte.imagenes += 1;
+                fila.push((idx, img.ancho_pt, img.alto_pt, img.descripcion.clone()));
+            }
+            let x0_banda = lista
+                .iter()
+                .map(|i| i.x)
+                .fold(f32::INFINITY, f32::min);
+            let x1_banda = lista
+                .iter()
+                .map(|i| i.x + i.ancho_pt)
+                .fold(0.0f32, f32::max);
+            let alineacion =
+                alineacion_imagen(x0_banda, x1_banda, pagina.ancho_efectivo());
+            // (v0.40) La fila se comprueba que quepa en el ancho
+            // útil: si no cabe, cada foto sale anclada en su
+            // posición medida (ver bloques_para_banda).
+            let ancho_util =
+                (pagina.ancho_efectivo() - estado.doc.margenes.1 - estado.doc.margenes.3).max(100.0);
+            for (bloque_img, y_img) in
+                bloques_para_banda(lista, fila, alineacion, ancho_util, estado.doc.margenes.3)
+            {
+                bloques_grupo.push((bloque_img, y_img));
+            }
+        }
+        // Dibujos de vectores de este grupo (v0.9): se rasterizan a
+        // PNG y se intercalan por su y con los bloques del grupo.
+        // Un dibujo pertenece al grupo si su centro cae dentro de
+        // su columna; si no cae en ninguno, sale al final de la
+        // página (ver abajo).
+        for (idx_dib, dib) in pagina.dibujos.iter().enumerate() {
+            if pag.dibujos_usados.contains(&idx_dib) {
+                continue;
+            }
+            // (v0.41, punto 2) El centro se mide con la caja como
+            // se pintó: el recorte CropBox mueve el borde de un
+            // dibujo que cruza el borde visible y su centro
+            // recortado puede caer en otra columna (o fuera de
+            // todas) que el centro real; los grupos se miden
+            // sobre el texto, sin recortar.
+            let (dpx0, _, dpx1, _) = rect_pintado_dibujo(dib);
+            let cx = (dpx0 + dpx1) / 2.0;
+            if cx < grupo.x0 - 1.0 || cx > grupo.x1 + 1.0 {
+                continue;
+            }
+            // Se marca como usado aunque bloque_dibujo lo descarte
+            // (v0.21): si no, el dibujo se reintentaría en el
+            // siguiente grupo y en el repaso final, contando el
+            // descarte varias veces y rasterizándolo de nuevo.
+            let bloque = bloque_dibujo(
+                dib,
+                pag.diapositiva,
+                !pag.fondos_pagina_actual.is_empty(),
+                &pagina.imagenes,
+                pagina.ancho_efectivo(),
+                pagina.cropbox.map(|c| c.1).unwrap_or(0.0),
+                &pagina.fragmentos,
+                y_cuerpo_max_pagina(pagina),
+                &mut estado.doc,
+                &mut estado.reporte,
+                ctx.config,
+            );
+            pag.dibujos_usados.insert(idx_dib);
+            if let Some(bloque) = bloque {
+                // Fusión forma+imagen en una fila (v0.22): un
+                // rectángulo con relleno en línea, lado a lado con
+                // una banda de imágenes de su misma altura, es una
+                // sola fila (la portada del Cosmos: panel gris +
+                // foto). Sin ella, cada mitad sale en su propio
+                // párrafo y se apilan en vertical. Solo rectángulos
+                // con relleno, sin anclar (en diapositivas la
+                // posición absoluta manda y no se toca).
+                let fusionado = if !pag.diapositiva {
+                    match &bloque {
+                        Bloque::Forma {
+                            forma: crate::pdf_entrada::FormaNativa::Rectangulo,
+                            anclado: false,
+                            color_relleno: Some(_),
+                            ..
+                        } => fusionar_forma_en_banda(
+                            dib,
+                            &bloque,
+                            &bandas,
+                            &mut bloques_grupo,
+                            pagina.ancho_efectivo(),
+                        ),
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !fusionado {
+                    let pos = bloques_grupo
+                        .iter()
+                        .position(|(_, y)| *y > dib.y)
+                        .unwrap_or(bloques_grupo.len());
+                    bloques_grupo.insert(pos, (bloque, dib.y));
+                }
+            }
+        }
+        pag.bloques_pagina.extend(bloques_grupo);
+    }
+    }
+
+/// (v0.97, R152) Dibujos, tarjetas e imágenes fuera de grupo, texto girado, página sin texto, notas sin referencia, cuadros, texto libre y marcadores.
+/// Extraído verbatim de `procesar_pagina_documento`.
+/// (v0.97, R152) Texto girado, página sin texto, notas sin
+/// referencia, cuadros de texto, texto libre y marcadores de la
+/// página. Extraído verbatim de `restos_pagina`.
+fn restos_finales_pagina<'a>(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+    pag: &mut PaginaEnCurso<'a>,
+    indice_pagina: usize,
+    pagina: &'a crate::pdf_entrada::PaginaExtraida,
+) {
+// --- Texto girado al final de la página ---
+if !pag.rotados.is_empty() {
+    let y0 = pag.rotados.iter().map(|f| f.y).fold(f32::INFINITY, f32::min);
+    // Texto vertical (WMode 1, v0.25): sus coordenadas son
+    // híbridas (x en espacio del autor, y en pantalla) y la
+    // sonda las traspondría mal; además una columna vertical
+    // nunca es celda de tabla. Se aparta de la sonda y se
+    // reconstruye por su lado; la sonda solo exige que TODOS
+    // los rotados no verticales queden en la tabla.
+    let (verticales, resto): (Vec<Fragmento>, Vec<Fragmento>) =
+        pag.rotados.iter().cloned().partition(|f| f.vertical);
+    // (v0.71, R56) Solo en fiel y sin /Rotate el sello lateral
+    // rotado sale como cuadro girado; en limpio o página
+    // girada se horizontaliza como siempre.
+    let lateral = if ctx.config.modo == ModoSalida::Fiel && pagina.rotacion == 0 {
+        Some((pagina.ancho_efectivo(), estado.doc.margenes.3, estado.doc.margenes.1))
+    } else {
+        None
+    };
+    if let Some(tabla) = tabla_en_rotados(&resto, pagina, ctx.config) {
+        // Tabla con bordes en página girada (v0.23): sale como
+        // tabla en vez de párrafos. La sonda solo acepta si
+        // TODOS los rotados no verticales quedan en la tabla.
+        estado.reporte.tablas += 1;
+        if let Bloque::Tabla { filas, .. } = &tabla {
+            estado.reporte.filas_tabla += filas.len();
+        }
+        pag.bloques_pagina.push((tabla, y0));
+        pag.bloques_pagina.extend(
+            reconstruir_rotados(&verticales, &mut estado.listas, ctx.config, lateral)
+                .into_iter()
+                .map(|(b, _)| (b, y0)),
+        );
+    } else {
+        pag.bloques_pagina.extend(
+            reconstruir_rotados(&pag.rotados, &mut estado.listas, ctx.config, lateral)
+                .into_iter()
+                .map(|(b, _)| (b, y0)),
+        );
+    }
+}
+
+// --- Página sin texto: solo imagen, o aviso ---
+// Una página con campos de formulario (v0.15) no lleva el
+// marcador aunque sus campos estén vacíos: el formulario está
+// en el reporte y la página no está vacía de contenido.
+if pag.bloques_pagina.is_empty() && !pagina.tiene_campos {
+    if !pag.imagenes_contenido.is_empty() {
+        let mut imgs_ord: Vec<&ImagenExtraida> =
+            pag.imagenes_contenido.iter().copied().collect();
+        imgs_ord.sort_by(|a, b| {
+            a.y.partial_cmp(&b.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for (_y0, lista) in bandas_imagenes(&imgs_ord) {
+            let x0_banda = lista
+                .iter()
+                .map(|i| i.x)
+                .fold(f32::INFINITY, f32::min);
+            let x1_banda = lista
+                .iter()
+                .map(|i| i.x + i.ancho_pt)
+                .fold(0.0f32, f32::max);
+            let alineacion =
+                alineacion_imagen(x0_banda, x1_banda, pagina.ancho_efectivo());
+            let mut fila: Vec<(usize, f32, f32, Option<String>)> = Vec::new();
+            for img in &lista {
+                let idx = if let Some(i) = estado.medios_por_objeto.get(&clave_medio(img)) {
+                    *i
+                } else {
+                    let i = estado.doc.medios.len();
+                    estado.doc.medios.push(Medio {
+                        datos: img.datos.clone(),
+                        formato: img.formato,
+                    });
+                    estado.medios_por_objeto.insert(clave_medio(img), i);
+                    i
+                };
+                estado.reporte.imagenes += 1;
+                fila.push((idx, img.ancho_pt, img.alto_pt, img.descripcion.clone()));
+            }
+            // (v0.40) Igual que en el grupo: la fila se
+            // comprueba que quepa (ver bloques_para_banda).
+            let ancho_util = (pagina.ancho_efectivo()
+                - estado.doc.margenes.1
+                - estado.doc.margenes.3)
+                .max(100.0);
+            for (bloque_img, y_img) in
+                bloques_para_banda(&lista, fila, alineacion, ancho_util, estado.doc.margenes.3)
+            {
+                pag.bloques_pagina.push((bloque_img, y_img));
+            }
+        }
+    } else {
+        // Página vacía (sin texto ni imagen, v0.17): ya NO se
+        // escribe el marcador "[Página sin texto convertible
+        // en esta versión]" en el cuerpo del documento: era
+        // contenido inventado, contra la regla de no inventar
+        // nada que el PDF no tiene. La página simplemente no
+        // aporta bloques y el aviso queda solo en el reporte
+        // ("Páginas vacías (sin texto ni imagen)").
+        estado.reporte.paginas_solo_imagen += 1;
+    }
+}
+
+// --- Notas sin referencia: cuadro de texto anclado (v0.43, punto D) ---
+// Antes salían como párrafos sueltos al final de la página: en
+// el flujo arrancan en el margen izquierdo y se cruzan con la
+// imagen del sello o del QR (boleta: «Autoridad educativa:»
+// etc. van a la derecha del QR, x≈70, no en el margen). Ahora
+// van en un cuadro de texto anclado en su posición medida,
+// junto a su bloque, sin borde ni relleno (el PDF no los
+// dibuja). Su y es la base de la nota en el espacio visual;
+// insertarlas ordenadas mantiene bloques_pagina ordenada por y.
+for (_, corridas, x0, x1, y) in std::mem::take(&mut pag.notas_sin_referencia) {
+    let tam_nota = corridas
+        .iter()
+        .map(|c| c.tamano)
+        .fold(0.0f32, f32::max);
+    let bloque_nota = Bloque::CuadroTexto {
+        x_pt: x0,
+        y_pt: (y - tam_nota).max(0.0),
+        ancho_pt: (x1 - x0).max(tam_nota),
+        alto_pt: tam_nota * 1.4,
+        parrafos: vec![ParrafoTexto {
+            corridas,
+            estilo: Estilo::Normal,
+            lista: None,
+            centrado: false,
+        }],
+        borde: None,
+        relleno: None,
+        // (fusión v0.43) La nota no va sobre una foto.
+        sobre_foto: false,
+        rotacion_grados: 0.0,
+        // (v0.53) Ancla absoluta por defecto; el pase de
+        // anclaje la pasa a párrafo fuera de diapositivas.
+        ancla_parrafo: false,
+        anclado: true,
+        espacio_antes_pt: 0.0,
+        radio_pt: 0.0,
+    };
+    let pos = pag.bloques_pagina
+        .iter()
+        .position(|(_, y2)| *y2 > y)
+        .unwrap_or(pag.bloques_pagina.len());
+    pag.bloques_pagina.insert(pos, (bloque_nota, y));
+}
+
+// Los cuadros de texto detectados van en orden de y con el resto
+// de la página. (v0.48, W4-1) Un cuadro cuyo texto ya vive en
+// las celdas de tabla de la página no se emite: su texto ya
+// está en la tabla y su relleno ya es el sombreado de la
+// celda (la banda «CAMPOS FORMATIVOS» tapaba el título de
+// la página siguiente).
+let mut cuadros_duplicados = 0usize;
+for (bloque, y) in pag.cuadros_texto.drain(..) {
+    if cuadro_duplica_celda(&bloque, &pag.bloques_pagina) {
+        cuadros_duplicados += 1;
+        continue;
+    }
+    let pos = pag.bloques_pagina
+        .iter()
+        .position(|(_, y2)| *y2 > y)
+        .unwrap_or(pag.bloques_pagina.len());
+    pag.bloques_pagina.insert(pos, (bloque, y));
+}
+if cuadros_duplicados > 0 {
+    estado.reporte.cuadros_duplicados_celda += cuadros_duplicados;
+    estado.reporte.avisos.push(format!(
+        "Página {}: {} cuadro(s) de texto duplicado(s) con celdas de tabla no se emitieron (su texto ya está en la tabla).",
+        pagina.numero, cuadros_duplicados
+    ));
+}
+
+// Texto libre de anotaciones /FreeText (v0.11): cuadro de texto
+// en su rectángulo, con el borde y el tamaño del /DA.
+for anot in pagina
+    .anotaciones
+    .iter()
+    .filter(|a| a.tipo == TipoAnotacion::TextoLibre)
+{
+    if anot.contenido.trim().is_empty() {
+        estado.reporte.anotaciones_sin_equivalente += 1;
+        estado.reporte.avisos.push(format!(
+            "Página {}: un texto libre vacío no se convirtió.",
+            pagina.numero
+        ));
+        continue;
+    }
+    let tam = anot.tamano_texto.unwrap_or(11.0);
+    let color_texto = anot.color_texto.or(anot.color);
+    let parrafos: Vec<ParrafoTexto> = anot
+        .contenido
+        .lines()
+        .map(|linea| ParrafoTexto {
+            corridas: vec![Corrida {
+                texto: linea.to_string(),
+                negrita: false,
+                cursiva: false,
+                subrayado: false,
+                tachado: false,
+                vert_align: VertAlign::Ninguno,
+                resaltado: None,
+                tamano: tam,
+                fuente: "Helvetica".to_string(),
+                color: color_texto,
+                enlace: None,
+                enlace_interno: None,
+                nota_pie: None,
+                campo_formulario: None,
+                lang: None,
+                    
+                espaciado_letra_pt: 0.0,
+            }],
+            estilo: Estilo::Normal,
+            lista: None,
+            centrado: false,
+        })
+        .collect();
+    let y_arriba = pagina.alto_efectivo() - anot.y1;
+    let cuadro = Bloque::CuadroTexto {
+        x_pt: anot.x0,
+        y_pt: y_arriba,
+        ancho_pt: (anot.x1 - anot.x0).max(10.0),
+        alto_pt: (anot.y1 - anot.y0).max(10.0),
+        parrafos,
+        borde: anot.color.map(|c| (c, anot.grosor_borde.unwrap_or(1.0))),
+        relleno: None,
+        // Anotación /FreeText: como antes (su texto claro se
+        // oscurece en el post-pase si no lleva fondo).
+        sobre_foto: false,
+        rotacion_grados: 0.0,
+        // (v0.53) Ancla absoluta por defecto; el pase de
+        // anclaje la pasa a párrafo fuera de diapositivas.
+        ancla_parrafo: false,
+        anclado: true,
+        espacio_antes_pt: 0.0,
+        radio_pt: 0.0,
+    };
+    let pos = pag.bloques_pagina
+        .iter()
+        .position(|(_, y)| *y > y_arriba)
+        .unwrap_or(pag.bloques_pagina.len());
+    pag.bloques_pagina.insert(pos, (cuadro, y_arriba));
+    estado.reporte.cuadros_texto += 1;
+}
+
+// Marcador interno (v0.15, Paquete C): si esta página del
+// PDF es destino de un enlace /GoTo o de un destino con
+// nombre, abre con un marcador "dest_N". Va al inicio de sus
+// bloques, salvo en la portada, donde va tras la imagen de
+// portada (el escritor consume el bloque 0 como portada y un
+// marcador antes rompería esa lectura).
+// (v0.32) Un pliego partido comparte número en sus dos
+// mitades: el marcador solo se emite una vez por número.
+if ctx.destinos_paginas.contains(&pagina.numero)
+    && estado.marcadores_emitidos.insert(pagina.numero)
+{
+    let marcador = Bloque::Marcador {
+        nombre: format!("dest_{}", pagina.numero),
+    };
+    let pos = if ctx.es_portada && indice_pagina == 0 {
+        1.min(pag.bloques_pagina.len())
+    } else {
+        0
+    };
+    pag.bloques_pagina.insert(pos, (marcador, 0.0));
+    estado.reporte.marcadores += 1;
+}
+// (v0.75, R72) Marcadores del índice del PDF que apuntan
+// a esta página: navegación heredada, sin índice visible.
+for (k, (_titulo, pg, _nivel)) in ctx.indice_marcadores.iter().enumerate() {
+    if *pg == pagina.numero {
+        pag.bloques_pagina.insert(
+            0,
+            (
+                Bloque::Marcador {
+                    nombre: format!("indice_{}", k + 1),
+                },
+                0.0,
+            ),
+        );
+        estado.reporte.marcadores += 1;
+    }
+}
+}
+
+fn restos_pagina<'a>(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+    pag: &mut PaginaEnCurso<'a>,
+    indice_pagina: usize,
+    pagina: &'a crate::pdf_entrada::PaginaExtraida,
+) {
+    // Dibujos que no cayeron en ningún grupo (al margen, o página
+    // sin texto): van al final de la página, en orden de y. En
+    // diapositivas la posición absoluta los pone en su sitio aunque
+    // el bloque quede al final; en documentos normales quedan en
+    // línea tras el último párrafo de la página.
+    let mut restantes: Vec<&crate::pdf_entrada::DibujoVectorial> = pagina
+        .dibujos
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !pag.dibujos_usados.contains(i))
+        .map(|(_, d)| d)
+        .collect();
+    restantes.sort_by(|a, b| {
+        a.y.partial_cmp(&b.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for dib in restantes {
+        if let Some(bloque) = bloque_dibujo(
+            dib,
+            pag.diapositiva,
+            !pag.fondos_pagina_actual.is_empty(),
+            &pagina.imagenes,
+            pagina.ancho_efectivo(),
+            pagina.cropbox.map(|c| c.1).unwrap_or(0.0),
+            &pagina.fragmentos,
+            y_cuerpo_max_pagina(pagina),
+            &mut estado.doc,
+            &mut estado.reporte,
+            ctx.config,
+        ) {
+            pag.bloques_pagina.push((bloque, dib.y));
+        }
+    }
+
+    // Tarjetas (v0.43, punto 6b; v0.46, WF para los rectángulos
+    // sólidos): un degradado o un `re` sólido con texto encima
+    // en una diapositiva es la caja de color de ese texto y sale
+    // como forma anclada detrás, en su caja medida (la portada
+    // del Cosmos: la caja del título, que salía como sombreado
+    // gris claro C9CCCE a todo lo ancho del párrafo). Se
+    // insertan por su y, como los dibujos restantes; el
+    // sombreado de párrafo de esas tarjetas ya se quitó en
+    // `reconstruir_pagina` (no se duplica el fondo). Las cajas
+    // de las tarjetas se guardan para el post-pase de texto
+    // claro de la página (un texto claro sobre una tarjeta
+    // conserva su color).
+    pag.cajas_tarjeta_pagina = Vec::new();
+    let (formas_deg, formas_rel) = formas_tarjeta(pagina, pag.diapositiva);
+    insertar_tarjetas(
+        &mut pag.bloques_pagina,
+        formas_deg,
+        &mut estado.reporte.tarjetas_degradado,
+        &mut pag.cajas_tarjeta_pagina,
+    );
+    insertar_tarjetas(
+        &mut pag.bloques_pagina,
+        formas_rel,
+        &mut estado.reporte.tarjetas_relleno,
+        &mut pag.cajas_tarjeta_pagina,
+    );
+
+    // Imágenes que no cayeron en ningún grupo (v0.16): figuras de
+    // ancho completo entre columnas (su centro cae en el canal
+    // entre columnas) o más anchas que la columna. Antes se
+    // descartaban en silencio (30 en el 2404); ahora salen como su
+    // propio bloque que abarca las columnas, insertadas por su y
+    // con el resto de la página (igual que los cuadros de texto y
+    // los dibujos restantes). En diapositivas la posición absoluta
+    // las pone en su sitio; en documentos normales quedan en línea
+    // en su altura. Si la página no tenía texto, este bloque evita
+    // además que la rama de "página sin texto" las vuelva a emitir.
+    let restantes_imgs: Vec<&ImagenExtraida> = pag.imagenes_contenido
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !pag.imagenes_usadas.contains(idx))
+        .map(|(_, img)| *img)
+        .collect();
+    if !restantes_imgs.is_empty() {
+        estado.reporte.imagenes_ancho_completo += restantes_imgs.len();
+        for (_y0, lista) in bandas_imagenes(&restantes_imgs) {
+            let x0_banda = lista
+                .iter()
+                .map(|i| i.x)
+                .fold(f32::INFINITY, f32::min);
+            let x1_banda = lista
+                .iter()
+                .map(|i| i.x + i.ancho_pt)
+                .fold(0.0f32, f32::max);
+            let alineacion =
+                alineacion_imagen(x0_banda, x1_banda, pagina.ancho_efectivo());
+            let mut fila: Vec<(usize, f32, f32, Option<String>)> = Vec::new();
+            for img in &lista {
+                let idx = if let Some(i) = estado.medios_por_objeto.get(&clave_medio(img)) {
+                    *i
+                } else {
+                    let i = estado.doc.medios.len();
+                    estado.doc.medios.push(Medio {
+                        datos: img.datos.clone(),
+                        formato: img.formato,
+                    });
+                    estado.medios_por_objeto.insert(clave_medio(img), i);
+                    i
+                };
+                estado.reporte.imagenes += 1;
+                fila.push((idx, img.ancho_pt, img.alto_pt, img.descripcion.clone()));
+            }
+            // (v0.40) Igual que en el grupo: la fila se comprueba
+            // que quepa (ver bloques_para_banda).
+            let ancho_util =
+                (pagina.ancho_efectivo() - estado.doc.margenes.1 - estado.doc.margenes.3).max(100.0);
+            for (bloque_img, y_img) in
+                bloques_para_banda(&lista, fila, alineacion, ancho_util, estado.doc.margenes.3)
+            {
+                let pos = pag.bloques_pagina
+                    .iter()
+                    .position(|(_, y)| *y > y_img)
+                    .unwrap_or(pag.bloques_pagina.len());
+                pag.bloques_pagina.insert(pos, (bloque_img, y_img));
+            }
+        }
+    }
+
+    restos_finales_pagina(ctx, estado, pag, indice_pagina, pagina);
+}
+
+/// (v0.97, R152) Post-pases de página: figura lateral, texto en forma, espaciado, capítulo, panel, lado a lado, texto claro y anclas relativas.
+/// Extraído verbatim de `procesar_pagina_documento`.
+fn postpases_pagina<'a>(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+    pag: &mut PaginaEnCurso<'a>,
+    _indice_pagina: usize,
+    pagina: &'a crate::pdf_entrada::PaginaExtraida,
+) {
+    // Figuras en columna lateral (v0.31): el rectángulo de color
+    // de la columna se suprime y la figura y la leyenda se
+    // estrechan a su ancho con el mismo fondo. Va antes del
+    // espaciado, para que el hueco se recalcule sin el rectángulo.
+    // En modo limpio (v0.43) se salta: sin columna lateral que
+    // recoger, la figura queda a ancho completo.
+    if ctx.config.modo == ModoSalida::Fiel {
+        estado.reporte.figuras_en_columna += recoger_figuras_en_columna(
+            &mut pag.bloques_pagina,
+            pagina.ancho_efectivo(),
+            pagina.alto_efectivo(),
+            estado.doc.margenes,
+        );
+    }
+    // (v0.60, R12) Texto dentro de una forma: los párrafos cuyos
+    // fragmentos caen enteramente dentro de una forma en línea
+    // (elipse, rectángulo o triángulo) se emiten dentro de la
+    // forma, no como párrafos sueltos bajo ella. Va antes del
+    // espaciado, para que el hueco se recalcule sin esos
+    // párrafos (el hueco pasa a ser forma → siguiente bloque).
+    if ctx.config.modo == ModoSalida::Fiel {
+        recoger_texto_en_formas(
+            &mut pag.bloques_pagina,
+            &pagina.fragmentos,
+            pagina.ancho_efectivo(),
+        );
+        // (v0.72, R58) Nombre dentro de su caja de diagrama:
+        // el texto corto dentro de una forma cerrada anclada
+        // va en la forma, no en la celda/párrafo suelto que
+        // Word separa de ella al repaginar.
+        recoger_nombres_en_cajas(&mut pag.bloques_pagina, &pagina.fragmentos);
+        // (v0.77, R81) Rótulos de la lámina anclados en su
+        // coordenada (flechas, etiquetas sueltas, línea de
+        // fuentes), no párrafos de flujo que repaginan.
+        let es_diagrama = es_pagina_diagrama_bloques(&pag.bloques_pagina);
+        estado.reporte.cuadros_texto += anclar_rotulos_diagrama(
+            &mut pag.bloques_pagina,
+            &pagina.fragmentos,
+            es_diagrama,
+        );
+        // (v0.62, R23) Etiquetas de figuras vectoriales agrupadas:
+        // los rótulos de letra pequeña dentro de la caja de un
+        // dibujo rasterizado se emiten como cuadros de texto
+        // anclados sobre la figura, no como párrafos sueltos.
+        estado.reporte.cuadros_texto += recoger_etiquetas_en_dibujos(
+            &mut pag.bloques_pagina,
+            &pagina.fragmentos,
+            ctx.config,
+        );
+        // (v0.77, R82) Segunda pasada de nombres en cajas:
+        // los cuadros creados por los pases anteriores
+        // (etiquetas de dibujo, rótulos anclados) pueden caer
+        // dentro de una cápsula vacía que se emite después y
+        // la tapaba (Secanías: nombre bajo su cápsula). El
+        // texto pasa a la forma superior que lo contiene.
+        recoger_nombres_en_cajas(&mut pag.bloques_pagina, &pagina.fragmentos);
+    }
+    // (v0.39) Pies partidos por etiquetas o por un cambio de
+    // sección: se unen en un solo párrafo antes de que
+    // unir_figura_con_pie ponga el keepNext en la imagen (que
+    // debe ver el pie ya unido como bloque siguiente).
+    estado.reporte.pies_unidos += unir_pie_partido(&mut pag.bloques_pagina);
+    // (v0.37) Figura y pie viajan juntos (ver
+    // unir_figura_con_pie): la imagen lleva keepNext con su pie
+    // para no partirse de él entre páginas.
+    estado.reporte.figuras_unidas_pie += unir_figura_con_pie(&mut pag.bloques_pagina);
+    // Huecos verticales alrededor de imágenes (v0.19): el
+    // post-pase mide los huecos entre bloques consecutivos de
+    // esta página y los escribe como espacio antes (de la
+    // imagen o del párrafo que la sigue). Va aquí, con los
+    // bloques ya ordenados y antes de pasarlos al documento.
+    espaciado_alrededor_imagenes(&mut pag.bloques_pagina, pagina.es_panel_impuesto);
+    // (v0.58) El hueco entre dos párrafos se cuenta una sola
+    // vez: descuenta del después el antes del siguiente.
+    descontar_antes_siguiente(&mut pag.bloques_pagina, pagina.es_panel_impuesto);
+    // Página de capítulo (v0.35): banda a sangre + título sobre
+    // su borde inferior + cuerpo en columna angosta. Va tras el
+    // espaciado (pone a cero el espacio antes del título, que el
+    // espaciador sustituye) y antes de pasar los bloques al
+    // documento. En modo limpio (v0.43) se salta entero: es el
+    // post-pase más posicional que hay y la página de capítulo
+    // queda como título + cuerpo a ancho completo.
+    if ctx.config.modo == ModoSalida::Fiel {
+        estado.reporte.paginas_capitulo += ajustar_pagina_capitulo(
+            &mut pag.bloques_pagina,
+            pagina,
+            estado.doc.margenes,
+            estado.doc.paso_cuerpo,
+            estado.doc.despues_cuerpo_pt,
+            ctx.config,
+        );
+    }
+    // (v0.47, WC) Panel impuesto (portada): sangría izquierda
+    // medida (ver ajustar_pagina_panel). Va tras
+    // ajustar_pagina_capitulo (sus sangrías mandan donde las
+    // puso) y antes de anclar_lado_a_lado (respeta las sangrías
+    // ya puestas). En modo limpio se salta entero: es
+    // posicional, como el capítulo.
+    if ctx.config.modo == ModoSalida::Fiel {
+        estado.reporte.sangrias_panel += ajustar_pagina_panel(
+            &mut pag.bloques_pagina,
+            pagina,
+            estado.doc.paso_cuerpo,
+            estado.doc.despues_cuerpo_pt,
+        );
+    }
+    // (v0.40) Lado a lado con imágenes ancladas (ver
+    // anclar_lado_a_lado): las fotos que van junto a texto o a
+    // otra foto se anclan en su posición medida y el texto
+    // conserva su columna medida. Va tras ajustar_pagina_capitulo
+    // (respeta sus sangrías y su espaciador) y antes de pasar
+    // los bloques al documento. En modo limpio (v0.43) se salta
+    // entero: sus anclas medidas son exactamente lo que el modo
+    // limpio no quiere.
+    let (figuras, pies) = if ctx.config.modo == ModoSalida::Fiel {
+        anclar_lado_a_lado(
+            &mut pag.bloques_pagina,
+            pagina,
+            estado.doc.margenes,
+            estado.doc.paso_cuerpo,
+            estado.doc.despues_cuerpo_pt,
+            ctx.config,
+        )
+    } else {
+        (0, 0)
+    };
+    estado.reporte.figuras_ancladas += figuras;
+    estado.reporte.pies_anclados += pies;
+    // (v0.79, R101) Sangría de media página dentro de región a
+    // dos columnas (centrado en mitad / panel): la columna ya
+    // posiciona el párrafo; una sangría >= ancho de columna
+    // lo aplasta contra el borde (ecuación q en vertical).
+    {
+        let ancho_util = pagina.ancho_efectivo() - estado.doc.margenes.3 - estado.doc.margenes.1;
+        let mut en_columnas = false;
+        for (b, _) in pag.bloques_pagina.iter_mut() {
+            match b {
+                Bloque::CambioColumnas { num, minimo, .. } if *num >= 2 && !*minimo => {
+                    en_columnas = true;
+                }
+                Bloque::CambioColumnas { num: 1, .. } => en_columnas = false,
+                Bloque::Parrafo {
+                    sangria_izquierda_pt,
+                    sangria_derecha_pt,
+                    ..
+                } if en_columnas => {
+                    let tope = ancho_util / 2.0 - 24.0;
+                    if sangria_izquierda_pt.map_or(false, |v| v > tope) {
+                        *sangria_izquierda_pt = None;
+                    }
+                    if sangria_derecha_pt.map_or(false, |v| v > tope) {
+                        *sangria_derecha_pt = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Texto claro sin fondo (v0.21): el post-pase de
+    // reconstruir_pagina ya oscureció lo suyo, pero el texto
+    // girado, las notas sin referencia y los cuadros de texto se
+    // añaden después y no pasaron por él: se repasa aquí la
+    // página completa (es idempotente: lo ya oscurecido ya no
+    // es claro y lo sombreado no se toca).
+    // (v0.46, WF) Las tarjetas de la página y sus fondos de
+    // color son fondo real: un texto claro sobre ellos conserva
+    // su color (ver `oscurecer_texto_claro_sin_fondo`).
+    for idx_fondo in &pag.fondos_pagina_actual {
+        let f = &estado.doc.fondos[*idx_fondo];
+        pag.cajas_tarjeta_pagina.push((f.x_pt, f.y_pt, f.x_pt + f.ancho_pt, f.y_pt + f.alto_pt));
+    }
+    // (v0.48, W2) Fondos anclados (ver REGLA 1): un rectángulo
+    // sólido anclado detrás del texto es fondo real; el texto
+    // claro que cae sobre él conserva su color medido (el pie
+    // de una figura perdió su sombreado en
+    // recoger_figuras_en_columna porque el rectángulo da el
+    // fondo, no el sombreado).
+    pag.cajas_tarjeta_pagina.extend(cajas_fondos_anclados(&pag.bloques_pagina));
+    estado.reporte.texto_claro_oscurecido +=
+        oscurecer_texto_claro_sin_fondo(&mut pag.bloques_pagina, &pag.cajas_tarjeta_pagina);
+    // (v0.53) REGLA: «Una forma nativa suelta cuya x no coincide
+    // con el margen izquierdo (centrada, indentada o a la derecha)
+    // se ancla a su párrafo portador, y un cuadro de texto entre
+    // párrafos también, para que viajen con su texto al repaginar
+    // y conserven su posición medida.» El demo: el rectángulo y
+    // la elipse centrados salían en línea a la izquierda, y el
+    // cuadro fijo de página se encimaba con el párrafo que fluía.
+    // Una forma en el margen queda en línea (su posición en línea
+    // es la del PDF). En diapositivas no se toca (la posición
+    // absoluta manda). Va aquí, con los bloques ya definitivos,
+    // antes de fondos_detras y del pase de anclaje.
+    // (v0.76, R78) Una sola línea bajo el título (ver
+    // quitar_linea_dibujada_titulo): va con los bloques ya
+    // definitivos, antes de anclar. (v0.94, R148) También en
+    // limpio: qué pasa — la deduplicación solo corría en fiel
+    // y en limpio la regla salía dos veces (borde de párrafo
+    // w:pBdr Y forma dibujada); por qué — el título lleva su
+    // borde medido en ambos modos y la forma es la misma
+    // línea. Queda el borde, que es lo editable.
+    quitar_linea_dibujada_titulo(&mut pag.bloques_pagina);
+    if !pag.diapositiva {
+        let x_margen = estado.doc.margenes.3;
+        for (b, _) in pag.bloques_pagina.iter_mut() {
+            match b {
+                Bloque::Forma {
+                    anclado,
+                    ancla_parrafo,
+                    x_pt,
+                    ..
+                } if !*anclado && *x_pt > x_margen + 12.0 => {
+                    *anclado = true;
+                    *ancla_parrafo = true;
+                }
+                // (v0.71, R56) El cuadro girado lateral conserva
+                // su ancla absoluta de página: es un sello en el
+                // margen, no viaja con ningún párrafo.
+                Bloque::CuadroTexto {
+                    ancla_parrafo,
+                    rotacion_grados,
+                    ..
+                } if *rotacion_grados == 0.0 => {
+                    *ancla_parrafo = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    // (v0.43, punto 4) Fragmentos de símbolos (ˆ ˜ ✦) en párrafo
+    // propio: se funden con el párrafo normal vecino. Va tras los
+    // demás post-pases, con los bloques ya definitivos.
+    estado.reporte.fragmentos_fusionados += fusionar_fragmentos(&mut pag.bloques_pagina);
+    // (v0.43, punto 2) Fondos detrás: cualquier rectángulo de
+    // relleno sólido anclado va detrás del texto (ver
+    // fondos_detras), venga del pase que venga. Va aquí, con los
+    // bloques ya definitivos, tras el último pase que ancla.
+    if ctx.config.modo == ModoSalida::Fiel {
+        fondos_detras(&mut pag.bloques_pagina);
+        // (v0.61, R14) Fondos duplicados de tabla: un rectángulo
+        // anclado que es el fondo de una fila sombreada no se
+        // emite también como forma (ver
+        // quitar_fondos_duplicados_de_tabla). Va aquí, con las
+        // coordenadas todavía absolutas de página.
+        estado.reporte.fondos_duplicados_quitados +=
+            quitar_fondos_duplicados_de_tabla(&mut pag.bloques_pagina);
+    }
+    // (v0.43, Trabajador B) Anclas relativas al párrafo: las
+    // formas y fotos de figura marcadas con ancla_parrafo pasan
+    // de coordenadas absolutas de página a desplazamientos desde
+    // su párrafo portador, y se reserva en el flujo la altura de
+    // las fotos (ver anclar_a_parrafo). Va aquí, con los bloques
+    // ya definitivos, tras fondos_detras. En modo limpio se
+    // salta entero: sus anclas medidas son exactamente lo que el
+    // modo limpio no quiere (y normalizar_modo_limpio las pasa a
+    // en línea de todas formas).
+    if ctx.config.modo == ModoSalida::Fiel {
+        // (v0.48, W2) Cajas de texto medidas de la página para
+        // la franja vacía del anclaje a pie (REGLA 2): un
+        // párrafo de una sola línea conserva su x medida, y
+        // sus fragmentos dicen si cae bajo el fondo o fuera
+        // de él (un crédito de la otra columna no debe
+        // bloquear la devolución de un panel que no lo cubre).
+        // Solo texto horizontal, con tinta.
+        let cajas_texto: Vec<(f32, f32, f32, f32)> = pagina
+            .fragmentos
+            .iter()
+            .filter(|f| !f.texto.trim().is_empty() && f.angulo == 0.0 && !f.vertical)
+            .map(|f| (f.x, f.x + f.ancho, f.y - f.tamano, f.y + 0.3 * f.tamano))
+            .collect();
+        // (v0.76, R76) En una lámina de diagrama (modo fiel)
+        // los objetos del diagrama se anclan a la PÁGINA con
+        // sus coordenadas del PDF, no al párrafo portador:
+        // qué pasa — 51 objetos del árbol iban margin/paragraph
+        // y caían fuera de sitio al repaginar el flujo; por qué
+        // importa — la lámina ya cierra con salto (R58/R67), su
+        // geometría es la de la página y el ancla a párrafo
+        // solo añade el desplazamiento del portador. La prosa
+        // no entra: la señal exige pocos párrafos (≤12).
+        let diagrama = es_pagina_diagrama_bloques(&pag.bloques_pagina);
+        let (anclas, huecos, reanclados) = anclar_a_parrafo(
+            &mut pag.bloques_pagina,
+            estado.doc.margenes,
+            pagina.ancho_efectivo(),
+            Some(&cajas_texto),
+            diagrama,
+        );
+        estado.reporte.anclas_a_parrafo += anclas;
+        estado.reporte.huecos_fotos += huecos;
+        estado.reporte.fondos_reanclados_a_pie += reanclados;
+        // (v0.59, R7) Segunda pasada de huecos: las formas y
+        // cuadros que `anclar_a_parrafo` puso en línea no tenían
+        // antes medido (la primera pasada los vio anclados). La
+        // pasada es idempotente: solo escribe donde el antes es
+        // 0, así que lo ya medido no cambia.
+        espaciado_alrededor_imagenes(&mut pag.bloques_pagina, pagina.es_panel_impuesto);
+        // (v0.80, R105) El hueco de la figura se paga una vez:
+        // descuenta del espaciador de la racha lo que el flujo
+        // ya paga en su intervalo. Nunca en lámina de diagrama
+        // (su espaciador es correspondencia) ni en panel.
+        if !diagrama && !pagina.es_panel_impuesto {
+            estado.reporte.huecos_ya_pagados += descontar_hueco_ya_pagado(&mut pag.bloques_pagina);
+            estado.reporte.huecos_ya_pagados += topar_doble_paga_columnas(&mut pag.bloques_pagina);
+        }
+    }
+    }
+
+/// (v0.97, R152) Continuación de columnas, volcado de bloques al documento, salto de página y cambio de sección.
+/// Extraído verbatim de `procesar_pagina_documento`.
+/// (v0.97, R152) Volcado de los bloques de la página al documento,
+/// comentarios anclados, fondos de la sección, cambio de formato o
+/// fondo y salto de página. Extraído verbatim de
+/// `cierre_pagina_documento`.
+fn volcar_pagina_documento<'a>(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+    pag: &mut PaginaEnCurso<'a>,
+    indice_pagina: usize,
+    pagina: &'a crate::pdf_entrada::PaginaExtraida,
+) {
+// Posiciones de los párrafos de esta página (para anclar los
+// comentarios de texto a su párrafo): se calculan aquí, con
+// los bloques ya definitivos — las inserciones de marcador,
+// capítulo y anclas desplazan los índices.
+let parrafos_pagina: Vec<(usize, f32)> = pag.bloques_pagina
+    .iter()
+    .enumerate()
+    .filter_map(|(i, (b, y))| {
+        if matches!(b, Bloque::Parrafo { .. }) {
+            Some((i, *y))
+        } else {
+            None
+        }
+    })
+    .collect();
+let base_bloques = estado.doc.bloques.len();
+// (v0.42) Página de cada cierre de sección de esta página,
+// en orden de bloques: todos los cierres fluyen por aquí
+// (los de región se crean al procesar la página; el
+// CambioSeccion se registra donde se empuja, más abajo).
+for (b, _) in &pag.bloques_pagina {
+    if matches!(
+        b,
+        Bloque::CambioColumnas { .. } | Bloque::CambioSeccion { .. }
+    ) {
+        estado.cierres_pagina.push((indice_pagina + 1) as u32);
+    }
+}
+// (v0.55, REGLA 1) Se decide aquí, con la y de cada bloque:
+// el extend la pierde al volcar los bloques en doc.bloques
+// (y el CambioSeccion que se empuja después no cuenta: el
+// ayudante lo salta). En modo limpio el salto sigue siendo
+// incondicional (su normalización ya lo quita salvo antes de
+// un H1).
+// (v0.56) El fondo del bloque repetido de esta página (pie o
+// encabezado que vive en la parte header/footer) también
+// cuenta como contenido al medir el hueco de abajo: sin él,
+// suprimir el pie del cuerpo hacía creer que la página
+// terminaba vacía y el salto forzado volvía.
+let fondo_repetido = pag.fragmentos_pagina
+    .iter()
+    .zip(pag.repetido.iter())
+    .filter(|(_, r)| **r)
+    .map(|(f, _)| f.y + f.tamano)
+    .fold(0.0f32, f32::max);
+// (v0.72, R58) Página de diagrama: muchas cajas con su
+// nombre dentro (≥8 formas con texto) es una lámina — su
+// contenido va anclado y el flujo no reproduce su altura,
+// así que sin salto la sección siguiente se encimaba con
+// el diagrama al repaginar. Cada página del PDF cierra con
+// salto, como una diapositiva.
+let pagina_diagrama = es_pagina_diagrama_bloques(&pag.bloques_pagina);
+let salto_necesario = ctx.config.modo != ModoSalida::Fiel
+    || pagina_diagrama
+    || salto_pagina_necesario(
+        &pag.bloques_pagina,
+        pagina.alto_efectivo(),
+        estado.doc.margenes.2,
+        fondo_repetido,
+    );
+if std::env::var_os("NWISH_DEBUG_CAJAS").is_some() {
+    for (b, _) in &pag.bloques_pagina {
+        if let Bloque::CuadroTexto { x_pt, y_pt, parrafos, ancla_parrafo, .. } = b {
+            let t: String = parrafos.iter().flat_map(|p| p.corridas.iter().map(|c| c.texto.as_str())).collect();
+            eprintln!("[cajas] cuadro final p{}: {t:?} en {x_pt:.0},{y_pt:.0} ancla_parrafo={ancla_parrafo}", pagina.numero);
+        }
+    }
+}
+if std::env::var_os("NWISH_DEBUG_BLOQUES").is_some() {
+    for (i, (b, y)) in pag.bloques_pagina.iter().enumerate() {
+        let (kind, extra) = match b {
+            Bloque::Parrafo { corridas, espacio_antes_pt, espacio_despues_pt, fin, paso_linea_pt, keep_next, .. } => {
+                let sz = corridas.iter().map(|c| c.tamano).fold(0.0f32, f32::max);
+                let t: String = corridas.iter().map(|c| c.texto.as_str()).collect();
+                ("par", format!("sz={sz:.1} antes={espacio_antes_pt:.0} despues={espacio_despues_pt:.0} fin={:.0} paso={paso_linea_pt:.1} keep={keep_next} {:?}", fin.0, &t.chars().take(50).collect::<String>()))
+            }
+            Bloque::Espaciador { alto_pt } => ("esp", format!("alto={alto_pt:.1}")),
+            Bloque::Tabla { medidas_fila, relleno_vertical_pt, .. } => ("tbl", format!("filas={} altoflujo={:.0}", medidas_fila.len(), altura_tabla_flujo(medidas_fila, *relleno_vertical_pt))),
+            Bloque::Imagen { alto_pt, espacio_antes_pt, .. } => ("img", format!("alto={alto_pt:.0} antes={espacio_antes_pt:.0}")),
+            Bloque::FilaImagenes { imagenes, espacio_antes_pt, .. } => ("fila", format!("n={} alto={:.0} antes={espacio_antes_pt:.0}", imagenes.len(), imagenes.iter().map(|e| e.alto_pt()).fold(0.0f32, f32::max))),
+            Bloque::Forma { alto_pt, anclado, ancla_parrafo, detras, texto_dentro, espacio_antes_pt, .. } => ("forma", format!("alto={alto_pt:.0} anclado={anclado} rel={ancla_parrafo} detras={detras} texto={} antes={espacio_antes_pt:.0}", texto_dentro.len())),
+            Bloque::Dibujo { alto_pt, anclado, ancla_parrafo, espacio_antes_pt, .. } => ("dibujo", format!("alto={alto_pt:.0} anclado={anclado} rel={ancla_parrafo} antes={espacio_antes_pt:.0}")),
+            Bloque::ImagenAnclada { alto_pt, ancla_parrafo, detras, .. } => ("imganc", format!("alto={alto_pt:.0} rel={ancla_parrafo} detras={detras}")),
+            Bloque::CuadroTexto { alto_pt, anclado, ancla_parrafo, parrafos, .. } => {
+                let t: String = parrafos.iter().flat_map(|p| p.corridas.iter().map(|c| c.texto.as_str())).collect();
+                ("cuadro", format!("alto={alto_pt:.0} anclado={anclado} rel={ancla_parrafo} {:?}", &t.chars().take(50).collect::<String>()))
+            }
+            Bloque::CambioColumnas { num, .. } => ("cols", format!("num={num}")),
+            _ => ("otro", String::new()),
+        };
+        eprintln!("[bloques] p{} {} y={:.0} fondo={} {} {}", pagina.numero, i, y, fondo_bloque(b, *y).map(|f| format!("{f:.0}")).unwrap_or_else(|| "-".into()), kind, extra);
+    }
+}
+// (v0.81, R110) Hueco de arranque de página: tras un salto
+// forzado, el primer párrafo arranca pegado al margen
+// superior aunque en el PDF su título baja 12-18 pt del
+// margen (su «antes» tras salto se ignora). Se paga con un
+// espaciador medido: base - 0,9×tamaño - margen. También en
+// la primera página si una forma anclada precede al título
+// (portada: nadie pagaba los ~170 pt hasta el título y el
+// camino del «antes» inicial se corta en la forma). Guardas:
+// modo fiel, fuera de diagrama/panel, hueco >5 pt, y en la
+// primera página sin «antes» ya medido que lo pague.
+if ctx.config.modo == ModoSalida::Fiel && !pagina_diagrama && !pagina.es_panel_impuesto {
+    let mut objetivo: Option<usize> = None;
+    let mut forma_previa = false;
+    for (i, (b, _)) in pag.bloques_pagina.iter().enumerate() {
+        match b {
+            Bloque::Marcador { .. } | Bloque::CambioColumnas { .. } => continue,
+            Bloque::Forma { anclado: true, .. }
+            | Bloque::Dibujo { anclado: true, .. }
+            | Bloque::CuadroTexto { anclado: true, .. }
+            | Bloque::ImagenAnclada { .. } => {
+                forma_previa = true;
+                continue;
+            }
+            Bloque::Parrafo { corridas, .. } if !corridas.is_empty() => {
+                objetivo = Some(i);
+                break;
+            }
+            _ => break,
+        }
+    }
+    let aplica = estado.arranque_forzado_previo || (indice_pagina == 0 && forma_previa);
+    if aplica {
+        if let Some(pos) = objetivo {
+            let (y, tam, antes) = match &pag.bloques_pagina[pos].0 {
+                Bloque::Parrafo { corridas, espacio_antes_pt, .. } => (
+                    pag.bloques_pagina[pos].1,
+                    corridas.iter().map(|c| c.tamano).fold(0.0f32, f32::max),
+                    *espacio_antes_pt,
+                ),
+                _ => (0.0, 0.0, 0.0),
+            };
+            let hueco = y - 0.9 * tam - estado.doc.margenes.0;
+            if hueco > 5.0 && !(indice_pagina == 0 && antes > 5.0) {
+                if indice_pagina > 0 {
+                    if let Bloque::Parrafo { espacio_antes_pt, .. } =
+                        &mut pag.bloques_pagina[pos].0
+                    {
+                        *espacio_antes_pt = 0.0;
+                    }
+                }
+                pag.bloques_pagina.insert(
+                    pos,
+                    (Bloque::Espaciador { alto_pt: hueco.min(220.0) }, y),
+                );
+                estado.reporte.huecos_arranque += 1;
+            }
+        }
+    }
+}
+estado.doc.bloques
+    .extend(std::mem::take(&mut pag.bloques_pagina).into_iter().map(|(b, _)| b));
+// Comentarios de texto (v0.11): se anclan al párrafo de la
+// página cuya base esté más cerca del centro del rectángulo de
+// la anotación (el icono del comentario se pone junto a su
+// párrafo, no encima de él).
+for anot in pagina
+    .anotaciones
+    .iter()
+    .filter(|a| a.tipo == TipoAnotacion::Texto)
+{
+    if anot.contenido.trim().is_empty() {
+        estado.reporte.anotaciones_sin_equivalente += 1;
+        estado.reporte.avisos.push(format!(
+            "Página {}: un comentario vacío no se convirtió.",
+            pagina.numero
+        ));
+        continue;
+    }
+    let y_centro = pagina.alto_efectivo() - (anot.y0 + anot.y1) / 2.0;
+    let mejor = parrafos_pagina.iter().min_by(|(_, ya), (_, yb)| {
+        (y_centro - *ya)
+            .abs()
+            .partial_cmp(&(y_centro - *yb).abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    match mejor {
+        Some((pos, y_par)) => {
+            if (y_centro - *y_par).abs() > 60.0 {
+                estado.reporte.avisos.push(format!(
+                    "Página {}: el comentario de '{}' quedó a más de 60 pt de su párrafo más cercano; se ancló a él igualmente.",
+                    pagina.numero, anot.autor
+                ));
+            }
+            estado.doc.comentarios.push(Comentario {
+                autor: anot.autor.clone(),
+                fecha: anot.fecha.clone(),
+                texto: anot.contenido.clone(),
+                bloque: base_bloques + pos,
+            });
+            estado.reporte.comentarios += 1;
+        }
+        None => {
+            estado.reporte.anotaciones_sin_equivalente += 1;
+            estado.reporte.avisos.push(format!(
+                "Página {}: un comentario no tiene párrafo donde anclarse; no se convirtió.",
+                pagina.numero
+            ));
+        }
+    }
+}
+
+// --- Fondos de la sección ---
+// La primera página de la sección (salvo la portada, que no
+// cuenta: su sección lleva el encabezado vacío) fija los
+// fondos de la sección.
+if !(ctx.es_portada && indice_pagina == 0) && estado.fondos_seccion_actual.is_none() {
+    estado.fondos_seccion_actual = Some(pag.fondos_pagina_actual.clone());
+}
+
+// --- Cambio de formato de hoja o de fondo ---
+// Si la página siguiente tiene otro tamaño efectivo (orientación
+// o formato distinto) o otro conjunto de fondos, la sección que
+// termina aquí lleva su tamaño en un marcador; la portada no
+// lleva marcador porque su sección ya se cierra en su propio
+// párrafo.
+if let Some(sig) = ctx.paginas.get(indice_pagina + 1) {
+    let tam_actual = (pagina.ancho_efectivo(), pagina.alto_efectivo());
+    let tam_sig = (sig.ancho_efectivo(), sig.alto_efectivo());
+    let cambio_tamano = (tam_actual.0 - tam_sig.0).abs() > 1.0
+        || (tam_actual.1 - tam_sig.1).abs() > 1.0;
+    let cambio_fondo = ctx.fondos_por_pagina[indice_pagina]
+        != ctx.fondos_por_pagina[indice_pagina + 1];
+    // (v0.43) En modo limpio solo el cambio de tamaño rompe la
+    // sección: el de fondo no, porque las secciones de fondo
+    // son formato posicional que el modo limpio quita.
+    let rompe_seccion = cambio_tamano
+        || (cambio_fondo && ctx.config.modo == ModoSalida::Fiel);
+    if rompe_seccion && !(ctx.es_portada && indice_pagina == 0) {
+        estado.doc.bloques.push(Bloque::CambioSeccion {
+            ancho_pt: tam_actual.0,
+            alto_pt: tam_actual.1,
+            // (v0.33) La sección que se cierra es de paneles
+            // impuestos si la página que la cierra lo es: sus
+            // márgenes son mínimos (2 pt), no los del documento.
+            margenes: if pagina.es_panel_impuesto {
+                Some((2.0, 2.0, 2.0, 2.0))
+            } else {
+                None
+            },
+        });
+        // (v0.42) El CambioSeccion también es un cierre: su
+        // página va al registro, en orden de bloques.
+        estado.cierres_pagina.push((indice_pagina + 1) as u32);
+        estado.doc.fondos_seccion
+            .push(estado.fondos_seccion_actual.take().unwrap_or_default());
+        estado.doc.secciones_pagina.push(indice_pagina as u32 + 2);
+    }
+}
+// Salto de página al final de cada página del PDF (v0.8): el
+// fin de página del PDF es un salto real del documento.
+// (v0.55, REGLA 1) Solo si la página lo pide: una página que
+// se llena hasta abajo con texto que fluye no fuerza una
+// página nueva — el texto fluye y Word pagina solo. Antes el
+// salto era incondicional y desperdiciaba el resto de la
+// página cada vez que el contenido se derramaba (el Chromium
+// perdía 7 páginas por esto). La decisión se tomó antes del
+// extend (`salto_necesario`). No se pone tras la última
+// página, ni tras la portada (su sección ya salta), ni si la
+// página ya terminó en cambio de sección (que ya salta).
+if salto_necesario
+    && indice_pagina + 1 < ctx.paginas.len()
+    && !(ctx.es_portada && indice_pagina == 0)
+    && !matches!(estado.doc.bloques.last(), Some(Bloque::CambioSeccion { .. }))
+{
+    estado.doc.bloques.push(Bloque::SaltoPagina);
+    estado.reporte.saltos_pagina += 1;
+}
+estado.arranque_forzado_previo = matches!(
+    estado.doc.bloques.last(),
+    Some(Bloque::SaltoPagina) | Some(Bloque::CambioSeccion { .. })
+);
+}
+
+fn cierre_pagina_documento<'a>(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+    pag: &mut PaginaEnCurso<'a>,
+    indice_pagina: usize,
+    pagina: &'a crate::pdf_entrada::PaginaExtraida,
+) {
+    // (v0.70, R55) Continuación de columnas entre páginas: «si la
+    // página anterior era a dos columnas y esta solo trae texto
+    // dentro de la banda de la columna izquierda, con la misma
+    // geometría, es la misma sección a dos columnas aunque la
+    // derecha venga vacía». Sin esto, la última página de las
+    // referencias salía a una columna a todo lo ancho y pegada
+    // (refs [52]-[55]). Guardas: un solo grupo, sin tablas ni
+    // cambio de columnas ya emitido, texto abundante confinado a
+    // la banda izquierda y ancho de columna real.
+    let mut continuacion_columnas = false;
+    // Geometría de dos columnas de ESTA página: la sección se
+    // detecta por región dentro de reconstruir_pagina (bloques
+    // CambioColumnas num>=2), no por grupos de página; las bandas
+    // se miden de los fragmentos a cada lado del centro.
+    let frags_pagina: Vec<&Fragmento> = pag.grupos
+        .iter()
+        .flat_map(|g| g.fragmentos.iter())
+        .filter(|f| !f.texto.trim().is_empty() && f.angulo == 0.0)
+        .collect();
+    let columnas_esta_pagina: Option<(f32, f32, f32)> = {
+        let ancho = pagina.ancho_efectivo();
+        let centro = ancho / 2.0;
+        let hay_seccion = pag.bloques_pagina.iter().any(|(b, _)| {
+            matches!(b, Bloque::CambioColumnas { num, .. } if *num >= 2)
+        });
+        let x1_izq = frags_pagina
+            .iter()
+            .filter(|f| f.x + f.ancho <= centro + 6.0)
+            .map(|f| f.x + f.ancho)
+            .fold(0.0f32, f32::max);
+        let x0_der = frags_pagina
+            .iter()
+            .filter(|f| f.x >= centro - 6.0)
+            .map(|f| f.x)
+            .fold(f32::INFINITY, f32::min);
+        if hay_seccion
+            && x1_izq > 0.25 * ancho
+            && x0_der < 0.75 * ancho
+            && x0_der > x1_izq
+        {
+            Some((x1_izq, x0_der, x0_der - x1_izq))
+        } else {
+            None
+        }
+    };
+    if let Some((x1_izq, _x0_der, espacio)) = estado.columnas_pagina_previa {
+        let ancho = pagina.ancho_efectivo();
+        let frags: &Vec<&Fragmento> = &frags_pagina;
+        let x_min = frags.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
+        let x_max = frags
+            .iter()
+            .map(|f| f.x + f.ancho)
+            .fold(0.0f32, f32::max);
+        let n_parrafos = pag.bloques_pagina
+            .iter()
+            .filter(|(b, _)| matches!(b, Bloque::Parrafo { .. }))
+            .count();
+        let sin_tabla_ni_cambio = !pag.bloques_pagina.iter().any(|(b, _)| {
+            matches!(
+                b,
+                Bloque::Tabla { .. } | Bloque::CambioColumnas { .. }
+            )
+        });
+        if pag.grupos.len() == 1
+            && !pag.diapositiva
+            && frags.len() >= 40
+            && n_parrafos >= 3
+            && sin_tabla_ni_cambio
+            && x_max <= x1_izq + 6.0
+            && x_min >= estado.doc.margenes.3 - 12.0
+            && x_max - x_min >= 0.30 * ancho
+            && x_max - x_min <= 0.55 * ancho
+        {
+            if let (Some(primero), Some(ultimo)) = (
+                pag.bloques_pagina
+                    .iter()
+                    .position(|(b, _)| matches!(b, Bloque::Parrafo { .. })),
+                pag.bloques_pagina
+                    .iter()
+                    .rposition(|(b, _)| matches!(b, Bloque::Parrafo { .. })),
+            ) {
+                let y_abre = pag.bloques_pagina[primero].1 - 0.5;
+                let y_cierra = pag.bloques_pagina[ultimo].1 + 0.5;
+                pag.bloques_pagina.insert(
+                    primero,
+                    (
+                        Bloque::CambioColumnas {
+                            num: 2,
+                            espacio_pt: espacio,
+                            ancho_pt: ancho,
+                            alto_pt: pagina.alto_efectivo(),
+                            minimo: false,
+                        },
+                        y_abre,
+                    ),
+                );
+                pag.bloques_pagina.insert(
+                    ultimo + 2,
+                    (
+                        Bloque::CambioColumnas {
+                            num: 1,
+                            espacio_pt: 18.0,
+                            ancho_pt: ancho,
+                            alto_pt: pagina.alto_efectivo(),
+                            minimo: false,
+                        },
+                        y_cierra,
+                    ),
+                );
+                continuacion_columnas = true;
+                estado.reporte.columnas_texto += 1;
+            }
+        }
+    }
+    // Estado para la página siguiente: la geometría de esta si
+    // fue a dos columnas; si fue continuación, se conserva (puede
+    // seguir otra); en cualquier otro caso se olvida.
+    if columnas_esta_pagina.is_some() {
+        estado.columnas_pagina_previa = columnas_esta_pagina;
+    } else if !continuacion_columnas {
+        estado.columnas_pagina_previa = None;
+    }
+    volcar_pagina_documento(ctx, estado, pag, indice_pagina, pagina);
+}
+
+fn procesar_pagina_documento<'a>(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+    indice_pagina: usize,
+    pagina: &crate::pdf_entrada::PaginaExtraida,
+) {
+    // (v0.97, R152) Página en curso: lo que las fases de la página
+    // se pasan entre sí (antes variables sueltas del bucle).
+    let mut pag = PaginaEnCurso {
+        fondos_pagina_actual: Vec::new(),
+        imagenes_contenido: Vec::new(),
+        imagenes_fondo_pagina: Vec::new(),
+        fragmentos_pagina: Vec::new(),
+        repetido: Vec::new(),
+        pie: Vec::new(),
+        cuerpo: Vec::new(),
+        rotados: Vec::new(),
+        notas_sin_referencia: Vec::new(),
+        dibujos_usados: std::collections::HashSet::new(),
+        cuadros_texto: Vec::new(),
+        bandas_pagina: Vec::new(),
+        grupos: Vec::new(),
+        bloques_pagina: Vec::new(),
+        imagenes_usadas: HashSet::new(),
+        diapositiva: false,
+        bordes_imagen: Vec::new(),
+        cajas_fondo: Vec::new(),
+        cajas_tarjeta_pagina: Vec::new(),
+    };
+    clasificar_imagenes_pagina(ctx, estado, &mut pag, indice_pagina, pagina);
+
+    repartir_fragmentos_pagina(ctx, estado, &mut pag, indice_pagina, pagina);
+
+    notas_al_pie_pagina(ctx, estado, &mut pag, indice_pagina, pagina);
+
+    cuadros_texto_pagina(ctx, estado, &mut pag, indice_pagina, pagina);
+
+    grupos_columnas_pagina(ctx, estado, &mut pag, indice_pagina, pagina);
+
+    restos_pagina(ctx, estado, &mut pag, indice_pagina, pagina);
+    postpases_pagina(ctx, estado, &mut pag, indice_pagina, pagina);
+    cierre_pagina_documento(ctx, estado, &mut pag, indice_pagina, pagina);
+}
+
+/// (v0.97, R152) Cierre de la reconstrucción: recuentos, medidas
+/// globales (interlineado, relleno de celda, márgenes, espaciados),
+/// avisos, pie repetido y folios medidos. Extraído verbatim de
+/// `reconstruir`.
+/// (v0.97, R152) Recuentos finales sobre el documento completo (párrafos, títulos, listas, notas, enlaces, celdas combinadas).
+/// Extraído verbatim de `cerrar_reconstruccion`.
+fn recuentos_finales_reconstruccion(
+    _ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+) {
+// Recuentos finales sobre el documento completo.
+estado.reporte.parrafos = estado.doc
+    .bloques
+    .iter()
+    .filter(|b| matches!(b, Bloque::Parrafo { .. }))
+    .count();
+estado.reporte.titulos = estado.doc
+    .bloques
+    .iter()
+    .filter(|b| matches!(b, Bloque::Parrafo { estilo, .. } if *estilo != Estilo::Normal))
+    .count();
+// Títulos por rol de estructura (v0.14), por nivel.
+estado.reporte.titulos_rol_h1 = estado.doc
+    .bloques
+    .iter()
+    .filter(|b| {
+        matches!(b, Bloque::Parrafo { estilo: Estilo::Titulo1, titulo_por_rol: true, .. })
+    })
+    .count();
+estado.reporte.titulos_rol_h2 = estado.doc
+    .bloques
+    .iter()
+    .filter(|b| {
+        matches!(b, Bloque::Parrafo { estilo: Estilo::Titulo2, titulo_por_rol: true, .. })
+    })
+    .count();
+estado.reporte.titulos_rol_h3 = estado.doc
+    .bloques
+    .iter()
+    .filter(|b| {
+        matches!(b, Bloque::Parrafo { estilo: Estilo::Titulo3, titulo_por_rol: true, .. })
+    })
+    .count();
+estado.reporte.listas = estado.doc
+    .bloques
+    .iter()
+    .filter(|b| matches!(b, Bloque::Parrafo { lista: Some(_), .. }))
+    .count();
+estado.reporte.notas_pie = estado.doc.notas_pie.len();
+// Superíndices y subíndices (v0.11): se cuentan en párrafos,
+// celdas y notas al pie.
+{
+    let mut sup = 0usize;
+    let mut sub = 0usize;
+    let mut contar = |corridas: &[Corrida]| {
+        for c in corridas {
+            match c.vert_align {
+                VertAlign::Super => sup += 1,
+                VertAlign::Sub => sub += 1,
+                VertAlign::Ninguno => {}
+            }
+        }
+    };
+    for b in &estado.doc.bloques {
+        match b {
+            Bloque::Parrafo { corridas, .. } => contar(corridas),
+            Bloque::Tabla {
+                encabezado, filas, ..
+            } => {
+                for cel in encabezado.iter().flatten().chain(filas.iter().flatten()) {
+                    for linea in &cel.lineas {
+                        contar(linea);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for nota in &estado.doc.notas_pie {
+        contar(nota);
+    }
+    estado.reporte.superindices = sup;
+    estado.reporte.subindices = sub;
+}
+estado.reporte.hipervinculos = {
+    let mut uris: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut internos: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut recoge = |corridas: &[Corrida]| {
+        for c in corridas {
+            if let Some(u) = &c.enlace {
+                uris.insert(u.clone());
+            }
+            if let Some(m) = &c.enlace_interno {
+                internos.insert(m.clone());
+            }
+        }
+    };
+    for b in &estado.doc.bloques {
+        match b {
+            Bloque::Parrafo { corridas, .. } => recoge(corridas),
+            Bloque::Tabla { encabezado, filas, .. } => {
+                for cel in encabezado.iter().flatten().chain(filas.iter().flatten()) {
+                    for linea in &cel.lineas {
+                        recoge(linea);
+                    }
+                }
+            }
+            Bloque::Imagen { .. } => {}
+            Bloque::FilaImagenes { .. } => {}
+            Bloque::ImagenAnclada { .. } => {}
+            Bloque::Dibujo { .. } => {}
+            Bloque::Forma { .. } => {}
+            Bloque::CuadroTexto { parrafos, .. } => {
+                for par in parrafos {
+                    recoge(&par.corridas);
+                }
+            }
+            Bloque::CambioSeccion { .. } => {}
+            Bloque::CambioColumnas { .. } => {}
+            Bloque::SaltoPagina => {}
+            Bloque::Espaciador { .. } => {}
+            Bloque::Marcador { .. } => {}
+        }
+    }
+    for nota in &estado.doc.notas_pie {
+        recoge(nota);
+    }
+    estado.reporte.enlaces_internos = internos.len();
+    uris.len()
+};
+estado.reporte.celdas_combinadas = estado.doc
+    .bloques
+    .iter()
+    .flat_map(|b| match b {
+        Bloque::Tabla { encabezado, filas, .. } => encabezado
+            .iter()
+            .flatten()
+            .chain(filas.iter().flatten())
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    })
+    .filter(|c| c.grid_span > 1 || c.v_merge != VMerge::Ninguno)
+    .count();
+}
+
+/// (v0.97, R152) Medidas globales: interlineado de celdas y del cuerpo, relleno vertical, márgenes laterales y espaciados.
+/// Extraído verbatim de `cerrar_reconstruccion`.
+fn medidas_globales_reconstruccion(
+    ctx: &ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+) {
+// Interlineado medido en las celdas: mediana de hueco / (1.2 × tamaño).
+// El sencillo de Word es ~1.2 × tamaño de fuente, así que el múltiplo
+// queda en 1.0 cuando el PDF usa el sencillo, y mayor cuando el PDF
+// respira más entre líneas. Se limita a [1.0, 2.0]; sin muestras, 0.0.
+let mut multiplos: Vec<f32> = estado.muestras_interlineado
+    .iter()
+    .map(|(hueco, tam)| hueco / (1.2 * tam.max(6.0)))
+    .filter(|m| (0.8..=2.5).contains(m))
+    .collect();
+multiplos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+if let Some(med) = multiplos.get(multiplos.len() / 2) {
+    estado.doc.interlineado_celdas = med.clamp(1.0, 2.0);
+}
+// Relleno vertical de celda medido por tabla (v0.7): el paso entre
+// las primeras baselines de dos filas seguidas es la altura de la
+// fila (renglones × (línea + antes + después) + relleno arriba +
+// abajo). El relleno es la mediana de ese resto por tabla; nunca se
+// inventa: si el medido es ~0 la celda no lleva relleno vertical
+// (el 40/40 dxa fijo de antes hacía cada fila ~5 pt más alta que
+// en el original). La altura de línea y el antes/después son los
+// que el escritor va a escribir (misma rama que en `xml_celda`:
+// múltiplo 1.0 y 1 pt + 1 pt si el medido es cercano al sencillo;
+// si no, el múltiplo medido sin antes ni después).
+{
+    let mult = if estado.doc.interlineado_celdas > 0.0 {
+        estado.doc.interlineado_celdas
+    } else {
+        1.0
+    };
+    let (mult_ef, antes_despues) = if mult <= 1.12 {
+        (1.0, 2.0)
+    } else {
+        (mult, 0.0)
+    };
+    for bloque in &mut estado.doc.bloques {
+        if let Bloque::Tabla {
+            medidas_fila,
+            relleno_vertical_pt,
+            ..
+        } = bloque
+        {
+            let mut restos: Vec<f32> = Vec::new();
+            for w in medidas_fila.windows(2) {
+                let (y0, n0, t0) = w[0];
+                let (y1, _, _) = w[1];
+                let paso = y1 - y0;
+                if paso <= 0.0 || paso > 200.0 {
+                    continue;
+                }
+                restos.push(paso - n0 as f32 * (mult_ef * 1.2 * t0 + antes_despues));
+            }
+            restos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let med = restos.get(restos.len() / 2).copied().unwrap_or(0.0);
+            *relleno_vertical_pt = med.clamp(0.0, 12.0);
+        }
+    }
+}
+// Después de párrafo antes de una tabla (v0.7): `despues_de` restó
+// 1.0 pt fijo por el margen superior de celda, pero el relleno
+// medido de la tabla es otro (0 pt en el reporte de
+// calificaciones, ~3.6 pt en el simposio). Se corrige con el
+// relleno medido: después = medido + 1.0 - relleno/2. Solo para
+// párrafos normales: en los títulos la fórmula ya es correcta
+// (el título del reporte da 8.0 en los dos PDF y la corrección lo
+// subiría a 9.0), porque su geometría de línea compensa ese 1.0.
+{
+    let n = estado.doc.bloques.len();
+    for i in 0..n.saturating_sub(1) {
+        let top_pad = match &estado.doc.bloques[i + 1] {
+            Bloque::Tabla {
+                relleno_vertical_pt, ..
+            } => Some(*relleno_vertical_pt / 2.0),
+            _ => None,
+        };
+        if let Some(top_pad) = top_pad {
+            if let Bloque::Parrafo {
+                estilo,
+                espacio_despues_pt,
+                ..
+            } = &mut estado.doc.bloques[i]
+            {
+                if *estilo == Estilo::Normal && *espacio_despues_pt >= 0.0 {
+                    *espacio_despues_pt =
+                        redondear_espaciado(*espacio_despues_pt + 1.0 - top_pad);
+                }
+            }
+        }
+    }
+}
+// Márgenes laterales con tabla desbordada (v0.7): si una tabla
+// centrada es más ancha que el área de texto (Word la centra en
+// la página: empieza en (612-ancho)/2) y `medir_margenes` se creyó
+// su extensión, los márgenes salen demasiado pequeños. Una tabla
+// de firmas (sin bordes, 1 fila, 2 columnas iguales) abarca todo
+// el ancho útil: su ancho es el del área de texto. Si el área
+// inferida es más ancha que ella, se corrigen los laterales a
+// (página - ancho_firmas) / 2.
+{
+    let ancho_pagina = ctx.paginas
+        .first()
+        .map(|p| p.ancho_efectivo())
+        .unwrap_or(612.0);
+    let mut ancho_firmas: f32 = 0.0;
+    for bloque in &estado.doc.bloques {
+        if let Bloque::Tabla {
+            anchos_pt,
+            filas,
+            con_bordes,
+            ..
+        } = bloque
+        {
+            if !*con_bordes
+                && filas.len() == 1
+                && anchos_pt.len() == 2
+                && (anchos_pt[0] - anchos_pt[1]).abs() <= 2.0
+            {
+                ancho_firmas = ancho_firmas.max(anchos_pt[0] + anchos_pt[1]);
+            }
+        }
+    }
+    let ancho_texto = ancho_pagina - estado.doc.margenes.3 - estado.doc.margenes.1;
+    if ancho_firmas > 0.7 * ancho_pagina && ancho_texto > ancho_firmas + 10.0 {
+        let m = ((ancho_pagina - ancho_firmas) / 2.0 * 2.0).round() / 2.0;
+        estado.doc.margenes.1 = m;
+        estado.doc.margenes.3 = m;
+    }
+}
+// Interlineado y espaciado del cuerpo, medidos del PDF (v0.4): el
+// paso entre baselines de un mismo párrafo y el hueco entre
+// párrafos. Sin ellos el .docx salía más compacto que el original
+// (el sintético horizontal pasaba de 3 páginas a 2) porque el
+// estilo Normal escribía siempre 6 pt después y el sencillo.
+fn mediana(mut v: Vec<f32>) -> Option<f32> {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    v.get(v.len() / 2).copied()
+}
+let razones_paso: Vec<f32> = estado.muestras_paso
+    .iter()
+    .map(|(paso, tam)| paso / tam.max(6.0))
+    .filter(|r| (1.0..=2.0).contains(r))
+    .collect();
+if let Some(r) = mediana(razones_paso) {
+    estado.doc.paso_cuerpo = r.clamp(1.0, 2.0);
+}
+if let Some(t) = mediana(estado.muestras_paso.iter().map(|(_, tam)| *tam).collect()) {
+    estado.doc.tamano_cuerpo_pt = t;
+}
+estado.doc.despues_cuerpo_pt = -1.0;
+estado.doc.despues_lista_pt = -1.0;
+if estado.doc.paso_cuerpo > 0.0 {
+    let despues: Vec<f32> = estado.muestras_despues
+        .iter()
+        .map(|(hueco, tam)| hueco - estado.doc.paso_cuerpo * tam.max(6.0))
+        .filter(|d| (0.0..=30.0).contains(d))
+        .collect();
+    if let Some(d) = mediana(despues) {
+        estado.doc.despues_cuerpo_pt = redondear_espaciado(d);
+    }
+    let despues_lista: Vec<f32> = estado.muestras_despues_lista
+        .iter()
+        .map(|(hueco, tam)| hueco - estado.doc.paso_cuerpo * tam.max(6.0))
+        .filter(|d| (0.0..=30.0).contains(d))
+        .collect();
+    if let Some(d) = mediana(despues_lista) {
+        estado.doc.despues_lista_pt = redondear_espaciado(d);
+    }
+}
+// Espacio antes del título que abre el documento (sin portada): se
+// mide de su primera base en el PDF (margen superior que escribe el
+// .docx, 72 pt, + antes + ascendente ~ el tamaño). En LibreOffice el
+// "antes" se aplica al inicio del documento pero se ignora tras un
+// salto de página o de sección, así que solo se escribe aquí.
+if std::env::var_os("NWISH_DEBUG_PRIMERA").is_some() {
+    eprintln!(
+        "[primera] portada={} info={:?} margen_top={:.1} bloques={:?}",
+        ctx.es_portada,
+        estado.primera_info,
+        estado.doc.margenes.0,
+        estado.doc.bloques
+            .iter()
+            .take(6)
+            .map(|b| std::mem::discriminant(b))
+            .collect::<Vec<_>>()
+    );
+}
+if !ctx.es_portada {
+    // El primer párrafo con texto puede no ser el primer bloque
+    // (marcadores de destino delante: demo trae cinco). Se
+    // busca entre los primeros bloques, sin cruzar un salto de
+    // página ni un espaciador ya medido que coloque el texto.
+    let mut objetivo: Option<usize> = None;
+    for (i, b) in estado.doc.bloques.iter().take(12).enumerate() {
+        match b {
+            Bloque::Marcador { .. } => continue,
+            Bloque::Parrafo { corridas, .. } if !corridas.is_empty() => {
+                objetivo = Some(i);
+                break;
+            }
+            _ => break,
+        }
+    }
+    if let Some(Bloque::Parrafo {
+        espacio_antes_pt, ..
+    }) = objetivo.and_then(|i| estado.doc.bloques.get_mut(i))
+    {
+        if let Some((y, tam)) = estado.primera_info {
+            // (v0.77, R80) Contra el margen superior MEDIDO,
+            // no contra 72 pt fijos: con margen de 51 pt el
+            // título inicial del demo quedaba 12 pt arriba y
+            // todo el flujo de la página con él (en sitio
+            // 13/685; con el antes medido, 232/685). La base
+            // cae a ~0,9×tamaño bajo la parte superior del
+            // párrafo. Tope amplio: una portada de título
+            // puede bajar 60+ pt del margen (pesado).
+            let antes = (y - 0.9 * tam - estado.doc.margenes.0).clamp(0.0, 160.0);
+            if antes > *espacio_antes_pt {
+                *espacio_antes_pt = antes;
+            }
+        }
+    }
+}
+// Párrafo vacío final tras una tabla: Word siempre deja un párrafo
+// después de una tabla al final del documento (el cuerpo no puede
+// terminar en tabla). Si el último bloque es una tabla, se añade el
+// párrafo vacío que el original trae y que el PDF no muestra (no hay
+// texto tras la tabla, así que no se puede medir: se sintetiza).
+if matches!(estado.doc.bloques.last(), Some(Bloque::Tabla { .. })) {
+    estado.doc.bloques.push(Bloque::Parrafo {
+        corridas: Vec::new(),
+        estilo: Estilo::Normal,
+        lista: None,
+        espacio_despues_pt: -1.0,
+        espacio_antes_pt: 0.0,
+        centrado: false,
+        justificado: false,
+        colgante_pt: 0.0,
+        sangria_derecha_pt: None,
+            alineacion_derecha: false,
+        sombreado: None,
+        capitular: None,
+        sangria_izquierda_pt: None,
+        keep_next: false,
+        titulo_por_rol: false,
+        fin: (0.0, 0.0),
+        paso_linea_pt: 0.0,
+        borde_inferior: None,
+        linea_exacta_panel: false,
+    });
+}
+}
+
+/// (v0.97, R152) Avisos finales, número de página del pie como campo
+/// PAGE, encabezado/pie repetidos y folios impresos medidos.
+/// Extraído verbatim de `cerrar_reconstruccion`.
+fn avisos_pie_folios_reconstruccion(
+    ctx: &mut ContextoReconstruccion,
+    estado: &mut EstadoReconstruccion,
+) {
+// Aviso de degradados: Word no admite degradados como fondo; el
+// motor los aproximó con su color dominante.
+if estado.reporte.degradados > 0 {
+    estado.reporte.avisos.push(format!(
+        "{} degradado(s) aproximado(s) con su color dominante como sombreado (Word no admite degradados como fondo).",
+        estado.reporte.degradados
+    ));
+}
+// (v0.43, punto 6b) Las tarjetas de degradado (caja de color
+// detrás de un texto en una diapositiva) salieron como forma
+// anclada detrás, no como sombreado: se avisa aparte para que
+// el recuento de degradados no se lea como sombreado.
+if estado.reporte.tarjetas_degradado > 0 {
+    estado.reporte.avisos.push(format!(
+        "{} tarjeta(s) de degradado emitida(s) como forma detrás del texto (caja de color medida, no sombreado de párrafo).",
+        estado.reporte.tarjetas_degradado
+    ));
+}
+// (v0.46, WF) Tarjetas de rectángulo sólido: como las de
+// degradado, pero para `Relleno`s.
+if estado.reporte.tarjetas_relleno > 0 {
+    estado.reporte.avisos.push(format!(
+        "{} tarjeta(s) de rectángulo sólido emitida(s) como forma detrás del texto (caja de color medida, no sombreado de párrafo).",
+        estado.reporte.tarjetas_relleno
+    ));
+}
+// (v0.47, WC) Panel impuesto: sangrías izquierdas medidas
+// (ver `ajustar_pagina_panel`).
+if estado.reporte.sangrias_panel > 0 {
+    estado.reporte.avisos.push(format!(
+        "Panel impuesto: {} párrafo(s) con sangría izquierda medida (borde izquierdo del PDF).",
+        estado.reporte.sangrias_panel
+    ));
+}
+// Número de página del pie como campo PAGE (v0.11, ítem 7): el pie
+// repetido del PDF se resuelve por mayoría (el valor que más
+// páginas traen) y se escribe como campo, no como texto fijo.
+if !estado.pie_numeros.is_empty() {
+    let mut conteo: Vec<((String, String, String), usize)> = Vec::new();
+    for (_, pn) in &estado.pie_numeros {
+        if let Some(e) = conteo.iter_mut().find(|(v, _)| v == pn) {
+            e.1 += 1;
+        } else {
+            conteo.push((pn.clone(), 1));
+        }
+    }
+    if let Some((ganador, _)) = conteo.into_iter().max_by_key(|(_, n)| *n) {
+        estado.doc.pie_numero = Some(ganador);
+        estado.reporte.pie_numero = true;
+    }
+    // (v0.31) ¿Alterna el folio de lado por paridad? Mayoría por
+    // paridad de página del PDF: si las impares van de un lado y
+    // las pares de otro (cada mayoría ≥70% de su paridad y con
+    // ≥3 páginas), se escriben dos pies (impar y par) en vez de
+    // uno solo. El pie por defecto pasa a ser el de las impares.
+    let mayoria_paridad =
+        |impar: bool| -> Option<((String, String, String), usize, usize)> {
+            let mut conteo: Vec<((String, String, String), usize)> = Vec::new();
+            let mut total = 0usize;
+            for (pag, pn) in &estado.pie_numeros {
+                if (*pag % 2 == 1) == impar {
+                    total += 1;
+                    if let Some(e) = conteo.iter_mut().find(|(v, _)| v == pn) {
+                        e.1 += 1;
+                    } else {
+                        conteo.push((pn.clone(), 1));
+                    }
+                }
+            }
+            conteo
+                .into_iter()
+                .max_by_key(|(_, n)| *n)
+                .map(|(v, n)| (v, n, total))
+        };
+    if let (Some((imp, n_imp, tot_imp)), Some((par, n_par, tot_par))) =
+        (mayoria_paridad(true), mayoria_paridad(false))
+    {
+        if tot_imp >= 3
+            && tot_par >= 3
+            && n_imp * 10 >= tot_imp * 7
+            && n_par * 10 >= tot_par * 7
+            && imp.2 != par.2
+        {
+            estado.doc.pie_numero = Some(imp.clone());
+            estado.doc.pie_numero_par = Some((imp, par));
+        }
+    }
+}
+// (v0.56, P0) Encabezado/pie repetidos del pre-pase: van al
+// documento para que el escritor los ponga una sola vez en la
+// parte header/footer, con el número como campo PAGE/NUMPAGES.
+// Si el pie repetido trae el número, manda sobre `pie_numero`
+// (el folio suelto ya no alimenta nada: sus fragmentos se
+// suprimieron del cuerpo). `total_paginas` es la caché del campo
+// NUMPAGES. `primera_sin_repetido` pide titlePg en la primera
+// sección cuando algún bloque falta en la página 1.
+estado.doc.total_paginas = ctx.paginas.len() as u32;
+estado.doc.encabezado_repetido = std::mem::take(&mut ctx.repetidos.encabezado);
+estado.doc.pie_repetido = std::mem::take(&mut ctx.repetidos.pie);
+estado.doc.primera_sin_repetido = estado.doc
+    .encabezado_repetido
+    .iter()
+    .chain(estado.doc.pie_repetido.iter())
+    .any(|s| !s.en_primera);
+if !estado.doc.pie_repetido.is_empty() {
+    estado.reporte.encabezado_repetido = estado.doc.encabezado_repetido.len();
+    estado.reporte.pie_repetido = estado.doc.pie_repetido.len();
+    let detalle = estado.doc
+        .pie_repetido
+        .iter()
+        .map(|s| format!("{} de {} páginas", s.paginas, estado.doc.total_paginas))
+        .collect::<Vec<_>>()
+        .join("; ");
+    estado.reporte.avisos.push(format!(
+        "Pie repetido en encabezado/pie único con campo PAGE ({}).",
+        detalle
+    ));
+}
+if !estado.doc.encabezado_repetido.is_empty() {
+    estado.reporte.encabezado_repetido = estado.doc.encabezado_repetido.len();
+    let detalle = estado.doc
+        .encabezado_repetido
+        .iter()
+        .map(|s| format!("{} de {} páginas", s.paginas, estado.doc.total_paginas))
+        .collect::<Vec<_>>()
+        .join("; ");
+    estado.reporte.avisos.push(format!(
+        "Encabezado repetido en parte header única ({}).",
+        detalle
+    ));
+}
+// Folios impresos medidos (v0.42): un folio por página (el primero
+// si una página trajera dos), ordenados por página; el desfase
+// modal alimenta el pgNumType de cada sección del .docx.
+{
+    let mut unicos: Vec<(u32, u32)> = Vec::new();
+    for (pag, folio) in std::mem::take(&mut estado.folios_medidos) {
+        if !unicos.iter().any(|(p, _)| *p == pag) {
+            unicos.push((pag, folio));
+        }
+    }
+    unicos.sort_by_key(|(p, _)| *p);
+    estado.doc.desfase_folio = desfase_modal_folios(&unicos);
+    estado.doc.folios_medidos = unicos;
+    estado.doc.cierres_pagina = std::mem::take(&mut estado.cierres_pagina);
+}
+}
+
+fn cerrar_reconstruccion(
+    mut ctx: ContextoReconstruccion,
+    mut estado: EstadoReconstruccion,
+) -> (DocumentoSalida, ReporteReconstruccion) {
+    // Última sección del cuerpo (si el documento tiene fondos).
+    if !estado.doc.fondos.is_empty() {
+        estado.doc.fondos_seccion
+            .push(estado.fondos_seccion_actual.take().unwrap_or_default());
+    }
+
+    // (v0.45, WC) Margen superior por sección por el membrete: el
+    // cuerpo de cada sección empieza por debajo del borde inferior
+    // pintado de su fondo de encabezado más el hueco medido (ver
+    // `topes_por_membrete`). Se calcula aquí, con las secciones ya
+    // cerradas, y el escritor lo aplica en cada sectPr.
+    estado.doc.topes_seccion = topes_por_membrete(
+        ctx.paginas,
+        &estado.doc.fondos,
+        &estado.doc.fondos_seccion,
+        &estado.doc.secciones_pagina,
+        estado.doc.margenes.0,
+    );
+
+    // (v0.43) Modo limpio: simplificación final sobre el documento
+    // completo, antes de los recuentos. En modo fiel no hace nada.
+    if ctx.config.modo == ModoSalida::Limpio {
+        normalizar_modo_limpio(&mut estado.doc, &mut estado.cierres_pagina, &mut estado.reporte);
+    }
+
+    recuentos_finales_reconstruccion(&ctx, &mut estado);
+    medidas_globales_reconstruccion(&ctx, &mut estado);
+    avisos_pie_folios_reconstruccion(&mut ctx, &mut estado);
+    (estado.doc, estado.reporte)
 }
 
 pub fn reconstruir(
@@ -5526,44 +9038,46 @@ pub fn reconstruir(
     }
     // Números de página del pie, por página: (prefijo, sufijo,
     // alineación). Se resuelve al final por mayoría (v0.11).
-    let mut pie_numeros: Vec<(u32, (String, String, String))> = Vec::new();
+    let pie_numeros: Vec<(u32, (String, String, String))> = Vec::new();
     // Folios impresos medidos (v0.42): (página del PDF 1-based, folio
     // impreso). Se recogen en el mismo bucle que los números de pie:
     // cada fragmento solo-número del pie es el folio que el libro
     // trae impreso en esa página. Al final se resuelven en
     // doc.folios_medidos y doc.desfase_folio para el pgNumType.
-    let mut folios_medidos: Vec<(u32, u32)> = Vec::new();
+    let folios_medidos: Vec<(u32, u32)> = Vec::new();
     // Página de cada cierre de sección (v0.42): un valor por bloque
     // CambioColumnas o CambioSeccion, en orden de doc.bloques. Se
     // rellena al extender los bloques de cada página (y al empujar el
     // CambioSeccion): el escritor la usa para el pgNumType de la
     // sección que termina en ese cierre.
-    let mut cierres_pagina: Vec<u32> = Vec::new();
+    let cierres_pagina: Vec<u32> = Vec::new();
     // Texto invisible descartado en la lectura (Tr 3-7, v0.11).
     reporte.texto_invisible = paginas.iter().map(|p| p.texto_invisible).sum();
     // Dibujos densos agrupados en racimos (v0.15, Paquete C).
     reporte.dibujos_agrupados = paginas.iter().map(|p| p.dibujos_agrupados).sum();
     reporte.racimos_dibujos = paginas.iter().map(|p| p.racimos_dibujos).sum();
-    let mut muestras_interlineado: Vec<(f32, f32)> = Vec::new();
+    let muestras_interlineado: Vec<(f32, f32)> = Vec::new();
     // Muestras del cuerpo para medir su interlineado y su espacio
     // después (v0.4): (paso entre baselines, tamaño) y (hueco entre
     // párrafos, tamaño del que cierra).
-    let mut muestras_paso: Vec<(f32, f32)> = Vec::new();
-    let mut muestras_despues: Vec<(f32, f32)> = Vec::new();
-    let mut muestras_despues_lista: Vec<(f32, f32)> = Vec::new();
+    let muestras_paso: Vec<(f32, f32)> = Vec::new();
+    let muestras_despues: Vec<(f32, f32)> = Vec::new();
+    let muestras_despues_lista: Vec<(f32, f32)> = Vec::new();
     // Base y tamaño del primer párrafo emitido (para el "antes" del
     // título que abre el documento).
-    let mut primera_info: Option<(f32, f32)> = None;
-    let mut estado_listas = EstadoListas {
+    let primera_info: Option<(f32, f32)> = None;
+    let estado_listas = EstadoListas {
         siguiente_num_id: 2,
+        ultimo_num_id_vineta: 0,
+        vinetas_nivel: [None; 9],
         ..Default::default()
     };
-    let mut medios_por_objeto: HashMap<(lopdf::ObjectId, u64), usize> = HashMap::new();
+    let medios_por_objeto: HashMap<(lopdf::ObjectId, u64), usize> = HashMap::new();
     // Medios 1×1 por color sólido de fondo (se reutilizan entre páginas).
-    let mut medios_por_color: HashMap<(u8, u8, u8), usize> = HashMap::new();
-    let mut siguiente_nota: usize = 2;
+    let medios_por_color: HashMap<(u8, u8, u8), usize> = HashMap::new();
+    let siguiente_nota: usize = 2;
     // Páginas con al menos una imagen de fondo (para el reporte).
-    let mut paginas_con_fondo: std::collections::HashSet<u32> =
+    let paginas_con_fondo: std::collections::HashSet<u32> =
         std::collections::HashSet::new();
 
     // Tamaño efectivo de la primera y de la última página (con /Rotate
@@ -5608,2840 +9122,66 @@ pub fn reconstruir(
     // de Word (Limpio).
     doc.modo = config.modo;
 
-    // --- Pre-pase: imágenes repetidas iguales ---
-    // Por cada objeto de imagen, en qué páginas aparece y con qué
-    // rectángulo. Una imagen repetida igual (mismo objeto, mismo
-    // rectángulo ±2 pt) en 2+ páginas es un fondo común (membrete o
-    // logo de encabezado).
-    let mut repetida_igual: HashMap<lopdf::ObjectId, bool> = HashMap::new();
-    {
-        let mut apariciones: HashMap<lopdf::ObjectId, Vec<(u32, f32, f32, f32, f32)>> =
-            HashMap::new();
-        for pagina in paginas {
-            for img in &pagina.imagenes {
-                // (v0.42, punto 4) La identidad se mide con la caja
-                // como se pintó: el recorte del ráster al CropBox es
-                // distinto en cada página y dos apariciones del mismo
-                // objeto dejarían de reconocerse como repetidas.
-                let (ix0, iy0, ix1, iy1) = rect_pintado_imagen(img);
-                apariciones.entry(img.id_objeto).or_default().push((
-                    pagina.numero,
-                    ix0,
-                    iy0,
-                    ix1 - ix0,
-                    iy1 - iy0,
-                ));
-            }
-        }
-        for (id, lista) in &apariciones {
-            let mut repetida = false;
-            for i in 0..lista.len() {
-                for j in i + 1..lista.len() {
-                    let (p0, x0, y0, a0, h0) = lista[i];
-                    let (p1, x1, y1, a1, h1) = lista[j];
-                    if p0 != p1
-                        && (x0 - x1).abs() <= 2.0
-                        && (y0 - y1).abs() <= 2.0
-                        && (a0 - a1).abs() <= 2.0
-                        && (h0 - h1).abs() <= 2.0
-                    {
-                        repetida = true;
-                    }
-                }
-            }
-            repetida_igual.insert(*id, repetida);
-        }
-    }
-
-    // --- Pre-pase: fondos de cada página ---
-    // Conjunto de fondos de cada página, en orden, para saber cuándo
-    // cambia el fondo entre dos páginas consecutivas: ahí se corta
-    // una sección nueva del .docx. La clasificación es la misma que
-    // usa el bucle principal. La clave es el objeto de la imagen de
-    // fondo ("i<num>:<gen>") o el color sólido con su geometría
-    // ("cRRGGBB@x,y,wxh"); si cambia entre dos páginas, hay sección
-    // nueva y cada página conserva su fondo.
-    let fondos_por_pagina: Vec<Vec<String>> = paginas
-        .iter()
-        .enumerate()
-        .map(|(idx, pagina)| {
-            let mut claves: Vec<String> = pagina
-                .imagenes
-                .iter()
-                .filter(|img| {
-                    let repetida = repetida_igual
-                        .get(&img.id_objeto)
-                        .copied()
-                        .unwrap_or(false);
-                    matches!(
-                        clasificar_imagen(
-                            img,
-                            &pagina.fragmentos,
-                            pagina.ancho_efectivo(),
-                            pagina.alto_efectivo(),
-                            repetida,
-                        ),
-                        ClaseImagen::Fondo
-                    )
-                })
-                .map(|img| format!("i{}:{}", img.id_objeto.0, img.id_objeto.1))
-                .collect();
-            let tiene_fondo_imagen = !claves.is_empty();
-            if let Some(f) =
-                fondo_color_pagina(pagina, tiene_fondo_imagen, es_portada && idx == 0)
-            {
-                claves.push(clave_fondo_color(&f));
-            }
-            claves.sort();
-            claves.dedup();
-            claves
-        })
-        .collect();
-
+    // (v0.97, R152) Pre-pase: imágenes repetidas iguales.
+    let repetida_igual = imagenes_repetidas_iguales(paginas);
+    // (v0.97, R152) Pre-pase: fondos de cada página.
+    let fondos_por_pagina = fondos_de_cada_pagina(paginas, es_portada, &repetida_igual);
     // Fondos de la sección del cuerpo que se está procesando (índices
     // en doc.fondos): se fijan con la primera página de la sección y
     // se guardan en doc.fondos_seccion al cortarla. La portada no
     // cuenta (su sección lleva el encabezado vacío de primera página).
-    let mut fondos_seccion_actual: Option<Vec<usize>> = None;
 
     // Marcadores internos ya emitidos, por número de página del PDF
     // (v0.32): un pliego partido comparte número en sus dos mitades
     // y el marcador "dest_N" solo se emite una vez.
-    let mut marcadores_emitidos: HashSet<u32> = HashSet::new();
     // (v0.70, R55) Geometría de dos columnas de la página anterior
     // (borde derecho de la izquierda, borde izquierdo de la derecha,
     // hueco): una página que continúa el texto a dos columnas pero
     // solo llena la izquierda no tiene banda que detectar y salía a
     // una columna (refs [52]-[55] fuera de las columnas).
-    let mut columnas_pagina_previa: Option<(f32, f32, f32)> = None;
     // (v0.81, R110) ¿La página anterior cerró con salto forzado o
     // cambio de sección? Entonces esta página arranca en página
     // nueva del Word y el hueco de su primer bloque se paga con
     // espaciador (el «antes» tras salto se ignora en Word/LO).
-    let mut arranque_forzado_previo = false;
-    for (indice_pagina, pagina) in paginas.iter().enumerate() {
-        // Orden de lectura por estructura (v0.14): si al menos la mitad
-        // de los fragmentos de texto de la página trae orden del árbol,
-        // esta página se lee en orden lógico, no por coordenadas.
-        let con_orden = pagina
-            .fragmentos
-            .iter()
-            .filter(|f| f.orden_estructura.is_some())
-            .count();
-        if con_orden > 0 && con_orden * 2 >= pagina.fragmentos.len() {
-            reporte.paginas_orden_estructura += 1;
-        }
-        // Fondos de esta página (índices en doc.fondos), para fijar
-        // los de la sección que empieza aquí.
-        let mut fondos_pagina_actual: Vec<usize> = Vec::new();
-        // --- Imágenes: fondo al encabezado, contenido en su lugar ---
-        let mut imagenes_contenido: Vec<&ImagenExtraida> = Vec::new();
-        // Fondos de una sola página (v0.42, punto 9): van en el
-        // cuerpo, anclados detrás del texto (ver abajo, al crear
-        // bloques_pagina); no van a imagenes_contenido para no
-        // emitirse dos veces (en línea y ancladas).
-        let mut imagenes_fondo_pagina: Vec<&ImagenExtraida> = Vec::new();
-        for img in &pagina.imagenes {
-            let repetida = repetida_igual
-                .get(&img.id_objeto)
-                .copied()
-                .unwrap_or(false);
-            match clasificar_imagen(
-                img,
-                &pagina.fragmentos,
-                pagina.ancho_efectivo(),
-                pagina.alto_efectivo(),
-                repetida,
-            ) {
-                ClaseImagen::EnLinea => imagenes_contenido.push(img),
-                ClaseImagen::FondoPagina => imagenes_fondo_pagina.push(img),
-                ClaseImagen::Dudosa => {
-                    reporte.imagenes_dudosas += 1;
-                    reporte.avisos.push(format!(
-                        "Página {}: la imagen {} cubre casi toda la página pero tapa texto (se dibujó encima de él); no se pudo clasificar como fondo y se dejó en línea.",
-                        pagina.numero, img.nombre
-                    ));
-                    imagenes_contenido.push(img);
-                }
-                ClaseImagen::Fondo => {
-                    if paginas_con_fondo.insert(pagina.numero) {
-                        reporte.paginas_fondo += 1;
-                    }
-                    // Cada fondo distinto se registra una sola vez (por
-                    // objeto) y se anota en los fondos de esta página:
-                    // un PDF con fondo distinto por página conserva
-                    // cada fondo en su página (las secciones se cortan
-                    // donde cambia el conjunto de fondos).
-                    //
-                    // (v0.46) Un fondo es (medio, geometría), no solo
-                    // medio: la misma imagen repetida puede cambiar
-                    // de sitio o de tamaño entre páginas (el QR de la
-                    // boleta: 43,8 pt a 455,7 pt en las pp. 1-6 y
-                    // 56,7 pt a 666 pt en las 7-12) y la geometría de
-                    // su primera aparición no vale para las demás: el
-                    // encabezado de la segunda sección lo dibujaba
-                    // ~210 pt demasiado arriba y más pequeño. El medio
-                    // (los bytes) se sigue compartiendo: una sola
-                    // imagen en word/media, dos fondos que apuntan a
-                    // ella, cada uno con su geometría medida. El
-                    // cambio de fondo corta la sección como antes, así
-                    // que cada sección lleva su propio encabezado con
-                    // su geometría.
-                    let idx_medio = match medios_por_objeto.get(&clave_medio(img)) {
-                        Some(&i) => i,
-                        None => {
-                            let idx = doc.medios.len();
-                            doc.medios.push(Medio {
-                                datos: img.datos.clone(),
-                                formato: img.formato,
-                            });
-                            medios_por_objeto.insert(clave_medio(img), idx);
-                            idx
-                        }
-                    };
-                    let misma_geometria = |f: &Fondo| {
-                        f.medio == idx_medio
-                            && (f.x_pt - img.x).abs() <= 1.0
-                            && (f.y_pt - img.y).abs() <= 1.0
-                            && (f.ancho_pt - img.ancho_pt).abs() <= 1.0
-                            && (f.alto_pt - img.alto_pt).abs() <= 1.0
-                    };
-                    let idx_fondo = match doc.fondos.iter().position(misma_geometria) {
-                        Some(i) => i,
-                        None => {
-                            let i = doc.fondos.len();
-                            doc.fondos.push(Fondo {
-                                medio: idx_medio,
-                                x_pt: img.x,
-                                y_pt: img.y,
-                                ancho_pt: img.ancho_pt,
-                                alto_pt: img.alto_pt,
-                                // (v0.45, WC) El borde inferior
-                                // pintado (no la altura declarada)
-                                // manda en el margen superior.
-                                pintado: crate::reconstruccion_tablas::rect_pintado_imagen(
-                                    img,
-                                ),
-                            });
-                            if doc.fondo_tamano_pagina.is_none() {
-                                doc.fondo_tamano_pagina = Some((
-                                    pagina.ancho_efectivo(),
-                                    pagina.alto_efectivo(),
-                                ));
-                            }
-                            reporte.imagenes_membrete += 1;
-                            reporte.imagenes_fondo += 1;
-                            i
-                        }
-                    };
-                    if !fondos_pagina_actual.contains(&idx_fondo) {
-                        fondos_pagina_actual.push(idx_fondo);
-                    }
-                }
-            }
-        }
-        // --- Fondo de color sólido de la página ---
-        // Un rectángulo de color que cubre la página se escribe como
-        // imagen de fondo (PNG 1×1 de ese color, estirado a la página
-        // por el anclado del encabezado), por el mismo camino que las
-        // imágenes de fondo: detrás del texto y con sección propia
-        // cuando el color cambia. Las demás imágenes van encima (en
-        // línea, como hasta ahora) y el texto encima de todo.
-        if let Some(((r, g, b), x0, y0, w, h)) = fondo_color_pagina(
-            pagina,
-            !fondos_pagina_actual.is_empty(),
-            es_portada && indice_pagina == 0,
-        ) {
-            let idx_medio = match medios_por_color.get(&(r, g, b)) {
-                Some(&i) => i,
-                None => {
-                    let i = doc.medios.len();
-                    doc.medios.push(Medio {
-                        datos: png_color_solido((r, g, b)),
-                        formato: crate::pdf_entrada::FormatoImagen::Png,
-                    });
-                    medios_por_color.insert((r, g, b), i);
-                    i
-                }
-            };
-            let idx_fondo = match doc.fondos.iter().position(|f| {
-                f.medio == idx_medio
-                    && (f.x_pt - x0).abs() <= 1.0
-                    && (f.y_pt - y0).abs() <= 1.0
-                    && (f.ancho_pt - w).abs() <= 1.0
-                    && (f.alto_pt - h).abs() <= 1.0
-            }) {
-                Some(i) => i,
-                None => {
-                    let i = doc.fondos.len();
-                    doc.fondos.push(Fondo {
-                        medio: idx_medio,
-                        x_pt: x0,
-                        y_pt: y0,
-                        ancho_pt: w,
-                        alto_pt: h,
-                        // Un fondo de color sólido se pinta entero:
-                        // su rectángulo pintado es su propia caja.
-                        pintado: (x0, y0, x0 + w, y0 + h),
-                    });
-                    if doc.fondo_tamano_pagina.is_none() {
-                        doc.fondo_tamano_pagina = Some((
-                            pagina.ancho_efectivo(),
-                            pagina.alto_efectivo(),
-                        ));
-                    }
-                    reporte.imagenes_fondo += 1;
-                    i
-                }
-            };
-            if !fondos_pagina_actual.contains(&idx_fondo) {
-                fondos_pagina_actual.push(idx_fondo);
-            }
-            if paginas_con_fondo.insert(pagina.numero) {
-                reporte.paginas_fondo += 1;
-            }
-            reporte.paginas_fondo_color += 1;
-            reporte
-                .colores_fondo
-                .push(format!("{:02X}{:02X}{:02X}", r, g, b));
-        }
-        for f in &pagina.imagenes_fallidas {
-            reporte
-                .imagenes_fallidas
-                .push(format!("Página {}: {}", pagina.numero, f));
-        }
-
-        // --- Fragmentos: pie, girados, cuerpo ---
-        // Antes de repartirlos se marca el subrayado/tachado de cada
-        // uno con las líneas finas dibujadas de la página.
-        let mut fragmentos_pagina = pagina.fragmentos.clone();
-        marcar_subrayados(&mut fragmentos_pagina, &pagina.lineas_finas);
-        // Resaltados de anotaciones /Highlight (v0.11): se marcan los
-        // fragmentos cubiertos por cada quad, con el color de /C.
-        for anot in pagina
-            .anotaciones
-            .iter()
-            .filter(|a| a.tipo == TipoAnotacion::Resaltado)
-        {
-            if anot.quads.is_empty() {
-                reporte.anotaciones_sin_equivalente += 1;
-                reporte.avisos.push(format!(
-                    "Página {}: un resaltado sin QuadPoints no se pudo convertir.",
-                    pagina.numero
-                ));
-                continue;
-            }
-            let color = anot
-                .color
-                .map(color_resaltado)
-                .unwrap_or("yellow")
-                .to_string();
-            let quads: Vec<(f32, f32, f32, f32, String)> = anot
-                .quads
-                .iter()
-                .map(|q| {
-                    (
-                        q.0,
-                        pagina.alto_efectivo() - q.3,
-                        q.2,
-                        pagina.alto_efectivo() - q.1,
-                        color.clone(),
-                    )
-                })
-                .collect();
-            if marcar_resaltados(&mut fragmentos_pagina, &quads) > 0 {
-                reporte.resaltados += 1;
-            } else {
-                reporte.avisos.push(format!(
-                    "Página {}: un resaltado no cubre ningún texto y no se convirtió.",
-                    pagina.numero
-                ));
-            }
-        }
-        // Anotaciones sin equivalente en Word (v0.11): solo se avisan.
-        for anot in pagina.anotaciones.iter() {
-            if let TipoAnotacion::Otro(sub) = &anot.tipo {
-                reporte.anotaciones_sin_equivalente += 1;
-                reporte.avisos.push(format!(
-                    "Página {}: anotación {} sin equivalente en Word; no se convirtió.",
-                    pagina.numero, sub
-                ));
-            }
-        }
-        // (v0.56, P0) Fragmentos del encabezado/pie repetido de esta
-        // página: ya viven en la parte header/footer del Word (ver el
-        // pre-pase `detectar_repetidos`); no entran al cuerpo, no son
-        // folio y no alimentan `pie_numero`. Tiene prioridad sobre
-        // `solo_numero`: el número de un pie repetido es campo PAGE,
-        // no folio suelto.
-        let repetido = crate::reconstruccion_encabezado_pie::marcar_repetidos(
-            &fragmentos_pagina,
-            pagina,
-            &repetidos,
-        );
-        // (v0.42, punto 2) Marcas de producción (slug de
-        // maquetación): una línea que combina fecha + hora +
-        // «Página N» es marca, no contenido (ver
-        // es_marca_produccion). Se calcula antes que solo_numero:
-        // el «Página» del slug no es un folio (no alimenta el
-        // campo PAGE del pie) y ninguno de sus fragmentos llega
-        // al cuerpo.
-        let es_slug: Vec<bool> = fragmentos_pagina
-            .iter()
-            .enumerate()
-            .map(|(i, _)| es_marca_produccion(&fragmentos_pagina, i))
-            .collect();
-        // Un fragmento que es solo un número ("1") o "Página N", está solo
-        // en su línea base y está en la zona de pie (<55 pt del borde
-        // inferior) o de encabezado (<60 pt del borde superior) es un
-        // número de página: se descarta. Un dígito solo en el cuerpo es
-        // una referencia de nota al pie (superíndice) y se conserva.
-        // (v0.31) También es folio el número solo que es el texto más
-        // bajo de la página y va separado del cuerpo (ver
-        // es_folio_pagina): el folio de un PDF cuya caja visible es
-        // menor que el MediaBox queda fuera de la zona de pie.
-        let solo_numero: Vec<bool> = fragmentos_pagina
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                // (v0.42, punto 2) La marca de producción no es folio:
-                // su «Página N» no alimenta el campo PAGE del pie.
-                if es_slug[i] {
-                    return false;
-                }
-                // (v0.56, P0) El número de un pie repetido no es
-                // folio suelto: ya es campo PAGE en la parte footer.
-                if repetido[i] {
-                    return false;
-                }
-                let t = f.texto.trim();
-                let es_numero = (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
-                    || t.starts_with("Página");
-                if !es_numero {
-                    return false;
-                }
-                if f.y < 60.0
-                    || f.y > pagina.alto_efectivo() - 55.0
-                    || es_folio_pagina(&fragmentos_pagina, i)
-                {
-                    !fragmentos_pagina
-                        .iter()
-                        .enumerate()
-                        .any(|(j, o)| j != i && (o.y - f.y).abs() <= 2.5)
-                } else {
-                    false
-                }
-            })
-            .collect();
-        // Número de página del pie (v0.11): un fragmento solo-número
-        // en la zona del pie es el número de página del documento, no
-        // texto. Se guarda su patrón (prefijo/sufijo/alineación) para
-        // escribirlo como campo PAGE en el pie de Word, no como texto
-        // fijo.
-        for (i, es_num) in solo_numero.iter().enumerate() {
-            if !*es_num {
-                continue;
-            }
-            let f = &fragmentos_pagina[i];
-            // Encabezado, no pie: un número solo en la zona superior es
-            // el número de página del encabezado, no el del pie. (v0.31)
-            // El folio detectado por es_folio_pagina es pie aunque su y
-            // no llegue a la zona de 55 pt del borde inferior.
-            if f.y <= pagina.alto_efectivo() - 55.0 && !es_folio_pagina(&fragmentos_pagina, i) {
-                continue;
-            }
-            let t = f.texto.trim();
-            let (prefijo, sufijo) = if let Some(resto) = t.strip_prefix("Página") {
-                let resto = resto.trim();
-                let n_digitos = resto.chars().take_while(|c| c.is_ascii_digit()).count();
-                if n_digitos == 0 {
-                    continue;
-                }
-                ("Página ".to_string(), resto[n_digitos..].trim().to_string())
-            } else if t.chars().all(|c| c.is_ascii_digit()) {
-                (String::new(), String::new())
-            } else {
-                continue;
-            };
-            let centro = f.x + f.ancho / 2.0;
-            let ancho_pag = pagina.ancho_efectivo();
-            let alineacion = if centro < 0.4 * ancho_pag {
-                "left"
-            } else if centro > 0.6 * ancho_pag {
-                "right"
-            } else {
-                "center"
-            };
-            // (v0.42) El valor numérico es el folio impreso de esta
-            // página del PDF: se guarda para el pgNumType (el campo
-            // PAGE debe mostrar el folio del libro, no el nº de página
-            // del PDF). "Página N" aporta N; un número solo aporta él.
-            let valor_folio: Option<u32> = if let Some(resto) = t.strip_prefix("Página") {
-                resto
-                    .trim()
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-                    .parse()
-                    .ok()
-            } else if t.chars().all(|c| c.is_ascii_digit()) {
-                t.parse().ok()
-            } else {
-                None
-            };
-            if let Some(v) = valor_folio {
-                folios_medidos.push(((indice_pagina + 1) as u32, v));
-            }
-            // (v0.31) Se guarda con el número de página del PDF (1-based)
-            // para detectar si el folio alterna de lado por paridad.
-            pie_numeros.push((
-                (indice_pagina + 1) as u32,
-                (prefijo, sufijo, alineacion.to_string()),
-            ));
-        }
-        let mut pie: Vec<Fragmento> = Vec::new();
-        let mut cuerpo: Vec<Fragmento> = Vec::new();
-        let mut rotados: Vec<Fragmento> = Vec::new();
-        for (i, frag) in fragmentos_pagina.iter().enumerate() {
-            if solo_numero[i] || es_slug[i] || repetido[i] {
-                continue;
-            }
-            // Pie de página en espacio de visualización: en una página
-            // girada se comprueba antes que el ángulo, porque todo su
-            // texto trae ángulo de /Rotate y si no el pie caería en
-            // "rotados" y aparecería en el cuerpo.
-            let en_pie = frag.y > pagina.alto_efectivo() - 55.0;
-            if pagina.rotacion != 0 && en_pie {
-                pie.push(frag.clone());
-            } else if frag.angulo.abs() > 1.0 {
-                rotados.push(frag.clone());
-            } else if en_pie {
-                pie.push(frag.clone());
-            } else {
-                cuerpo.push(frag.clone());
-            }
-        }
-        // Notas al pie que suben más de 55 pt (varias notas): si hay un
-        // hueco grande (>50 pt) y lo que sigue es texto pequeño en los
-        // últimos 200 pt de la página, son notas, no cuerpo. El texto
-        // tiene que ser claramente más pequeño que el cuerpo (una nota
-        // real va en cuerpo menor): sin eso, un bloque de firmas con
-        // espacio para firmar (hueco de 66 pt y nombres a 11 pt, tamaño
-        // de cuerpo) se confundía con notas al pie y se sacaba de la
-        // tabla de firmas.
-        if !cuerpo.is_empty() {
-            let mut tams_cuerpo: Vec<f32> = cuerpo.iter().map(|f| f.tamano).collect();
-            tams_cuerpo.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let tam_mediano = tams_cuerpo
-                .get(tams_cuerpo.len() / 2)
-                .copied()
-                .unwrap_or(11.0);
-            let mut bases: Vec<f32> = cuerpo.iter().map(|f| f.y).collect();
-            bases.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let mut bases_dedup: Vec<f32> = Vec::new();
-            for y in bases {
-                if bases_dedup
-                    .last()
-                    .map(|p| (y - *p).abs() > 2.5)
-                    .unwrap_or(true)
-                {
-                    bases_dedup.push(y);
-                }
-            }
-            let mut umbral: Option<f32> = None;
-            for w in bases_dedup.windows(2) {
-                if w[1] - w[0] > 50.0 && w[1] > pagina.alto_efectivo() - 200.0 {
-                    let abajo: Vec<&Fragmento> =
-                        cuerpo.iter().filter(|f| f.y >= w[1] - 2.5).collect();
-                    if !abajo.is_empty()
-                        && abajo
-                            .iter()
-                            .all(|f| f.tamano <= 11.5 && f.tamano <= 0.9 * tam_mediano)
-                    {
-                        umbral = Some(w[1] - 2.5);
-                    }
-                }
-            }
-            if let Some(u) = umbral {
-                let mut resto: Vec<Fragmento> = Vec::new();
-                for frag in cuerpo.drain(..) {
-                    if frag.y >= u && frag.angulo == 0.0 {
-                        pie.push(frag);
-                    } else {
-                        resto.push(frag);
-                    }
-                }
-                cuerpo = resto;
-            }
-        }
-        if !rotados.is_empty() {
-            reporte.texto_rotado += 1;
-            if pagina.rotacion != 0 {
-                // Página girada (v0.18): el orden ya es el de la
-                // página tal como se ve, no aproximado.
-                reporte.avisos.push(format!(
-                    "Página {}: hay texto girado (página /Rotate {}); se extrajo en el orden de lectura de la página tal como se ve.",
-                    pagina.numero, pagina.rotacion
-                ));
-            } else {
-                reporte.avisos.push(format!(
-                    "Página {}: hay texto girado; se extrajo en orden de lectura aproximado.",
-                    pagina.numero
-                ));
-            }
-        }
-
-        // --- Notas al pie ---
-        let notas_pie = procesar_pie(&pie, pagina.alto_efectivo(), config);
-        let mut mapa_notas: HashMap<u32, usize> = HashMap::new();
-        let mut notas_sin_referencia: Vec<(u32, Vec<Corrida>, f32, f32, f32)> =
-            Vec::new();
-        if !notas_pie.is_empty() {
-            // Tamaño mediano del cuerpo para detectar referencias (superíndices).
-            let mut tams: Vec<f32> = cuerpo.iter().map(|f| f.tamano).collect();
-            tams.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let tam_mediano = tams.get(tams.len() / 2).copied().unwrap_or(11.0);
-            // Índices de fragmentos candidatos a referencia: dígitos pequeños.
-            let mut candidatos: Vec<usize> = Vec::new();
-            for (i, frag) in cuerpo.iter().enumerate() {
-                let t = frag.texto.trim();
-                if frag.tamano > 0.7 * tam_mediano
-                    || t.is_empty()
-                    || !t.chars().all(|c| c.is_ascii_digit())
-                    || t.len() > 3
-                {
-                    continue;
-                }
-                let numero: u32 = match t.parse() {
-                    Ok(n) => n,
-                    Err(_) => continue,
-                };
-                if notas_pie.iter().any(|(n, _, _, _, _)| *n == numero) {
-                    candidatos.push(i);
-                }
-            }
-            for i in candidatos {
-                let (y_ref, tam_ref, numero) = {
-                    let frag = &cuerpo[i];
-                    (
-                        frag.y,
-                        frag.tamano,
-                        frag.texto.trim().parse::<u32>().unwrap_or(0),
-                    )
-                };
-                // ¿Está elevado sobre una línea cercana? (superíndice).
-                let mut mejor: Option<f32> = None;
-                for (j, otro) in cuerpo.iter().enumerate() {
-                    if j == i || otro.nota_pie.is_some() {
-                        continue;
-                    }
-                    let d = otro.y - y_ref;
-                    if d >= 1.0 && d <= 8.0 && (otro.tamano - tam_ref).abs() > 2.0 {
-                        if mejor.map(|m| d < m).unwrap_or(true) {
-                            mejor = Some(otro.y);
-                        }
-                    }
-                }
-                if let Some(y_linea) = mejor {
-                    // Una misma nota puede referenciarse varias veces: un solo id.
-                    let id = match mapa_notas.get(&numero) {
-                        Some(&id) => id,
-                        None => {
-                            let id = siguiente_nota;
-                            siguiente_nota += 1;
-                            mapa_notas.insert(numero, id);
-                            id
-                        }
-                    };
-                    cuerpo[i].y = y_linea;
-                    cuerpo[i].nota_pie = Some(id);
-                }
-            }
-            // Referencias sin nota (la nota no se detectó o está en otra
-            // página): no se dejan como párrafo suelto; se pegan a su
-            // línea para que queden como texto en línea (superíndice).
-            let mut a_pegar: Vec<(usize, f32)> = Vec::new();
-            for (i, frag) in cuerpo.iter().enumerate() {
-                if frag.nota_pie.is_some() {
-                    continue;
-                }
-                let t = frag.texto.trim();
-                if frag.tamano > 0.7 * tam_mediano
-                    || t.is_empty()
-                    || !t.chars().all(|c| c.is_ascii_digit())
-                    || t.len() > 3
-                {
-                    continue;
-                }
-                let (y_ref, tam_ref) = (frag.y, frag.tamano);
-                let mut mejor: Option<f32> = None;
-                for (j, otro) in cuerpo.iter().enumerate() {
-                    if j == i || otro.nota_pie.is_some() {
-                        continue;
-                    }
-                    let d = otro.y - y_ref;
-                    if d >= 1.0 && d <= 8.0 && (otro.tamano - tam_ref).abs() > 2.0 {
-                        if mejor.map(|m| d < m).unwrap_or(true) {
-                            mejor = Some(otro.y);
-                        }
-                    }
-                }
-                if let Some(y_linea) = mejor {
-                    a_pegar.push((i, y_linea));
-                }
-            }
-            for (i, y_linea) in a_pegar {
-                cuerpo[i].y = y_linea;
-            }
-            // Reparte las notas: con referencia -> notas reales; sin ella ->
-            // párrafos al final de la página.
-            for (numero, corridas, x0, x1, y) in notas_pie {
-                match mapa_notas.get(&numero) {
-                    Some(&id) => {
-                        while doc.notas_pie.len() + 2 < id {
-                            doc.notas_pie.push(Vec::new());
-                        }
-                        let pos = id - 2;
-                        if doc.notas_pie.len() == pos {
-                            doc.notas_pie.push(corridas);
-                        } else if doc.notas_pie.len() > pos {
-                            doc.notas_pie[pos] = corridas;
-                        }
-                    }
-                    None => notas_sin_referencia.push((numero, corridas, x0, x1, y)),
-                }
-            }
-            if !notas_sin_referencia.is_empty() {
-                reporte.avisos.push(format!(
-                    "Página {}: {} nota(s) al pie sin referencia en el texto; se anclaron en su posición medida junto a su bloque.",
-                    pagina.numero,
-                    notas_sin_referencia.len()
-                ));
-            }
-        }
-
-        // --- Cuadros de texto (v0.11) ---
-        // Detecta el texto encerrado por un rectángulo dibujado o por
-        // un relleno de color y lo saca del cuerpo antes de dividir en
-        // columnas, para que no se mezcle con los párrafos normales.
-        // Dibujos de vectores ya emitidos en esta página (v0.9).
-        let mut dibujos_usados: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-        // (v0.78, R92) Viñetas dibujadas: qué pasa — algunos
-        // exportadores (Chromium/Skia) pintan el marcador de lista
-        // como un círculo relleno de ~4 pt, sin glifo de texto; sin
-        // marcador, los ítems se fundían en un solo párrafo y los
-        // círculos salían como formas sueltas. Por qué la guarda es
-        // general: un marcador es una forma pequeña rellena, del
-        // color del texto, a la izquierda del inicio de un renglón
-        // y a la altura de su base, repetida en la misma x con el
-        // texto empezando en la misma x en al menos dos renglones
-        // (una lista); un punto decorativo suelto no se repite así.
-        // Se inyecta un fragmento «•» en la posición del dibujo y
-        // el dibujo se marca usado: el camino de listas de siempre
-        // hace el resto (ítems separados con numPr de viñeta).
-        {
-            // Candidatos: (índice dibujo, x marcador, x texto, y base, tamaño, color texto)
-            let mut candidatos: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
-            for (idx, d) in pagina.dibujos.iter().enumerate() {
-                if !d.con_relleno
-                    || !(2.0..=7.0).contains(&d.ancho_pt)
-                    || !(2.0..=7.0).contains(&d.alto_pt)
-                    || d.ancho_pt / d.alto_pt < 0.6
-                    || d.ancho_pt / d.alto_pt > 1.6
-                {
-                    continue;
-                }
-                let centro_y = d.y + d.alto_pt / 2.0;
-                // Renglón cuyo inicio cae a la derecha del marcador.
-                let mut mejor: Option<&crate::pdf_entrada::Fragmento> = None;
-                for f in cuerpo.iter() {
-                    let hueco = f.x - (d.x + d.ancho_pt);
-                    if !(2.0..=30.0).contains(&hueco) {
-                        continue;
-                    }
-                    let dy = f.y - centro_y;
-                    if dy < 0.05 * f.tamano || dy > 0.65 * f.tamano {
-                        continue;
-                    }
-                    // Es el inicio de su renglón: nada a su izquierda
-                    // en la misma base.
-                    let hay_izquierda = cuerpo.iter().any(|o| {
-                        (o.y - f.y).abs() <= 2.0 && o.x < f.x - 2.0 && o.x > d.x - 2.0
-                    });
-                    if hay_izquierda {
-                        continue;
-                    }
-                    // Color del marcador cercano al del texto.
-                    if let (Some(cr), Some(ct)) = (d.color_relleno, f.color) {
-                        let dist = (cr.0 as i32 - ct.0 as i32).abs()
-                            + (cr.1 as i32 - ct.1 as i32).abs()
-                            + (cr.2 as i32 - ct.2 as i32).abs();
-                        if dist > 90 {
-                            continue;
-                        }
-                    }
-                    if mejor.map_or(true, |m| f.x < m.x) {
-                        mejor = Some(f);
-                    }
-                }
-                if let Some(f) = mejor {
-                    candidatos.push((idx, d.x, f.x, f.y, f.tamano));
-                }
-            }
-            // Solo grupos repetidos: misma x de marcador y de texto.
-            let mut inyectar: Vec<(usize, f32, f32, f32)> = Vec::new();
-            for c in &candidatos {
-                let grupo = candidatos
-                    .iter()
-                    .filter(|o| (o.1 - c.1).abs() <= 2.0 && (o.2 - c.2).abs() <= 3.0)
-                    .count();
-                if grupo >= 2 {
-                    inyectar.push((c.0, c.1, c.3, c.4));
-                }
-            }
-            for (idx, x_marcador, y_base, tamano) in inyectar {
-                let d = &pagina.dibujos[idx];
-                let mut frag = cuerpo
-                    .iter()
-                    .find(|f| (f.y - y_base).abs() <= 0.5 && f.x > x_marcador)
-                    .cloned()
-                    .unwrap_or_else(|| crate::pdf_entrada::Fragmento {
-                        texto: String::new(),
-                        x: x_marcador,
-                        y: y_base,
-                        ancho: d.ancho_pt,
-                        tamano,
-                        negrita: false,
-                        cursiva: false,
-                        fuente: String::new(),
-                        color: d.color_relleno,
-                        enlace: None,
-                        enlace_interno: None,
-                        nota_pie: None,
-                        campo_formulario: None,
-                        lang: None,
-                        orden_estructura: None,
-                        rol_estructura: None,
-                        desplazamiento: 0.0,
-                        subrayado: false,
-                        tachado: false,
-                        resaltado: None,
-                        de_ocr: false,
-                        angulo: 0.0,
-                        vertical: false,
-                        orden: 0,
-                        mcid: None,
-                    });
-                frag.texto = "•".to_string();
-                frag.x = x_marcador;
-                frag.y = y_base;
-                frag.ancho = d.ancho_pt;
-                frag.tamano = tamano;
-                frag.enlace = None;
-                frag.enlace_interno = None;
-                frag.nota_pie = None;
-                cuerpo.push(frag);
-                dibujos_usados.insert(idx);
-                reporte.vinetas_dibujadas += 1;
-            }
-        }
-        let mut cuadros_texto = detectar_cuadros_texto(
-            &mut cuerpo,
-            pagina,
-            &mut dibujos_usados,
-            &mut estado_listas,
-            &mut muestras_paso,
-            &mut muestras_despues,
-            &mut muestras_despues_lista,
-            &mut reporte,
-            config,
-        );
-
-        // --- Columnas y reconstrucción del cuerpo ---
-        // (v0.82, R112) Bandas del cuerpo a nivel página, antes de
-        // partir en grupos: un grupo puede traer una sola columna
-        // (la otra escalonada tras una figura) y aun así la región
-        // se rescata contra las bandas de la página entera.
-        let bandas_pagina = if es_diapositiva(pagina) || pagina.es_panel_impuesto {
-            Vec::new()
-        } else {
-            let lineas_pagina = agrupar_lineas(&cuerpo, pagina.alto_efectivo());
-            bandas_columnas_pagina(&lineas_pagina, pagina.ancho_efectivo(), config)
-        };
-        if std::env::var_os("NWISH_DEBUG_REGION").is_some() && !bandas_pagina.is_empty() {
-            eprintln!("[region] bandas_pagina p{}: {:?}", pagina.numero, bandas_pagina);
-        }
-        let grupos = dividir_columnas(&cuerpo, pagina.ancho_efectivo());
-        if grupos.len() > 1 {
-            reporte.columnas += 1;
-            reporte.avisos.push(format!(
-                "Página {}: texto en {} columnas; se reconstruyó columna por columna.",
-                pagina.numero,
-                grupos.len()
-            ));
-        }
-        let mut bloques_pagina: Vec<(Bloque, f32)> = Vec::new();
-        // Fondos de una sola página (v0.42, punto 9): imágenes a
-        // sangre con texto encima que no se repiten — van en el
-        // cuerpo, ancladas detrás del texto en su posición y tamaño
-        // medidos, no al encabezado. Se emiten antes que el resto de
-        // la página: su anclaje es absoluto de página, así que el
-        // párrafo portador solo decide en qué página sale (esta
-        // misma, junto a su texto), y al ir primeras quedan en la
-        // página del panel aunque el texto fluya. No llevan pie
-        // (keep_next=false): no son figuras con leyenda.
-        for img in &imagenes_fondo_pagina {
-            let idx = if let Some(i) = medios_por_objeto.get(&clave_medio(img)) {
-                *i
-            } else {
-                let i = doc.medios.len();
-                doc.medios.push(Medio {
-                    datos: img.datos.clone(),
-                    formato: img.formato,
-                });
-                medios_por_objeto.insert(clave_medio(img), i);
-                i
-            };
-            reporte.imagenes += 1;
-            reporte.imagenes_fondo_pagina += 1;
-            bloques_pagina.push((
-                Bloque::ImagenAnclada {
-                    medio: idx,
-                    x_pt: img.x,
-                    y_pt: img.y,
-                    ancho_pt: img.ancho_pt,
-                    alto_pt: img.alto_pt,
-                    descripcion: img.descripcion.clone(),
-                    detras: true,
-                    ancla_parrafo: false,
-                    keep_next: false,
-                },
-                img.y,
-            ));
-        }
-        // Imágenes de contenido ya asignadas a un grupo de columnas
-        // (por índice en `imagenes_contenido`, v0.16): las que no
-        // caigan en ningún grupo se emiten después como bloque propio
-        // (figuras de ancho completo entre columnas).
-        let mut imagenes_usadas: HashSet<usize> = HashSet::new();
-        // Diapositiva o no (v0.8): decide si los dibujos de vectores van
-        // anclados en su posición absoluta o en línea. (v0.33) Las
-        // mitades de una imposición partida son contenido posicional
-        // como una diapositiva (una portada: foto, bandas y texto en
-        // su sitio): sus dibujos van anclados y no se detectan tablas.
-        let diapositiva = es_diapositiva(pagina) || pagina.es_panel_impuesto;
-        // Rectángulos de las imágenes de la página (v0.18):
-        // (x0, x1, y0, y1) para la alineación derecha de párrafos (p.
-        // ej. el autor bajo la foto de portada). Sin las imágenes que
-        // cubren casi toda la página (fondos): su borde derecho es el
-        // de la página y alinearía a la derecha cualquier línea corta
-        // que terminara cerca del margen derecho. Se calcula una vez
-        // por página: lo usan los grupos y las notas al pie sin
-        // referencia.
-        let ancho_pag = pagina.ancho_efectivo();
-        let bordes_imagen: Vec<(f32, f32, f32, f32)> = pagina
-            .imagenes
-            .iter()
-            .filter(|img| img.ancho_pt < 0.9 * ancho_pag)
-            .map(|img| (img.x, img.x + img.ancho_pt, img.y, img.y + img.alto_pt))
-            .collect();
-        // (v0.78, R91) Cajas de fondo oscuro dibujado: dibujos con
-        // relleno oscuro (luminancia < 0,65) de tamaño de panel o
-        // píldora y rellenos oscuros equivalentes. El texto claro
-        // sobre ellos conserva su color (ver reconstruir_pagina).
-        let es_oscuro = |c: (u8, u8, u8)| {
-            (0.299 * c.0 as f32 + 0.587 * c.1 as f32 + 0.114 * c.2 as f32) < 0.65 * 255.0
-        };
-        let mut cajas_fondo: Vec<(f32, f32, f32, f32)> = pagina
-            .dibujos
-            .iter()
-            .filter(|d| {
-                d.con_relleno
-                    && d.color_relleno.map_or(false, es_oscuro)
-                    && d.ancho_pt >= 20.0
-                    && d.alto_pt >= 12.0
-                    && d.forma != Some(crate::pdf_entrada::FormaNativa::Linea)
-            })
-            .map(|d| (d.x, d.y, d.x + d.ancho_pt, d.y + d.alto_pt))
-            .collect();
-        cajas_fondo.extend(
-            pagina
-                .rellenos
-                .iter()
-                .filter(|r| es_oscuro(r.color))
-                .map(|r| crate::reconstruccion_tablas::rect_pintado_relleno(r)),
-        );
-        for grupo in &grupos {
-            let lineas = agrupar_lineas(&grupo.fragmentos, pagina.alto_efectivo());
-            if lineas.is_empty() {
-                continue;
-            }
-            let (bloques, rep_pagina) =
-                reconstruir_pagina(&lineas, pagina.ancho_efectivo(), pagina.alto_efectivo(), &pagina.reglas_horizontales, &pagina.reglas_verticales, &pagina.rellenos, &pagina.degradados, &bordes_imagen, doc.margenes, &mut estado_listas, &mut muestras_interlineado, &mut muestras_paso, &mut muestras_despues, &mut muestras_despues_lista, &mut primera_info, diapositiva, config, &cajas_fondo, &bandas_pagina);
-            reporte.tablas += rep_pagina.tablas;
-            reporte.filas_tabla += rep_pagina.filas_tabla;
-            reporte.regiones_degradadas += rep_pagina.regiones_degradadas;
-            reporte.columnas_texto += rep_pagina.columnas_texto;
-            reporte.bordes_titulo += rep_pagina.bordes_titulo;
-            reporte.texto_claro_oscurecido += rep_pagina.texto_claro_oscurecido;
-            reporte.degradados += pagina.degradados.len();
-            // Intercala las imágenes de este grupo por su y, en
-            // bandas horizontales (ver `bandas_imagenes`). Una imagen
-            // ya asignada a un grupo anterior no se vuelve a emitir
-            // (su centro puede caer justo en el borde compartido).
-            let mut imgs: Vec<&ImagenExtraida> = imagenes_contenido
-                .iter()
-                .enumerate()
-                .filter(|(idx, img)| {
-                    if imagenes_usadas.contains(idx) {
-                        return false;
-                    }
-                    let cx = img.x + img.ancho_pt / 2.0;
-                    let dentro = cx >= grupo.x0 - 1.0 && cx <= grupo.x1 + 1.0;
-                    if dentro {
-                        imagenes_usadas.insert(*idx);
-                    }
-                    dentro
-                })
-                .map(|(_, img)| *img)
-                .collect();
-            imgs.sort_by(|a, b| {
-                a.y.partial_cmp(&b.y)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let bandas = bandas_imagenes(&imgs);
-            let mut bloques_grupo: Vec<(Bloque, f32)> = Vec::new();
-            let mut usados: Vec<bool> = vec![false; bandas.len()];
-            // Resuelve el medio de una imagen (lo registra si es nuevo).
-            for (bloque, y) in bloques {
-                while let Some((k, banda)) = bandas
-                    .iter()
-                    .enumerate()
-                    .find(|(k, (y0, _))| !usados[*k] && *y0 < y)
-                {
-                    let _ = k;
-                    let (_y0, lista) = banda;
-                    let mut fila: Vec<(usize, f32, f32, Option<String>)> = Vec::new();
-                    for img in lista {
-                        let idx = if let Some(i) = medios_por_objeto.get(&clave_medio(img)) {
-                            *i
-                        } else {
-                            let i = doc.medios.len();
-                            doc.medios.push(Medio {
-                                datos: img.datos.clone(),
-                                formato: img.formato,
-                            });
-                            medios_por_objeto.insert(clave_medio(img), i);
-                            i
-                        };
-                        reporte.imagenes += 1;
-                        fila.push((idx, img.ancho_pt, img.alto_pt, img.descripcion.clone()));
-                    }
-                    let x0_banda = lista
-                        .iter()
-                        .map(|i| i.x)
-                        .fold(f32::INFINITY, f32::min);
-                    let x1_banda = lista
-                        .iter()
-                        .map(|i| i.x + i.ancho_pt)
-                        .fold(0.0f32, f32::max);
-                    let alineacion =
-                        alineacion_imagen(x0_banda, x1_banda, pagina.ancho_efectivo());
-                    // (v0.40) La fila se comprueba que quepa en el ancho
-                    // útil: si no cabe, cada foto sale anclada en su
-                    // posición medida (ver bloques_para_banda).
-                    let ancho_util = (pagina.ancho_efectivo()
-                        - doc.margenes.1
-                        - doc.margenes.3)
-                        .max(100.0);
-                    for (bloque_img, y_img) in
-                        bloques_para_banda(lista, fila, alineacion, ancho_util, doc.margenes.3)
-                    {
-                        bloques_grupo.push((bloque_img, y_img));
-                    }
-                    usados[k] = true;
-                }
-                bloques_grupo.push((bloque, y));
-            }
-            // Bandas que quedan después del último bloque del grupo.
-            for (k, (_y0, lista)) in bandas.iter().enumerate() {
-                if usados[k] {
-                    continue;
-                }
-                let mut fila: Vec<(usize, f32, f32, Option<String>)> = Vec::new();
-                for img in lista {
-                    let idx = if let Some(i) = medios_por_objeto.get(&clave_medio(img)) {
-                        *i
-                    } else {
-                        let i = doc.medios.len();
-                        doc.medios.push(Medio {
-                            datos: img.datos.clone(),
-                            formato: img.formato,
-                        });
-                        medios_por_objeto.insert(clave_medio(img), i);
-                        i
-                    };
-                    reporte.imagenes += 1;
-                    fila.push((idx, img.ancho_pt, img.alto_pt, img.descripcion.clone()));
-                }
-                let x0_banda = lista
-                    .iter()
-                    .map(|i| i.x)
-                    .fold(f32::INFINITY, f32::min);
-                let x1_banda = lista
-                    .iter()
-                    .map(|i| i.x + i.ancho_pt)
-                    .fold(0.0f32, f32::max);
-                let alineacion =
-                    alineacion_imagen(x0_banda, x1_banda, pagina.ancho_efectivo());
-                // (v0.40) La fila se comprueba que quepa en el ancho
-                // útil: si no cabe, cada foto sale anclada en su
-                // posición medida (ver bloques_para_banda).
-                let ancho_util =
-                    (pagina.ancho_efectivo() - doc.margenes.1 - doc.margenes.3).max(100.0);
-                for (bloque_img, y_img) in
-                    bloques_para_banda(lista, fila, alineacion, ancho_util, doc.margenes.3)
-                {
-                    bloques_grupo.push((bloque_img, y_img));
-                }
-            }
-            // Dibujos de vectores de este grupo (v0.9): se rasterizan a
-            // PNG y se intercalan por su y con los bloques del grupo.
-            // Un dibujo pertenece al grupo si su centro cae dentro de
-            // su columna; si no cae en ninguno, sale al final de la
-            // página (ver abajo).
-            for (idx_dib, dib) in pagina.dibujos.iter().enumerate() {
-                if dibujos_usados.contains(&idx_dib) {
-                    continue;
-                }
-                // (v0.41, punto 2) El centro se mide con la caja como
-                // se pintó: el recorte CropBox mueve el borde de un
-                // dibujo que cruza el borde visible y su centro
-                // recortado puede caer en otra columna (o fuera de
-                // todas) que el centro real; los grupos se miden
-                // sobre el texto, sin recortar.
-                let (dpx0, _, dpx1, _) = rect_pintado_dibujo(dib);
-                let cx = (dpx0 + dpx1) / 2.0;
-                if cx < grupo.x0 - 1.0 || cx > grupo.x1 + 1.0 {
-                    continue;
-                }
-                // Se marca como usado aunque bloque_dibujo lo descarte
-                // (v0.21): si no, el dibujo se reintentaría en el
-                // siguiente grupo y en el repaso final, contando el
-                // descarte varias veces y rasterizándolo de nuevo.
-                let bloque = bloque_dibujo(
-                    dib,
-                    diapositiva,
-                    !fondos_pagina_actual.is_empty(),
-                    &pagina.imagenes,
-                    pagina.ancho_efectivo(),
-                    pagina.cropbox.map(|c| c.1).unwrap_or(0.0),
-                    &pagina.fragmentos,
-                    y_cuerpo_max_pagina(pagina),
-                    &mut doc,
-                    &mut reporte,
-                    config,
-                );
-                dibujos_usados.insert(idx_dib);
-                if let Some(bloque) = bloque {
-                    // Fusión forma+imagen en una fila (v0.22): un
-                    // rectángulo con relleno en línea, lado a lado con
-                    // una banda de imágenes de su misma altura, es una
-                    // sola fila (la portada del Cosmos: panel gris +
-                    // foto). Sin ella, cada mitad sale en su propio
-                    // párrafo y se apilan en vertical. Solo rectángulos
-                    // con relleno, sin anclar (en diapositivas la
-                    // posición absoluta manda y no se toca).
-                    let fusionado = if !diapositiva {
-                        match &bloque {
-                            Bloque::Forma {
-                                forma: crate::pdf_entrada::FormaNativa::Rectangulo,
-                                anclado: false,
-                                color_relleno: Some(_),
-                                ..
-                            } => fusionar_forma_en_banda(
-                                dib,
-                                &bloque,
-                                &bandas,
-                                &mut bloques_grupo,
-                                pagina.ancho_efectivo(),
-                            ),
-                            _ => false,
-                        }
-                    } else {
-                        false
-                    };
-                    if !fusionado {
-                        let pos = bloques_grupo
-                            .iter()
-                            .position(|(_, y)| *y > dib.y)
-                            .unwrap_or(bloques_grupo.len());
-                        bloques_grupo.insert(pos, (bloque, dib.y));
-                    }
-                }
-            }
-            bloques_pagina.extend(bloques_grupo);
-        }
-
-        // Dibujos que no cayeron en ningún grupo (al margen, o página
-        // sin texto): van al final de la página, en orden de y. En
-        // diapositivas la posición absoluta los pone en su sitio aunque
-        // el bloque quede al final; en documentos normales quedan en
-        // línea tras el último párrafo de la página.
-        let mut restantes: Vec<&crate::pdf_entrada::DibujoVectorial> = pagina
-            .dibujos
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !dibujos_usados.contains(i))
-            .map(|(_, d)| d)
-            .collect();
-        restantes.sort_by(|a, b| {
-            a.y.partial_cmp(&b.y)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        for dib in restantes {
-            if let Some(bloque) = bloque_dibujo(
-                dib,
-                diapositiva,
-                !fondos_pagina_actual.is_empty(),
-                &pagina.imagenes,
-                pagina.ancho_efectivo(),
-                pagina.cropbox.map(|c| c.1).unwrap_or(0.0),
-                &pagina.fragmentos,
-                y_cuerpo_max_pagina(pagina),
-                &mut doc,
-                &mut reporte,
-                config,
-            ) {
-                bloques_pagina.push((bloque, dib.y));
-            }
-        }
-
-        // Tarjetas (v0.43, punto 6b; v0.46, WF para los rectángulos
-        // sólidos): un degradado o un `re` sólido con texto encima
-        // en una diapositiva es la caja de color de ese texto y sale
-        // como forma anclada detrás, en su caja medida (la portada
-        // del Cosmos: la caja del título, que salía como sombreado
-        // gris claro C9CCCE a todo lo ancho del párrafo). Se
-        // insertan por su y, como los dibujos restantes; el
-        // sombreado de párrafo de esas tarjetas ya se quitó en
-        // `reconstruir_pagina` (no se duplica el fondo). Las cajas
-        // de las tarjetas se guardan para el post-pase de texto
-        // claro de la página (un texto claro sobre una tarjeta
-        // conserva su color).
-        let mut cajas_tarjeta_pagina: Vec<(f32, f32, f32, f32)> = Vec::new();
-        let (formas_deg, formas_rel) = formas_tarjeta(pagina, diapositiva);
-        insertar_tarjetas(
-            &mut bloques_pagina,
-            formas_deg,
-            &mut reporte.tarjetas_degradado,
-            &mut cajas_tarjeta_pagina,
-        );
-        insertar_tarjetas(
-            &mut bloques_pagina,
-            formas_rel,
-            &mut reporte.tarjetas_relleno,
-            &mut cajas_tarjeta_pagina,
-        );
-
-        // Imágenes que no cayeron en ningún grupo (v0.16): figuras de
-        // ancho completo entre columnas (su centro cae en el canal
-        // entre columnas) o más anchas que la columna. Antes se
-        // descartaban en silencio (30 en el 2404); ahora salen como su
-        // propio bloque que abarca las columnas, insertadas por su y
-        // con el resto de la página (igual que los cuadros de texto y
-        // los dibujos restantes). En diapositivas la posición absoluta
-        // las pone en su sitio; en documentos normales quedan en línea
-        // en su altura. Si la página no tenía texto, este bloque evita
-        // además que la rama de "página sin texto" las vuelva a emitir.
-        let restantes_imgs: Vec<&ImagenExtraida> = imagenes_contenido
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| !imagenes_usadas.contains(idx))
-            .map(|(_, img)| *img)
-            .collect();
-        if !restantes_imgs.is_empty() {
-            reporte.imagenes_ancho_completo += restantes_imgs.len();
-            for (_y0, lista) in bandas_imagenes(&restantes_imgs) {
-                let x0_banda = lista
-                    .iter()
-                    .map(|i| i.x)
-                    .fold(f32::INFINITY, f32::min);
-                let x1_banda = lista
-                    .iter()
-                    .map(|i| i.x + i.ancho_pt)
-                    .fold(0.0f32, f32::max);
-                let alineacion =
-                    alineacion_imagen(x0_banda, x1_banda, pagina.ancho_efectivo());
-                let mut fila: Vec<(usize, f32, f32, Option<String>)> = Vec::new();
-                for img in &lista {
-                    let idx = if let Some(i) = medios_por_objeto.get(&clave_medio(img)) {
-                        *i
-                    } else {
-                        let i = doc.medios.len();
-                        doc.medios.push(Medio {
-                            datos: img.datos.clone(),
-                            formato: img.formato,
-                        });
-                        medios_por_objeto.insert(clave_medio(img), i);
-                        i
-                    };
-                    reporte.imagenes += 1;
-                    fila.push((idx, img.ancho_pt, img.alto_pt, img.descripcion.clone()));
-                }
-                // (v0.40) Igual que en el grupo: la fila se comprueba
-                // que quepa (ver bloques_para_banda).
-                let ancho_util =
-                    (pagina.ancho_efectivo() - doc.margenes.1 - doc.margenes.3).max(100.0);
-                for (bloque_img, y_img) in
-                    bloques_para_banda(&lista, fila, alineacion, ancho_util, doc.margenes.3)
-                {
-                    let pos = bloques_pagina
-                        .iter()
-                        .position(|(_, y)| *y > y_img)
-                        .unwrap_or(bloques_pagina.len());
-                    bloques_pagina.insert(pos, (bloque_img, y_img));
-                }
-            }
-        }
-
-        // --- Texto girado al final de la página ---
-        if !rotados.is_empty() {
-            let y0 = rotados.iter().map(|f| f.y).fold(f32::INFINITY, f32::min);
-            // Texto vertical (WMode 1, v0.25): sus coordenadas son
-            // híbridas (x en espacio del autor, y en pantalla) y la
-            // sonda las traspondría mal; además una columna vertical
-            // nunca es celda de tabla. Se aparta de la sonda y se
-            // reconstruye por su lado; la sonda solo exige que TODOS
-            // los rotados no verticales queden en la tabla.
-            let (verticales, resto): (Vec<Fragmento>, Vec<Fragmento>) =
-                rotados.iter().cloned().partition(|f| f.vertical);
-            // (v0.71, R56) Solo en fiel y sin /Rotate el sello lateral
-            // rotado sale como cuadro girado; en limpio o página
-            // girada se horizontaliza como siempre.
-            let lateral = if config.modo == ModoSalida::Fiel && pagina.rotacion == 0 {
-                Some((pagina.ancho_efectivo(), doc.margenes.3, doc.margenes.1))
-            } else {
-                None
-            };
-            if let Some(tabla) = tabla_en_rotados(&resto, pagina, config) {
-                // Tabla con bordes en página girada (v0.23): sale como
-                // tabla en vez de párrafos. La sonda solo acepta si
-                // TODOS los rotados no verticales quedan en la tabla.
-                reporte.tablas += 1;
-                if let Bloque::Tabla { filas, .. } = &tabla {
-                    reporte.filas_tabla += filas.len();
-                }
-                bloques_pagina.push((tabla, y0));
-                bloques_pagina.extend(
-                    reconstruir_rotados(&verticales, &mut estado_listas, config, lateral)
-                        .into_iter()
-                        .map(|(b, _)| (b, y0)),
-                );
-            } else {
-                bloques_pagina.extend(
-                    reconstruir_rotados(&rotados, &mut estado_listas, config, lateral)
-                        .into_iter()
-                        .map(|(b, _)| (b, y0)),
-                );
-            }
-        }
-
-        // --- Página sin texto: solo imagen, o aviso ---
-        // Una página con campos de formulario (v0.15) no lleva el
-        // marcador aunque sus campos estén vacíos: el formulario está
-        // en el reporte y la página no está vacía de contenido.
-        if bloques_pagina.is_empty() && !pagina.tiene_campos {
-            if !imagenes_contenido.is_empty() {
-                let mut imgs_ord: Vec<&ImagenExtraida> =
-                    imagenes_contenido.iter().copied().collect();
-                imgs_ord.sort_by(|a, b| {
-                    a.y.partial_cmp(&b.y)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                for (_y0, lista) in bandas_imagenes(&imgs_ord) {
-                    let x0_banda = lista
-                        .iter()
-                        .map(|i| i.x)
-                        .fold(f32::INFINITY, f32::min);
-                    let x1_banda = lista
-                        .iter()
-                        .map(|i| i.x + i.ancho_pt)
-                        .fold(0.0f32, f32::max);
-                    let alineacion =
-                        alineacion_imagen(x0_banda, x1_banda, pagina.ancho_efectivo());
-                    let mut fila: Vec<(usize, f32, f32, Option<String>)> = Vec::new();
-                    for img in &lista {
-                        let idx = if let Some(i) = medios_por_objeto.get(&clave_medio(img)) {
-                            *i
-                        } else {
-                            let i = doc.medios.len();
-                            doc.medios.push(Medio {
-                                datos: img.datos.clone(),
-                                formato: img.formato,
-                            });
-                            medios_por_objeto.insert(clave_medio(img), i);
-                            i
-                        };
-                        reporte.imagenes += 1;
-                        fila.push((idx, img.ancho_pt, img.alto_pt, img.descripcion.clone()));
-                    }
-                    // (v0.40) Igual que en el grupo: la fila se
-                    // comprueba que quepa (ver bloques_para_banda).
-                    let ancho_util = (pagina.ancho_efectivo()
-                        - doc.margenes.1
-                        - doc.margenes.3)
-                        .max(100.0);
-                    for (bloque_img, y_img) in
-                        bloques_para_banda(&lista, fila, alineacion, ancho_util, doc.margenes.3)
-                    {
-                        bloques_pagina.push((bloque_img, y_img));
-                    }
-                }
-            } else {
-                // Página vacía (sin texto ni imagen, v0.17): ya NO se
-                // escribe el marcador "[Página sin texto convertible
-                // en esta versión]" en el cuerpo del documento: era
-                // contenido inventado, contra la regla de no inventar
-                // nada que el PDF no tiene. La página simplemente no
-                // aporta bloques y el aviso queda solo en el reporte
-                // ("Páginas vacías (sin texto ni imagen)").
-                reporte.paginas_solo_imagen += 1;
-            }
-        }
-
-        // --- Notas sin referencia: cuadro de texto anclado (v0.43, punto D) ---
-        // Antes salían como párrafos sueltos al final de la página: en
-        // el flujo arrancan en el margen izquierdo y se cruzan con la
-        // imagen del sello o del QR (boleta: «Autoridad educativa:»
-        // etc. van a la derecha del QR, x≈70, no en el margen). Ahora
-        // van en un cuadro de texto anclado en su posición medida,
-        // junto a su bloque, sin borde ni relleno (el PDF no los
-        // dibuja). Su y es la base de la nota en el espacio visual;
-        // insertarlas ordenadas mantiene bloques_pagina ordenada por y.
-        for (_, corridas, x0, x1, y) in notas_sin_referencia {
-            let tam_nota = corridas
-                .iter()
-                .map(|c| c.tamano)
-                .fold(0.0f32, f32::max);
-            let bloque_nota = Bloque::CuadroTexto {
-                x_pt: x0,
-                y_pt: (y - tam_nota).max(0.0),
-                ancho_pt: (x1 - x0).max(tam_nota),
-                alto_pt: tam_nota * 1.4,
-                parrafos: vec![ParrafoTexto {
-                    corridas,
-                    estilo: Estilo::Normal,
-                    lista: None,
-                    centrado: false,
-                }],
-                borde: None,
-                relleno: None,
-                // (fusión v0.43) La nota no va sobre una foto.
-                sobre_foto: false,
-                rotacion_grados: 0.0,
-                // (v0.53) Ancla absoluta por defecto; el pase de
-                // anclaje la pasa a párrafo fuera de diapositivas.
-                ancla_parrafo: false,
-                anclado: true,
-                espacio_antes_pt: 0.0,
-            };
-            let pos = bloques_pagina
-                .iter()
-                .position(|(_, y2)| *y2 > y)
-                .unwrap_or(bloques_pagina.len());
-            bloques_pagina.insert(pos, (bloque_nota, y));
-        }
-
-        // Los cuadros de texto detectados van en orden de y con el resto
-        // de la página. (v0.48, W4-1) Un cuadro cuyo texto ya vive en
-        // las celdas de tabla de la página no se emite: su texto ya
-        // está en la tabla y su relleno ya es el sombreado de la
-        // celda (la banda «CAMPOS FORMATIVOS» tapaba el título de
-        // la página siguiente).
-        let mut cuadros_duplicados = 0usize;
-        for (bloque, y) in cuadros_texto.drain(..) {
-            if cuadro_duplica_celda(&bloque, &bloques_pagina) {
-                cuadros_duplicados += 1;
-                continue;
-            }
-            let pos = bloques_pagina
-                .iter()
-                .position(|(_, y2)| *y2 > y)
-                .unwrap_or(bloques_pagina.len());
-            bloques_pagina.insert(pos, (bloque, y));
-        }
-        if cuadros_duplicados > 0 {
-            reporte.cuadros_duplicados_celda += cuadros_duplicados;
-            reporte.avisos.push(format!(
-                "Página {}: {} cuadro(s) de texto duplicado(s) con celdas de tabla no se emitieron (su texto ya está en la tabla).",
-                pagina.numero, cuadros_duplicados
-            ));
-        }
-
-        // Texto libre de anotaciones /FreeText (v0.11): cuadro de texto
-        // en su rectángulo, con el borde y el tamaño del /DA.
-        for anot in pagina
-            .anotaciones
-            .iter()
-            .filter(|a| a.tipo == TipoAnotacion::TextoLibre)
-        {
-            if anot.contenido.trim().is_empty() {
-                reporte.anotaciones_sin_equivalente += 1;
-                reporte.avisos.push(format!(
-                    "Página {}: un texto libre vacío no se convirtió.",
-                    pagina.numero
-                ));
-                continue;
-            }
-            let tam = anot.tamano_texto.unwrap_or(11.0);
-            let color_texto = anot.color_texto.or(anot.color);
-            let parrafos: Vec<ParrafoTexto> = anot
-                .contenido
-                .lines()
-                .map(|linea| ParrafoTexto {
-                    corridas: vec![Corrida {
-                        texto: linea.to_string(),
-                        negrita: false,
-                        cursiva: false,
-                        subrayado: false,
-                        tachado: false,
-                        vert_align: VertAlign::Ninguno,
-                        resaltado: None,
-                        tamano: tam,
-                        fuente: "Helvetica".to_string(),
-                        color: color_texto,
-                        enlace: None,
-                        enlace_interno: None,
-                        nota_pie: None,
-                        campo_formulario: None,
-                        lang: None,
-                    
-                        espaciado_letra_pt: 0.0,
-                    }],
-                    estilo: Estilo::Normal,
-                    lista: None,
-                    centrado: false,
-                })
-                .collect();
-            let y_arriba = pagina.alto_efectivo() - anot.y1;
-            let cuadro = Bloque::CuadroTexto {
-                x_pt: anot.x0,
-                y_pt: y_arriba,
-                ancho_pt: (anot.x1 - anot.x0).max(10.0),
-                alto_pt: (anot.y1 - anot.y0).max(10.0),
-                parrafos,
-                borde: anot.color.map(|c| (c, anot.grosor_borde.unwrap_or(1.0))),
-                relleno: None,
-                // Anotación /FreeText: como antes (su texto claro se
-                // oscurece en el post-pase si no lleva fondo).
-                sobre_foto: false,
-                rotacion_grados: 0.0,
-                // (v0.53) Ancla absoluta por defecto; el pase de
-                // anclaje la pasa a párrafo fuera de diapositivas.
-                ancla_parrafo: false,
-                anclado: true,
-                espacio_antes_pt: 0.0,
-            };
-            let pos = bloques_pagina
-                .iter()
-                .position(|(_, y)| *y > y_arriba)
-                .unwrap_or(bloques_pagina.len());
-            bloques_pagina.insert(pos, (cuadro, y_arriba));
-            reporte.cuadros_texto += 1;
-        }
-
-        // Marcador interno (v0.15, Paquete C): si esta página del
-        // PDF es destino de un enlace /GoTo o de un destino con
-        // nombre, abre con un marcador "dest_N". Va al inicio de sus
-        // bloques, salvo en la portada, donde va tras la imagen de
-        // portada (el escritor consume el bloque 0 como portada y un
-        // marcador antes rompería esa lectura).
-        // (v0.32) Un pliego partido comparte número en sus dos
-        // mitades: el marcador solo se emite una vez por número.
-        if destinos_paginas.contains(&pagina.numero)
-            && marcadores_emitidos.insert(pagina.numero)
-        {
-            let marcador = Bloque::Marcador {
-                nombre: format!("dest_{}", pagina.numero),
-            };
-            let pos = if es_portada && indice_pagina == 0 {
-                1.min(bloques_pagina.len())
-            } else {
-                0
-            };
-            bloques_pagina.insert(pos, (marcador, 0.0));
-            reporte.marcadores += 1;
-        }
-        // (v0.75, R72) Marcadores del índice del PDF que apuntan
-        // a esta página: navegación heredada, sin índice visible.
-        for (k, (_titulo, pg, _nivel)) in indice_marcadores.iter().enumerate() {
-            if *pg == pagina.numero {
-                bloques_pagina.insert(
-                    0,
-                    (
-                        Bloque::Marcador {
-                            nombre: format!("indice_{}", k + 1),
-                        },
-                        0.0,
-                    ),
-                );
-                reporte.marcadores += 1;
-            }
-        }
-        // Figuras en columna lateral (v0.31): el rectángulo de color
-        // de la columna se suprime y la figura y la leyenda se
-        // estrechan a su ancho con el mismo fondo. Va antes del
-        // espaciado, para que el hueco se recalcule sin el rectángulo.
-        // En modo limpio (v0.43) se salta: sin columna lateral que
-        // recoger, la figura queda a ancho completo.
-        if config.modo == ModoSalida::Fiel {
-            reporte.figuras_en_columna += recoger_figuras_en_columna(
-                &mut bloques_pagina,
-                pagina.ancho_efectivo(),
-                pagina.alto_efectivo(),
-                doc.margenes,
-            );
-        }
-        // (v0.60, R12) Texto dentro de una forma: los párrafos cuyos
-        // fragmentos caen enteramente dentro de una forma en línea
-        // (elipse, rectángulo o triángulo) se emiten dentro de la
-        // forma, no como párrafos sueltos bajo ella. Va antes del
-        // espaciado, para que el hueco se recalcule sin esos
-        // párrafos (el hueco pasa a ser forma → siguiente bloque).
-        if config.modo == ModoSalida::Fiel {
-            recoger_texto_en_formas(
-                &mut bloques_pagina,
-                &pagina.fragmentos,
-                pagina.ancho_efectivo(),
-            );
-            // (v0.72, R58) Nombre dentro de su caja de diagrama:
-            // el texto corto dentro de una forma cerrada anclada
-            // va en la forma, no en la celda/párrafo suelto que
-            // Word separa de ella al repaginar.
-            recoger_nombres_en_cajas(&mut bloques_pagina, &pagina.fragmentos);
-            // (v0.77, R81) Rótulos de la lámina anclados en su
-            // coordenada (flechas, etiquetas sueltas, línea de
-            // fuentes), no párrafos de flujo que repaginan.
-            let es_diagrama = es_pagina_diagrama_bloques(&bloques_pagina);
-            reporte.cuadros_texto += anclar_rotulos_diagrama(
-                &mut bloques_pagina,
-                &pagina.fragmentos,
-                es_diagrama,
-            );
-            // (v0.62, R23) Etiquetas de figuras vectoriales agrupadas:
-            // los rótulos de letra pequeña dentro de la caja de un
-            // dibujo rasterizado se emiten como cuadros de texto
-            // anclados sobre la figura, no como párrafos sueltos.
-            reporte.cuadros_texto += recoger_etiquetas_en_dibujos(
-                &mut bloques_pagina,
-                &pagina.fragmentos,
-                config,
-            );
-            // (v0.77, R82) Segunda pasada de nombres en cajas:
-            // los cuadros creados por los pases anteriores
-            // (etiquetas de dibujo, rótulos anclados) pueden caer
-            // dentro de una cápsula vacía que se emite después y
-            // la tapaba (Secanías: nombre bajo su cápsula). El
-            // texto pasa a la forma superior que lo contiene.
-            recoger_nombres_en_cajas(&mut bloques_pagina, &pagina.fragmentos);
-        }
-        // (v0.39) Pies partidos por etiquetas o por un cambio de
-        // sección: se unen en un solo párrafo antes de que
-        // unir_figura_con_pie ponga el keepNext en la imagen (que
-        // debe ver el pie ya unido como bloque siguiente).
-        reporte.pies_unidos += unir_pie_partido(&mut bloques_pagina);
-        // (v0.37) Figura y pie viajan juntos (ver
-        // unir_figura_con_pie): la imagen lleva keepNext con su pie
-        // para no partirse de él entre páginas.
-        reporte.figuras_unidas_pie += unir_figura_con_pie(&mut bloques_pagina);
-        // Huecos verticales alrededor de imágenes (v0.19): el
-        // post-pase mide los huecos entre bloques consecutivos de
-        // esta página y los escribe como espacio antes (de la
-        // imagen o del párrafo que la sigue). Va aquí, con los
-        // bloques ya ordenados y antes de pasarlos al documento.
-        espaciado_alrededor_imagenes(&mut bloques_pagina, pagina.es_panel_impuesto);
-        // (v0.58) El hueco entre dos párrafos se cuenta una sola
-        // vez: descuenta del después el antes del siguiente.
-        descontar_antes_siguiente(&mut bloques_pagina, pagina.es_panel_impuesto);
-        // Página de capítulo (v0.35): banda a sangre + título sobre
-        // su borde inferior + cuerpo en columna angosta. Va tras el
-        // espaciado (pone a cero el espacio antes del título, que el
-        // espaciador sustituye) y antes de pasar los bloques al
-        // documento. En modo limpio (v0.43) se salta entero: es el
-        // post-pase más posicional que hay y la página de capítulo
-        // queda como título + cuerpo a ancho completo.
-        if config.modo == ModoSalida::Fiel {
-            reporte.paginas_capitulo += ajustar_pagina_capitulo(
-                &mut bloques_pagina,
-                pagina,
-                doc.margenes,
-                doc.paso_cuerpo,
-                doc.despues_cuerpo_pt,
-                config,
-            );
-        }
-        // (v0.47, WC) Panel impuesto (portada): sangría izquierda
-        // medida (ver ajustar_pagina_panel). Va tras
-        // ajustar_pagina_capitulo (sus sangrías mandan donde las
-        // puso) y antes de anclar_lado_a_lado (respeta las sangrías
-        // ya puestas). En modo limpio se salta entero: es
-        // posicional, como el capítulo.
-        if config.modo == ModoSalida::Fiel {
-            reporte.sangrias_panel += ajustar_pagina_panel(
-                &mut bloques_pagina,
-                pagina,
-                doc.paso_cuerpo,
-                doc.despues_cuerpo_pt,
-            );
-        }
-        // (v0.40) Lado a lado con imágenes ancladas (ver
-        // anclar_lado_a_lado): las fotos que van junto a texto o a
-        // otra foto se anclan en su posición medida y el texto
-        // conserva su columna medida. Va tras ajustar_pagina_capitulo
-        // (respeta sus sangrías y su espaciador) y antes de pasar
-        // los bloques al documento. En modo limpio (v0.43) se salta
-        // entero: sus anclas medidas son exactamente lo que el modo
-        // limpio no quiere.
-        let (figuras, pies) = if config.modo == ModoSalida::Fiel {
-            anclar_lado_a_lado(
-                &mut bloques_pagina,
-                pagina,
-                doc.margenes,
-                doc.paso_cuerpo,
-                doc.despues_cuerpo_pt,
-                config,
-            )
-        } else {
-            (0, 0)
-        };
-        reporte.figuras_ancladas += figuras;
-        reporte.pies_anclados += pies;
-        // (v0.79, R101) Sangría de media página dentro de región a
-        // dos columnas (centrado en mitad / panel): la columna ya
-        // posiciona el párrafo; una sangría >= ancho de columna
-        // lo aplasta contra el borde (ecuación q en vertical).
-        {
-            let ancho_util = pagina.ancho_efectivo() - doc.margenes.3 - doc.margenes.1;
-            let mut en_columnas = false;
-            for (b, _) in bloques_pagina.iter_mut() {
-                match b {
-                    Bloque::CambioColumnas { num, minimo, .. } if *num >= 2 && !*minimo => {
-                        en_columnas = true;
-                    }
-                    Bloque::CambioColumnas { num: 1, .. } => en_columnas = false,
-                    Bloque::Parrafo {
-                        sangria_izquierda_pt,
-                        sangria_derecha_pt,
-                        ..
-                    } if en_columnas => {
-                        let tope = ancho_util / 2.0 - 24.0;
-                        if sangria_izquierda_pt.map_or(false, |v| v > tope) {
-                            *sangria_izquierda_pt = None;
-                        }
-                        if sangria_derecha_pt.map_or(false, |v| v > tope) {
-                            *sangria_derecha_pt = None;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // Texto claro sin fondo (v0.21): el post-pase de
-        // reconstruir_pagina ya oscureció lo suyo, pero el texto
-        // girado, las notas sin referencia y los cuadros de texto se
-        // añaden después y no pasaron por él: se repasa aquí la
-        // página completa (es idempotente: lo ya oscurecido ya no
-        // es claro y lo sombreado no se toca).
-        // (v0.46, WF) Las tarjetas de la página y sus fondos de
-        // color son fondo real: un texto claro sobre ellos conserva
-        // su color (ver `oscurecer_texto_claro_sin_fondo`).
-        for idx_fondo in &fondos_pagina_actual {
-            let f = &doc.fondos[*idx_fondo];
-            cajas_tarjeta_pagina.push((f.x_pt, f.y_pt, f.x_pt + f.ancho_pt, f.y_pt + f.alto_pt));
-        }
-        // (v0.48, W2) Fondos anclados (ver REGLA 1): un rectángulo
-        // sólido anclado detrás del texto es fondo real; el texto
-        // claro que cae sobre él conserva su color medido (el pie
-        // de una figura perdió su sombreado en
-        // recoger_figuras_en_columna porque el rectángulo da el
-        // fondo, no el sombreado).
-        cajas_tarjeta_pagina.extend(cajas_fondos_anclados(&bloques_pagina));
-        reporte.texto_claro_oscurecido +=
-            oscurecer_texto_claro_sin_fondo(&mut bloques_pagina, &cajas_tarjeta_pagina);
-        // (v0.53) REGLA: «Una forma nativa suelta cuya x no coincide
-        // con el margen izquierdo (centrada, indentada o a la derecha)
-        // se ancla a su párrafo portador, y un cuadro de texto entre
-        // párrafos también, para que viajen con su texto al repaginar
-        // y conserven su posición medida.» El demo: el rectángulo y
-        // la elipse centrados salían en línea a la izquierda, y el
-        // cuadro fijo de página se encimaba con el párrafo que fluía.
-        // Una forma en el margen queda en línea (su posición en línea
-        // es la del PDF). En diapositivas no se toca (la posición
-        // absoluta manda). Va aquí, con los bloques ya definitivos,
-        // antes de fondos_detras y del pase de anclaje.
-        // (v0.76, R78) Una sola línea bajo el título (ver
-        // quitar_linea_dibujada_titulo): va con los bloques ya
-        // definitivos, antes de anclar.
-        if config.modo == ModoSalida::Fiel {
-            quitar_linea_dibujada_titulo(&mut bloques_pagina);
-        }
-        if !diapositiva {
-            let x_margen = doc.margenes.3;
-            for (b, _) in bloques_pagina.iter_mut() {
-                match b {
-                    Bloque::Forma {
-                        anclado,
-                        ancla_parrafo,
-                        x_pt,
-                        ..
-                    } if !*anclado && *x_pt > x_margen + 12.0 => {
-                        *anclado = true;
-                        *ancla_parrafo = true;
-                    }
-                    // (v0.71, R56) El cuadro girado lateral conserva
-                    // su ancla absoluta de página: es un sello en el
-                    // margen, no viaja con ningún párrafo.
-                    Bloque::CuadroTexto {
-                        ancla_parrafo,
-                        rotacion_grados,
-                        ..
-                    } if *rotacion_grados == 0.0 => {
-                        *ancla_parrafo = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // (v0.43, punto 4) Fragmentos de símbolos (ˆ ˜ ✦) en párrafo
-        // propio: se funden con el párrafo normal vecino. Va tras los
-        // demás post-pases, con los bloques ya definitivos.
-        reporte.fragmentos_fusionados += fusionar_fragmentos(&mut bloques_pagina);
-        // (v0.43, punto 2) Fondos detrás: cualquier rectángulo de
-        // relleno sólido anclado va detrás del texto (ver
-        // fondos_detras), venga del pase que venga. Va aquí, con los
-        // bloques ya definitivos, tras el último pase que ancla.
-        if config.modo == ModoSalida::Fiel {
-            fondos_detras(&mut bloques_pagina);
-            // (v0.61, R14) Fondos duplicados de tabla: un rectángulo
-            // anclado que es el fondo de una fila sombreada no se
-            // emite también como forma (ver
-            // quitar_fondos_duplicados_de_tabla). Va aquí, con las
-            // coordenadas todavía absolutas de página.
-            reporte.fondos_duplicados_quitados +=
-                quitar_fondos_duplicados_de_tabla(&mut bloques_pagina);
-        }
-        // (v0.43, Trabajador B) Anclas relativas al párrafo: las
-        // formas y fotos de figura marcadas con ancla_parrafo pasan
-        // de coordenadas absolutas de página a desplazamientos desde
-        // su párrafo portador, y se reserva en el flujo la altura de
-        // las fotos (ver anclar_a_parrafo). Va aquí, con los bloques
-        // ya definitivos, tras fondos_detras. En modo limpio se
-        // salta entero: sus anclas medidas son exactamente lo que el
-        // modo limpio no quiere (y normalizar_modo_limpio las pasa a
-        // en línea de todas formas).
-        if config.modo == ModoSalida::Fiel {
-            // (v0.48, W2) Cajas de texto medidas de la página para
-            // la franja vacía del anclaje a pie (REGLA 2): un
-            // párrafo de una sola línea conserva su x medida, y
-            // sus fragmentos dicen si cae bajo el fondo o fuera
-            // de él (un crédito de la otra columna no debe
-            // bloquear la devolución de un panel que no lo cubre).
-            // Solo texto horizontal, con tinta.
-            let cajas_texto: Vec<(f32, f32, f32, f32)> = pagina
-                .fragmentos
-                .iter()
-                .filter(|f| !f.texto.trim().is_empty() && f.angulo == 0.0 && !f.vertical)
-                .map(|f| (f.x, f.x + f.ancho, f.y - f.tamano, f.y + 0.3 * f.tamano))
-                .collect();
-            // (v0.76, R76) En una lámina de diagrama (modo fiel)
-            // los objetos del diagrama se anclan a la PÁGINA con
-            // sus coordenadas del PDF, no al párrafo portador:
-            // qué pasa — 51 objetos del árbol iban margin/paragraph
-            // y caían fuera de sitio al repaginar el flujo; por qué
-            // importa — la lámina ya cierra con salto (R58/R67), su
-            // geometría es la de la página y el ancla a párrafo
-            // solo añade el desplazamiento del portador. La prosa
-            // no entra: la señal exige pocos párrafos (≤12).
-            let diagrama = es_pagina_diagrama_bloques(&bloques_pagina);
-            let (anclas, huecos, reanclados) = anclar_a_parrafo(
-                &mut bloques_pagina,
-                doc.margenes,
-                pagina.ancho_efectivo(),
-                Some(&cajas_texto),
-                diagrama,
-            );
-            reporte.anclas_a_parrafo += anclas;
-            reporte.huecos_fotos += huecos;
-            reporte.fondos_reanclados_a_pie += reanclados;
-            // (v0.59, R7) Segunda pasada de huecos: las formas y
-            // cuadros que `anclar_a_parrafo` puso en línea no tenían
-            // antes medido (la primera pasada los vio anclados). La
-            // pasada es idempotente: solo escribe donde el antes es
-            // 0, así que lo ya medido no cambia.
-            espaciado_alrededor_imagenes(&mut bloques_pagina, pagina.es_panel_impuesto);
-            // (v0.80, R105) El hueco de la figura se paga una vez:
-            // descuenta del espaciador de la racha lo que el flujo
-            // ya paga en su intervalo. Nunca en lámina de diagrama
-            // (su espaciador es correspondencia) ni en panel.
-            if !diagrama && !pagina.es_panel_impuesto {
-                reporte.huecos_ya_pagados += descontar_hueco_ya_pagado(&mut bloques_pagina);
-                reporte.huecos_ya_pagados += topar_doble_paga_columnas(&mut bloques_pagina);
-            }
-        }
-        // (v0.70, R55) Continuación de columnas entre páginas: «si la
-        // página anterior era a dos columnas y esta solo trae texto
-        // dentro de la banda de la columna izquierda, con la misma
-        // geometría, es la misma sección a dos columnas aunque la
-        // derecha venga vacía». Sin esto, la última página de las
-        // referencias salía a una columna a todo lo ancho y pegada
-        // (refs [52]-[55]). Guardas: un solo grupo, sin tablas ni
-        // cambio de columnas ya emitido, texto abundante confinado a
-        // la banda izquierda y ancho de columna real.
-        let mut continuacion_columnas = false;
-        // Geometría de dos columnas de ESTA página: la sección se
-        // detecta por región dentro de reconstruir_pagina (bloques
-        // CambioColumnas num>=2), no por grupos de página; las bandas
-        // se miden de los fragmentos a cada lado del centro.
-        let frags_pagina: Vec<&Fragmento> = grupos
-            .iter()
-            .flat_map(|g| g.fragmentos.iter())
-            .filter(|f| !f.texto.trim().is_empty() && f.angulo == 0.0)
-            .collect();
-        let columnas_esta_pagina: Option<(f32, f32, f32)> = {
-            let ancho = pagina.ancho_efectivo();
-            let centro = ancho / 2.0;
-            let hay_seccion = bloques_pagina.iter().any(|(b, _)| {
-                matches!(b, Bloque::CambioColumnas { num, .. } if *num >= 2)
-            });
-            let x1_izq = frags_pagina
-                .iter()
-                .filter(|f| f.x + f.ancho <= centro + 6.0)
-                .map(|f| f.x + f.ancho)
-                .fold(0.0f32, f32::max);
-            let x0_der = frags_pagina
-                .iter()
-                .filter(|f| f.x >= centro - 6.0)
-                .map(|f| f.x)
-                .fold(f32::INFINITY, f32::min);
-            if hay_seccion
-                && x1_izq > 0.25 * ancho
-                && x0_der < 0.75 * ancho
-                && x0_der > x1_izq
-            {
-                Some((x1_izq, x0_der, x0_der - x1_izq))
-            } else {
-                None
-            }
-        };
-        if let Some((x1_izq, _x0_der, espacio)) = columnas_pagina_previa {
-            let ancho = pagina.ancho_efectivo();
-            let frags: &Vec<&Fragmento> = &frags_pagina;
-            let x_min = frags.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
-            let x_max = frags
-                .iter()
-                .map(|f| f.x + f.ancho)
-                .fold(0.0f32, f32::max);
-            let n_parrafos = bloques_pagina
-                .iter()
-                .filter(|(b, _)| matches!(b, Bloque::Parrafo { .. }))
-                .count();
-            let sin_tabla_ni_cambio = !bloques_pagina.iter().any(|(b, _)| {
-                matches!(
-                    b,
-                    Bloque::Tabla { .. } | Bloque::CambioColumnas { .. }
-                )
-            });
-            if grupos.len() == 1
-                && !diapositiva
-                && frags.len() >= 40
-                && n_parrafos >= 3
-                && sin_tabla_ni_cambio
-                && x_max <= x1_izq + 6.0
-                && x_min >= doc.margenes.3 - 12.0
-                && x_max - x_min >= 0.30 * ancho
-                && x_max - x_min <= 0.55 * ancho
-            {
-                if let (Some(primero), Some(ultimo)) = (
-                    bloques_pagina
-                        .iter()
-                        .position(|(b, _)| matches!(b, Bloque::Parrafo { .. })),
-                    bloques_pagina
-                        .iter()
-                        .rposition(|(b, _)| matches!(b, Bloque::Parrafo { .. })),
-                ) {
-                    let y_abre = bloques_pagina[primero].1 - 0.5;
-                    let y_cierra = bloques_pagina[ultimo].1 + 0.5;
-                    bloques_pagina.insert(
-                        primero,
-                        (
-                            Bloque::CambioColumnas {
-                                num: 2,
-                                espacio_pt: espacio,
-                                ancho_pt: ancho,
-                                alto_pt: pagina.alto_efectivo(),
-                                minimo: false,
-                            },
-                            y_abre,
-                        ),
-                    );
-                    bloques_pagina.insert(
-                        ultimo + 2,
-                        (
-                            Bloque::CambioColumnas {
-                                num: 1,
-                                espacio_pt: 18.0,
-                                ancho_pt: ancho,
-                                alto_pt: pagina.alto_efectivo(),
-                                minimo: false,
-                            },
-                            y_cierra,
-                        ),
-                    );
-                    continuacion_columnas = true;
-                    reporte.columnas_texto += 1;
-                }
-            }
-        }
-        // Estado para la página siguiente: la geometría de esta si
-        // fue a dos columnas; si fue continuación, se conserva (puede
-        // seguir otra); en cualquier otro caso se olvida.
-        if columnas_esta_pagina.is_some() {
-            columnas_pagina_previa = columnas_esta_pagina;
-        } else if !continuacion_columnas {
-            columnas_pagina_previa = None;
-        }
-        // Posiciones de los párrafos de esta página (para anclar los
-        // comentarios de texto a su párrafo): se calculan aquí, con
-        // los bloques ya definitivos — las inserciones de marcador,
-        // capítulo y anclas desplazan los índices.
-        let parrafos_pagina: Vec<(usize, f32)> = bloques_pagina
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (b, y))| {
-                if matches!(b, Bloque::Parrafo { .. }) {
-                    Some((i, *y))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let base_bloques = doc.bloques.len();
-        // (v0.42) Página de cada cierre de sección de esta página,
-        // en orden de bloques: todos los cierres fluyen por aquí
-        // (los de región se crean al procesar la página; el
-        // CambioSeccion se registra donde se empuja, más abajo).
-        for (b, _) in &bloques_pagina {
-            if matches!(
-                b,
-                Bloque::CambioColumnas { .. } | Bloque::CambioSeccion { .. }
-            ) {
-                cierres_pagina.push((indice_pagina + 1) as u32);
-            }
-        }
-        // (v0.55, REGLA 1) Se decide aquí, con la y de cada bloque:
-        // el extend la pierde al volcar los bloques en doc.bloques
-        // (y el CambioSeccion que se empuja después no cuenta: el
-        // ayudante lo salta). En modo limpio el salto sigue siendo
-        // incondicional (su normalización ya lo quita salvo antes de
-        // un H1).
-        // (v0.56) El fondo del bloque repetido de esta página (pie o
-        // encabezado que vive en la parte header/footer) también
-        // cuenta como contenido al medir el hueco de abajo: sin él,
-        // suprimir el pie del cuerpo hacía creer que la página
-        // terminaba vacía y el salto forzado volvía.
-        let fondo_repetido = fragmentos_pagina
-            .iter()
-            .zip(repetido.iter())
-            .filter(|(_, r)| **r)
-            .map(|(f, _)| f.y + f.tamano)
-            .fold(0.0f32, f32::max);
-        // (v0.72, R58) Página de diagrama: muchas cajas con su
-        // nombre dentro (≥8 formas con texto) es una lámina — su
-        // contenido va anclado y el flujo no reproduce su altura,
-        // así que sin salto la sección siguiente se encimaba con
-        // el diagrama al repaginar. Cada página del PDF cierra con
-        // salto, como una diapositiva.
-        let pagina_diagrama = es_pagina_diagrama_bloques(&bloques_pagina);
-        let salto_necesario = config.modo != ModoSalida::Fiel
-            || pagina_diagrama
-            || salto_pagina_necesario(
-                &bloques_pagina,
-                pagina.alto_efectivo(),
-                doc.margenes.2,
-                fondo_repetido,
-            );
-        if std::env::var_os("NWISH_DEBUG_CAJAS").is_some() {
-            for (b, _) in &bloques_pagina {
-                if let Bloque::CuadroTexto { x_pt, y_pt, parrafos, ancla_parrafo, .. } = b {
-                    let t: String = parrafos.iter().flat_map(|p| p.corridas.iter().map(|c| c.texto.as_str())).collect();
-                    eprintln!("[cajas] cuadro final p{}: {t:?} en {x_pt:.0},{y_pt:.0} ancla_parrafo={ancla_parrafo}", pagina.numero);
-                }
-            }
-        }
-        if std::env::var_os("NWISH_DEBUG_BLOQUES").is_some() {
-            for (i, (b, y)) in bloques_pagina.iter().enumerate() {
-                let (kind, extra) = match b {
-                    Bloque::Parrafo { corridas, espacio_antes_pt, espacio_despues_pt, fin, paso_linea_pt, keep_next, .. } => {
-                        let sz = corridas.iter().map(|c| c.tamano).fold(0.0f32, f32::max);
-                        let t: String = corridas.iter().map(|c| c.texto.as_str()).collect();
-                        ("par", format!("sz={sz:.1} antes={espacio_antes_pt:.0} despues={espacio_despues_pt:.0} fin={:.0} paso={paso_linea_pt:.1} keep={keep_next} {:?}", fin.0, &t.chars().take(50).collect::<String>()))
-                    }
-                    Bloque::Espaciador { alto_pt } => ("esp", format!("alto={alto_pt:.1}")),
-                    Bloque::Tabla { medidas_fila, relleno_vertical_pt, .. } => ("tbl", format!("filas={} altoflujo={:.0}", medidas_fila.len(), altura_tabla_flujo(medidas_fila, *relleno_vertical_pt))),
-                    Bloque::Imagen { alto_pt, espacio_antes_pt, .. } => ("img", format!("alto={alto_pt:.0} antes={espacio_antes_pt:.0}")),
-                    Bloque::FilaImagenes { imagenes, espacio_antes_pt, .. } => ("fila", format!("n={} alto={:.0} antes={espacio_antes_pt:.0}", imagenes.len(), imagenes.iter().map(|e| e.alto_pt()).fold(0.0f32, f32::max))),
-                    Bloque::Forma { alto_pt, anclado, ancla_parrafo, detras, texto_dentro, espacio_antes_pt, .. } => ("forma", format!("alto={alto_pt:.0} anclado={anclado} rel={ancla_parrafo} detras={detras} texto={} antes={espacio_antes_pt:.0}", texto_dentro.len())),
-                    Bloque::Dibujo { alto_pt, anclado, ancla_parrafo, espacio_antes_pt, .. } => ("dibujo", format!("alto={alto_pt:.0} anclado={anclado} rel={ancla_parrafo} antes={espacio_antes_pt:.0}")),
-                    Bloque::ImagenAnclada { alto_pt, ancla_parrafo, detras, .. } => ("imganc", format!("alto={alto_pt:.0} rel={ancla_parrafo} detras={detras}")),
-                    Bloque::CuadroTexto { alto_pt, anclado, ancla_parrafo, parrafos, .. } => {
-                        let t: String = parrafos.iter().flat_map(|p| p.corridas.iter().map(|c| c.texto.as_str())).collect();
-                        ("cuadro", format!("alto={alto_pt:.0} anclado={anclado} rel={ancla_parrafo} {:?}", &t.chars().take(50).collect::<String>()))
-                    }
-                    Bloque::CambioColumnas { num, .. } => ("cols", format!("num={num}")),
-                    _ => ("otro", String::new()),
-                };
-                eprintln!("[bloques] p{} {} y={:.0} fondo={} {} {}", pagina.numero, i, y, fondo_bloque(b, *y).map(|f| format!("{f:.0}")).unwrap_or_else(|| "-".into()), kind, extra);
-            }
-        }
-        // (v0.81, R110) Hueco de arranque de página: tras un salto
-        // forzado, el primer párrafo arranca pegado al margen
-        // superior aunque en el PDF su título baja 12-18 pt del
-        // margen (su «antes» tras salto se ignora). Se paga con un
-        // espaciador medido: base - 0,9×tamaño - margen. También en
-        // la primera página si una forma anclada precede al título
-        // (portada: nadie pagaba los ~170 pt hasta el título y el
-        // camino del «antes» inicial se corta en la forma). Guardas:
-        // modo fiel, fuera de diagrama/panel, hueco >5 pt, y en la
-        // primera página sin «antes» ya medido que lo pague.
-        if config.modo == ModoSalida::Fiel && !pagina_diagrama && !pagina.es_panel_impuesto {
-            let mut objetivo: Option<usize> = None;
-            let mut forma_previa = false;
-            for (i, (b, _)) in bloques_pagina.iter().enumerate() {
-                match b {
-                    Bloque::Marcador { .. } | Bloque::CambioColumnas { .. } => continue,
-                    Bloque::Forma { anclado: true, .. }
-                    | Bloque::Dibujo { anclado: true, .. }
-                    | Bloque::CuadroTexto { anclado: true, .. }
-                    | Bloque::ImagenAnclada { .. } => {
-                        forma_previa = true;
-                        continue;
-                    }
-                    Bloque::Parrafo { corridas, .. } if !corridas.is_empty() => {
-                        objetivo = Some(i);
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-            let aplica = arranque_forzado_previo || (indice_pagina == 0 && forma_previa);
-            if aplica {
-                if let Some(pos) = objetivo {
-                    let (y, tam, antes) = match &bloques_pagina[pos].0 {
-                        Bloque::Parrafo { corridas, espacio_antes_pt, .. } => (
-                            bloques_pagina[pos].1,
-                            corridas.iter().map(|c| c.tamano).fold(0.0f32, f32::max),
-                            *espacio_antes_pt,
-                        ),
-                        _ => (0.0, 0.0, 0.0),
-                    };
-                    let hueco = y - 0.9 * tam - doc.margenes.0;
-                    if hueco > 5.0 && !(indice_pagina == 0 && antes > 5.0) {
-                        if indice_pagina > 0 {
-                            if let Bloque::Parrafo { espacio_antes_pt, .. } =
-                                &mut bloques_pagina[pos].0
-                            {
-                                *espacio_antes_pt = 0.0;
-                            }
-                        }
-                        bloques_pagina.insert(
-                            pos,
-                            (Bloque::Espaciador { alto_pt: hueco.min(220.0) }, y),
-                        );
-                        reporte.huecos_arranque += 1;
-                    }
-                }
-            }
-        }
-        doc.bloques
-            .extend(bloques_pagina.into_iter().map(|(b, _)| b));
-        // Comentarios de texto (v0.11): se anclan al párrafo de la
-        // página cuya base esté más cerca del centro del rectángulo de
-        // la anotación (el icono del comentario se pone junto a su
-        // párrafo, no encima de él).
-        for anot in pagina
-            .anotaciones
-            .iter()
-            .filter(|a| a.tipo == TipoAnotacion::Texto)
-        {
-            if anot.contenido.trim().is_empty() {
-                reporte.anotaciones_sin_equivalente += 1;
-                reporte.avisos.push(format!(
-                    "Página {}: un comentario vacío no se convirtió.",
-                    pagina.numero
-                ));
-                continue;
-            }
-            let y_centro = pagina.alto_efectivo() - (anot.y0 + anot.y1) / 2.0;
-            let mejor = parrafos_pagina.iter().min_by(|(_, ya), (_, yb)| {
-                (y_centro - *ya)
-                    .abs()
-                    .partial_cmp(&(y_centro - *yb).abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            match mejor {
-                Some((pos, y_par)) => {
-                    if (y_centro - *y_par).abs() > 60.0 {
-                        reporte.avisos.push(format!(
-                            "Página {}: el comentario de '{}' quedó a más de 60 pt de su párrafo más cercano; se ancló a él igualmente.",
-                            pagina.numero, anot.autor
-                        ));
-                    }
-                    doc.comentarios.push(Comentario {
-                        autor: anot.autor.clone(),
-                        fecha: anot.fecha.clone(),
-                        texto: anot.contenido.clone(),
-                        bloque: base_bloques + pos,
-                    });
-                    reporte.comentarios += 1;
-                }
-                None => {
-                    reporte.anotaciones_sin_equivalente += 1;
-                    reporte.avisos.push(format!(
-                        "Página {}: un comentario no tiene párrafo donde anclarse; no se convirtió.",
-                        pagina.numero
-                    ));
-                }
-            }
-        }
-
-        // --- Fondos de la sección ---
-        // La primera página de la sección (salvo la portada, que no
-        // cuenta: su sección lleva el encabezado vacío) fija los
-        // fondos de la sección.
-        if !(es_portada && indice_pagina == 0) && fondos_seccion_actual.is_none() {
-            fondos_seccion_actual = Some(fondos_pagina_actual.clone());
-        }
-
-        // --- Cambio de formato de hoja o de fondo ---
-        // Si la página siguiente tiene otro tamaño efectivo (orientación
-        // o formato distinto) o otro conjunto de fondos, la sección que
-        // termina aquí lleva su tamaño en un marcador; la portada no
-        // lleva marcador porque su sección ya se cierra en su propio
-        // párrafo.
-        if let Some(sig) = paginas.get(indice_pagina + 1) {
-            let tam_actual = (pagina.ancho_efectivo(), pagina.alto_efectivo());
-            let tam_sig = (sig.ancho_efectivo(), sig.alto_efectivo());
-            let cambio_tamano = (tam_actual.0 - tam_sig.0).abs() > 1.0
-                || (tam_actual.1 - tam_sig.1).abs() > 1.0;
-            let cambio_fondo = fondos_por_pagina[indice_pagina]
-                != fondos_por_pagina[indice_pagina + 1];
-            // (v0.43) En modo limpio solo el cambio de tamaño rompe la
-            // sección: el de fondo no, porque las secciones de fondo
-            // son formato posicional que el modo limpio quita.
-            let rompe_seccion = cambio_tamano
-                || (cambio_fondo && config.modo == ModoSalida::Fiel);
-            if rompe_seccion && !(es_portada && indice_pagina == 0) {
-                doc.bloques.push(Bloque::CambioSeccion {
-                    ancho_pt: tam_actual.0,
-                    alto_pt: tam_actual.1,
-                    // (v0.33) La sección que se cierra es de paneles
-                    // impuestos si la página que la cierra lo es: sus
-                    // márgenes son mínimos (2 pt), no los del documento.
-                    margenes: if pagina.es_panel_impuesto {
-                        Some((2.0, 2.0, 2.0, 2.0))
-                    } else {
-                        None
-                    },
-                });
-                // (v0.42) El CambioSeccion también es un cierre: su
-                // página va al registro, en orden de bloques.
-                cierres_pagina.push((indice_pagina + 1) as u32);
-                doc.fondos_seccion
-                    .push(fondos_seccion_actual.take().unwrap_or_default());
-                doc.secciones_pagina.push(indice_pagina as u32 + 2);
-            }
-        }
-        // Salto de página al final de cada página del PDF (v0.8): el
-        // fin de página del PDF es un salto real del documento.
-        // (v0.55, REGLA 1) Solo si la página lo pide: una página que
-        // se llena hasta abajo con texto que fluye no fuerza una
-        // página nueva — el texto fluye y Word pagina solo. Antes el
-        // salto era incondicional y desperdiciaba el resto de la
-        // página cada vez que el contenido se derramaba (el Chromium
-        // perdía 7 páginas por esto). La decisión se tomó antes del
-        // extend (`salto_necesario`). No se pone tras la última
-        // página, ni tras la portada (su sección ya salta), ni si la
-        // página ya terminó en cambio de sección (que ya salta).
-        if salto_necesario
-            && indice_pagina + 1 < paginas.len()
-            && !(es_portada && indice_pagina == 0)
-            && !matches!(doc.bloques.last(), Some(Bloque::CambioSeccion { .. }))
-        {
-            doc.bloques.push(Bloque::SaltoPagina);
-            reporte.saltos_pagina += 1;
-        }
-        arranque_forzado_previo = matches!(
-            doc.bloques.last(),
-            Some(Bloque::SaltoPagina) | Some(Bloque::CambioSeccion { .. })
-        );
-    }
-
-    // Última sección del cuerpo (si el documento tiene fondos).
-    if !doc.fondos.is_empty() {
-        doc.fondos_seccion
-            .push(fondos_seccion_actual.take().unwrap_or_default());
-    }
-
-    // (v0.45, WC) Margen superior por sección por el membrete: el
-    // cuerpo de cada sección empieza por debajo del borde inferior
-    // pintado de su fondo de encabezado más el hueco medido (ver
-    // `topes_por_membrete`). Se calcula aquí, con las secciones ya
-    // cerradas, y el escritor lo aplica en cada sectPr.
-    doc.topes_seccion = topes_por_membrete(
+    // (v0.97, R152) Contexto y estado de la reconstrucción: lo que
+    // antes eran parámetros y variables sueltas del bucle de páginas.
+    let ctx = ContextoReconstruccion {
         paginas,
-        &doc.fondos,
-        &doc.fondos_seccion,
-        &doc.secciones_pagina,
-        doc.margenes.0,
-    );
-
-    // (v0.43) Modo limpio: simplificación final sobre el documento
-    // completo, antes de los recuentos. En modo fiel no hace nada.
-    if config.modo == ModoSalida::Limpio {
-        normalizar_modo_limpio(&mut doc, &mut cierres_pagina, &mut reporte);
-    }
-
-    // Recuentos finales sobre el documento completo.
-    reporte.parrafos = doc
-        .bloques
-        .iter()
-        .filter(|b| matches!(b, Bloque::Parrafo { .. }))
-        .count();
-    reporte.titulos = doc
-        .bloques
-        .iter()
-        .filter(|b| matches!(b, Bloque::Parrafo { estilo, .. } if *estilo != Estilo::Normal))
-        .count();
-    // Títulos por rol de estructura (v0.14), por nivel.
-    reporte.titulos_rol_h1 = doc
-        .bloques
-        .iter()
-        .filter(|b| {
-            matches!(b, Bloque::Parrafo { estilo: Estilo::Titulo1, titulo_por_rol: true, .. })
-        })
-        .count();
-    reporte.titulos_rol_h2 = doc
-        .bloques
-        .iter()
-        .filter(|b| {
-            matches!(b, Bloque::Parrafo { estilo: Estilo::Titulo2, titulo_por_rol: true, .. })
-        })
-        .count();
-    reporte.titulos_rol_h3 = doc
-        .bloques
-        .iter()
-        .filter(|b| {
-            matches!(b, Bloque::Parrafo { estilo: Estilo::Titulo3, titulo_por_rol: true, .. })
-        })
-        .count();
-    reporte.listas = doc
-        .bloques
-        .iter()
-        .filter(|b| matches!(b, Bloque::Parrafo { lista: Some(_), .. }))
-        .count();
-    reporte.notas_pie = doc.notas_pie.len();
-    // Superíndices y subíndices (v0.11): se cuentan en párrafos,
-    // celdas y notas al pie.
-    {
-        let mut sup = 0usize;
-        let mut sub = 0usize;
-        let mut contar = |corridas: &[Corrida]| {
-            for c in corridas {
-                match c.vert_align {
-                    VertAlign::Super => sup += 1,
-                    VertAlign::Sub => sub += 1,
-                    VertAlign::Ninguno => {}
-                }
-            }
-        };
-        for b in &doc.bloques {
-            match b {
-                Bloque::Parrafo { corridas, .. } => contar(corridas),
-                Bloque::Tabla {
-                    encabezado, filas, ..
-                } => {
-                    for cel in encabezado.iter().flatten().chain(filas.iter().flatten()) {
-                        for linea in &cel.lineas {
-                            contar(linea);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        for nota in &doc.notas_pie {
-            contar(nota);
-        }
-        reporte.superindices = sup;
-        reporte.subindices = sub;
-    }
-    reporte.hipervinculos = {
-        let mut uris: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut internos: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut recoge = |corridas: &[Corrida]| {
-            for c in corridas {
-                if let Some(u) = &c.enlace {
-                    uris.insert(u.clone());
-                }
-                if let Some(m) = &c.enlace_interno {
-                    internos.insert(m.clone());
-                }
-            }
-        };
-        for b in &doc.bloques {
-            match b {
-                Bloque::Parrafo { corridas, .. } => recoge(corridas),
-                Bloque::Tabla { encabezado, filas, .. } => {
-                    for cel in encabezado.iter().flatten().chain(filas.iter().flatten()) {
-                        for linea in &cel.lineas {
-                            recoge(linea);
-                        }
-                    }
-                }
-                Bloque::Imagen { .. } => {}
-                Bloque::FilaImagenes { .. } => {}
-                Bloque::ImagenAnclada { .. } => {}
-                Bloque::Dibujo { .. } => {}
-                Bloque::Forma { .. } => {}
-                Bloque::CuadroTexto { parrafos, .. } => {
-                    for par in parrafos {
-                        recoge(&par.corridas);
-                    }
-                }
-                Bloque::CambioSeccion { .. } => {}
-                Bloque::CambioColumnas { .. } => {}
-                Bloque::SaltoPagina => {}
-                Bloque::Espaciador { .. } => {}
-                Bloque::Marcador { .. } => {}
-            }
-        }
-        for nota in &doc.notas_pie {
-            recoge(nota);
-        }
-        reporte.enlaces_internos = internos.len();
-        uris.len()
+        destinos_paginas,
+        indice_marcadores,
+        config,
+        repetidos,
+        repetida_igual,
+        fondos_por_pagina,
+        es_portada,
     };
-    reporte.celdas_combinadas = doc
-        .bloques
-        .iter()
-        .flat_map(|b| match b {
-            Bloque::Tabla { encabezado, filas, .. } => encabezado
-                .iter()
-                .flatten()
-                .chain(filas.iter().flatten())
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        })
-        .filter(|c| c.grid_span > 1 || c.v_merge != VMerge::Ninguno)
-        .count();
-    // Interlineado medido en las celdas: mediana de hueco / (1.2 × tamaño).
-    // El sencillo de Word es ~1.2 × tamaño de fuente, así que el múltiplo
-    // queda en 1.0 cuando el PDF usa el sencillo, y mayor cuando el PDF
-    // respira más entre líneas. Se limita a [1.0, 2.0]; sin muestras, 0.0.
-    let mut multiplos: Vec<f32> = muestras_interlineado
-        .iter()
-        .map(|(hueco, tam)| hueco / (1.2 * tam.max(6.0)))
-        .filter(|m| (0.8..=2.5).contains(m))
-        .collect();
-    multiplos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    if let Some(med) = multiplos.get(multiplos.len() / 2) {
-        doc.interlineado_celdas = med.clamp(1.0, 2.0);
+    let mut estado = EstadoReconstruccion {
+        doc,
+        reporte,
+        pie_numeros,
+        folios_medidos,
+        cierres_pagina,
+        muestras_interlineado,
+        muestras_paso,
+        muestras_despues,
+        muestras_despues_lista,
+        primera_info,
+        listas: estado_listas,
+        medios_por_objeto,
+        medios_por_color,
+        siguiente_nota,
+        paginas_con_fondo,
+        fondos_seccion_actual: None,
+        marcadores_emitidos: HashSet::new(),
+        columnas_pagina_previa: None,
+        arranque_forzado_previo: false,
+    };
+    for (indice_pagina, pagina) in ctx.paginas.iter().enumerate() {
+        procesar_pagina_documento(&ctx, &mut estado, indice_pagina, pagina);
     }
-    // Relleno vertical de celda medido por tabla (v0.7): el paso entre
-    // las primeras baselines de dos filas seguidas es la altura de la
-    // fila (renglones × (línea + antes + después) + relleno arriba +
-    // abajo). El relleno es la mediana de ese resto por tabla; nunca se
-    // inventa: si el medido es ~0 la celda no lleva relleno vertical
-    // (el 40/40 dxa fijo de antes hacía cada fila ~5 pt más alta que
-    // en el original). La altura de línea y el antes/después son los
-    // que el escritor va a escribir (misma rama que en `xml_celda`:
-    // múltiplo 1.0 y 1 pt + 1 pt si el medido es cercano al sencillo;
-    // si no, el múltiplo medido sin antes ni después).
-    {
-        let mult = if doc.interlineado_celdas > 0.0 {
-            doc.interlineado_celdas
-        } else {
-            1.0
-        };
-        let (mult_ef, antes_despues) = if mult <= 1.12 {
-            (1.0, 2.0)
-        } else {
-            (mult, 0.0)
-        };
-        for bloque in &mut doc.bloques {
-            if let Bloque::Tabla {
-                medidas_fila,
-                relleno_vertical_pt,
-                ..
-            } = bloque
-            {
-                let mut restos: Vec<f32> = Vec::new();
-                for w in medidas_fila.windows(2) {
-                    let (y0, n0, t0) = w[0];
-                    let (y1, _, _) = w[1];
-                    let paso = y1 - y0;
-                    if paso <= 0.0 || paso > 200.0 {
-                        continue;
-                    }
-                    restos.push(paso - n0 as f32 * (mult_ef * 1.2 * t0 + antes_despues));
-                }
-                restos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let med = restos.get(restos.len() / 2).copied().unwrap_or(0.0);
-                *relleno_vertical_pt = med.clamp(0.0, 12.0);
-            }
-        }
-    }
-    // Después de párrafo antes de una tabla (v0.7): `despues_de` restó
-    // 1.0 pt fijo por el margen superior de celda, pero el relleno
-    // medido de la tabla es otro (0 pt en el reporte de
-    // calificaciones, ~3.6 pt en el simposio). Se corrige con el
-    // relleno medido: después = medido + 1.0 - relleno/2. Solo para
-    // párrafos normales: en los títulos la fórmula ya es correcta
-    // (el título del reporte da 8.0 en los dos PDF y la corrección lo
-    // subiría a 9.0), porque su geometría de línea compensa ese 1.0.
-    {
-        let n = doc.bloques.len();
-        for i in 0..n.saturating_sub(1) {
-            let top_pad = match &doc.bloques[i + 1] {
-                Bloque::Tabla {
-                    relleno_vertical_pt, ..
-                } => Some(*relleno_vertical_pt / 2.0),
-                _ => None,
-            };
-            if let Some(top_pad) = top_pad {
-                if let Bloque::Parrafo {
-                    estilo,
-                    espacio_despues_pt,
-                    ..
-                } = &mut doc.bloques[i]
-                {
-                    if *estilo == Estilo::Normal && *espacio_despues_pt >= 0.0 {
-                        *espacio_despues_pt =
-                            redondear_espaciado(*espacio_despues_pt + 1.0 - top_pad);
-                    }
-                }
-            }
-        }
-    }
-    // Márgenes laterales con tabla desbordada (v0.7): si una tabla
-    // centrada es más ancha que el área de texto (Word la centra en
-    // la página: empieza en (612-ancho)/2) y `medir_margenes` se creyó
-    // su extensión, los márgenes salen demasiado pequeños. Una tabla
-    // de firmas (sin bordes, 1 fila, 2 columnas iguales) abarca todo
-    // el ancho útil: su ancho es el del área de texto. Si el área
-    // inferida es más ancha que ella, se corrigen los laterales a
-    // (página - ancho_firmas) / 2.
-    {
-        let ancho_pagina = paginas
-            .first()
-            .map(|p| p.ancho_efectivo())
-            .unwrap_or(612.0);
-        let mut ancho_firmas: f32 = 0.0;
-        for bloque in &doc.bloques {
-            if let Bloque::Tabla {
-                anchos_pt,
-                filas,
-                con_bordes,
-                ..
-            } = bloque
-            {
-                if !*con_bordes
-                    && filas.len() == 1
-                    && anchos_pt.len() == 2
-                    && (anchos_pt[0] - anchos_pt[1]).abs() <= 2.0
-                {
-                    ancho_firmas = ancho_firmas.max(anchos_pt[0] + anchos_pt[1]);
-                }
-            }
-        }
-        let ancho_texto = ancho_pagina - doc.margenes.3 - doc.margenes.1;
-        if ancho_firmas > 0.7 * ancho_pagina && ancho_texto > ancho_firmas + 10.0 {
-            let m = ((ancho_pagina - ancho_firmas) / 2.0 * 2.0).round() / 2.0;
-            doc.margenes.1 = m;
-            doc.margenes.3 = m;
-        }
-    }
-    // Interlineado y espaciado del cuerpo, medidos del PDF (v0.4): el
-    // paso entre baselines de un mismo párrafo y el hueco entre
-    // párrafos. Sin ellos el .docx salía más compacto que el original
-    // (el sintético horizontal pasaba de 3 páginas a 2) porque el
-    // estilo Normal escribía siempre 6 pt después y el sencillo.
-    fn mediana(mut v: Vec<f32>) -> Option<f32> {
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        v.get(v.len() / 2).copied()
-    }
-    let razones_paso: Vec<f32> = muestras_paso
-        .iter()
-        .map(|(paso, tam)| paso / tam.max(6.0))
-        .filter(|r| (1.0..=2.0).contains(r))
-        .collect();
-    if let Some(r) = mediana(razones_paso) {
-        doc.paso_cuerpo = r.clamp(1.0, 2.0);
-    }
-    if let Some(t) = mediana(muestras_paso.iter().map(|(_, tam)| *tam).collect()) {
-        doc.tamano_cuerpo_pt = t;
-    }
-    doc.despues_cuerpo_pt = -1.0;
-    doc.despues_lista_pt = -1.0;
-    if doc.paso_cuerpo > 0.0 {
-        let despues: Vec<f32> = muestras_despues
-            .iter()
-            .map(|(hueco, tam)| hueco - doc.paso_cuerpo * tam.max(6.0))
-            .filter(|d| (0.0..=30.0).contains(d))
-            .collect();
-        if let Some(d) = mediana(despues) {
-            doc.despues_cuerpo_pt = redondear_espaciado(d);
-        }
-        let despues_lista: Vec<f32> = muestras_despues_lista
-            .iter()
-            .map(|(hueco, tam)| hueco - doc.paso_cuerpo * tam.max(6.0))
-            .filter(|d| (0.0..=30.0).contains(d))
-            .collect();
-        if let Some(d) = mediana(despues_lista) {
-            doc.despues_lista_pt = redondear_espaciado(d);
-        }
-    }
-    // Espacio antes del título que abre el documento (sin portada): se
-    // mide de su primera base en el PDF (margen superior que escribe el
-    // .docx, 72 pt, + antes + ascendente ~ el tamaño). En LibreOffice el
-    // "antes" se aplica al inicio del documento pero se ignora tras un
-    // salto de página o de sección, así que solo se escribe aquí.
-    if std::env::var_os("NWISH_DEBUG_PRIMERA").is_some() {
-        eprintln!(
-            "[primera] portada={} info={:?} margen_top={:.1} bloques={:?}",
-            es_portada,
-            primera_info,
-            doc.margenes.0,
-            doc.bloques
-                .iter()
-                .take(6)
-                .map(|b| std::mem::discriminant(b))
-                .collect::<Vec<_>>()
-        );
-    }
-    if !es_portada {
-        // El primer párrafo con texto puede no ser el primer bloque
-        // (marcadores de destino delante: demo trae cinco). Se
-        // busca entre los primeros bloques, sin cruzar un salto de
-        // página ni un espaciador ya medido que coloque el texto.
-        let mut objetivo: Option<usize> = None;
-        for (i, b) in doc.bloques.iter().take(12).enumerate() {
-            match b {
-                Bloque::Marcador { .. } => continue,
-                Bloque::Parrafo { corridas, .. } if !corridas.is_empty() => {
-                    objetivo = Some(i);
-                    break;
-                }
-                _ => break,
-            }
-        }
-        if let Some(Bloque::Parrafo {
-            espacio_antes_pt, ..
-        }) = objetivo.and_then(|i| doc.bloques.get_mut(i))
-        {
-            if let Some((y, tam)) = primera_info {
-                // (v0.77, R80) Contra el margen superior MEDIDO,
-                // no contra 72 pt fijos: con margen de 51 pt el
-                // título inicial del demo quedaba 12 pt arriba y
-                // todo el flujo de la página con él (en sitio
-                // 13/685; con el antes medido, 232/685). La base
-                // cae a ~0,9×tamaño bajo la parte superior del
-                // párrafo. Tope amplio: una portada de título
-                // puede bajar 60+ pt del margen (pesado).
-                let antes = (y - 0.9 * tam - doc.margenes.0).clamp(0.0, 160.0);
-                if antes > *espacio_antes_pt {
-                    *espacio_antes_pt = antes;
-                }
-            }
-        }
-    }
-    // Párrafo vacío final tras una tabla: Word siempre deja un párrafo
-    // después de una tabla al final del documento (el cuerpo no puede
-    // terminar en tabla). Si el último bloque es una tabla, se añade el
-    // párrafo vacío que el original trae y que el PDF no muestra (no hay
-    // texto tras la tabla, así que no se puede medir: se sintetiza).
-    if matches!(doc.bloques.last(), Some(Bloque::Tabla { .. })) {
-        doc.bloques.push(Bloque::Parrafo {
-            corridas: Vec::new(),
-            estilo: Estilo::Normal,
-            lista: None,
-            espacio_despues_pt: -1.0,
-            espacio_antes_pt: 0.0,
-            centrado: false,
-            justificado: false,
-            colgante_pt: 0.0,
-            sangria_derecha_pt: None,
-                alineacion_derecha: false,
-            sombreado: None,
-            capitular: None,
-            sangria_izquierda_pt: None,
-            keep_next: false,
-            titulo_por_rol: false,
-            fin: (0.0, 0.0),
-            paso_linea_pt: 0.0,
-            borde_inferior: None,
-            linea_exacta_panel: false,
-        });
-    }
-    // Aviso de degradados: Word no admite degradados como fondo; el
-    // motor los aproximó con su color dominante.
-    if reporte.degradados > 0 {
-        reporte.avisos.push(format!(
-            "{} degradado(s) aproximado(s) con su color dominante como sombreado (Word no admite degradados como fondo).",
-            reporte.degradados
-        ));
-    }
-    // (v0.43, punto 6b) Las tarjetas de degradado (caja de color
-    // detrás de un texto en una diapositiva) salieron como forma
-    // anclada detrás, no como sombreado: se avisa aparte para que
-    // el recuento de degradados no se lea como sombreado.
-    if reporte.tarjetas_degradado > 0 {
-        reporte.avisos.push(format!(
-            "{} tarjeta(s) de degradado emitida(s) como forma detrás del texto (caja de color medida, no sombreado de párrafo).",
-            reporte.tarjetas_degradado
-        ));
-    }
-    // (v0.46, WF) Tarjetas de rectángulo sólido: como las de
-    // degradado, pero para `Relleno`s.
-    if reporte.tarjetas_relleno > 0 {
-        reporte.avisos.push(format!(
-            "{} tarjeta(s) de rectángulo sólido emitida(s) como forma detrás del texto (caja de color medida, no sombreado de párrafo).",
-            reporte.tarjetas_relleno
-        ));
-    }
-    // (v0.47, WC) Panel impuesto: sangrías izquierdas medidas
-    // (ver `ajustar_pagina_panel`).
-    if reporte.sangrias_panel > 0 {
-        reporte.avisos.push(format!(
-            "Panel impuesto: {} párrafo(s) con sangría izquierda medida (borde izquierdo del PDF).",
-            reporte.sangrias_panel
-        ));
-    }
-    // Número de página del pie como campo PAGE (v0.11, ítem 7): el pie
-    // repetido del PDF se resuelve por mayoría (el valor que más
-    // páginas traen) y se escribe como campo, no como texto fijo.
-    if !pie_numeros.is_empty() {
-        let mut conteo: Vec<((String, String, String), usize)> = Vec::new();
-        for (_, pn) in &pie_numeros {
-            if let Some(e) = conteo.iter_mut().find(|(v, _)| v == pn) {
-                e.1 += 1;
-            } else {
-                conteo.push((pn.clone(), 1));
-            }
-        }
-        if let Some((ganador, _)) = conteo.into_iter().max_by_key(|(_, n)| *n) {
-            doc.pie_numero = Some(ganador);
-            reporte.pie_numero = true;
-        }
-        // (v0.31) ¿Alterna el folio de lado por paridad? Mayoría por
-        // paridad de página del PDF: si las impares van de un lado y
-        // las pares de otro (cada mayoría ≥70% de su paridad y con
-        // ≥3 páginas), se escriben dos pies (impar y par) en vez de
-        // uno solo. El pie por defecto pasa a ser el de las impares.
-        let mayoria_paridad =
-            |impar: bool| -> Option<((String, String, String), usize, usize)> {
-                let mut conteo: Vec<((String, String, String), usize)> = Vec::new();
-                let mut total = 0usize;
-                for (pag, pn) in &pie_numeros {
-                    if (*pag % 2 == 1) == impar {
-                        total += 1;
-                        if let Some(e) = conteo.iter_mut().find(|(v, _)| v == pn) {
-                            e.1 += 1;
-                        } else {
-                            conteo.push((pn.clone(), 1));
-                        }
-                    }
-                }
-                conteo
-                    .into_iter()
-                    .max_by_key(|(_, n)| *n)
-                    .map(|(v, n)| (v, n, total))
-            };
-        if let (Some((imp, n_imp, tot_imp)), Some((par, n_par, tot_par))) =
-            (mayoria_paridad(true), mayoria_paridad(false))
-        {
-            if tot_imp >= 3
-                && tot_par >= 3
-                && n_imp * 10 >= tot_imp * 7
-                && n_par * 10 >= tot_par * 7
-                && imp.2 != par.2
-            {
-                doc.pie_numero = Some(imp.clone());
-                doc.pie_numero_par = Some((imp, par));
-            }
-        }
-    }
-    // (v0.56, P0) Encabezado/pie repetidos del pre-pase: van al
-    // documento para que el escritor los ponga una sola vez en la
-    // parte header/footer, con el número como campo PAGE/NUMPAGES.
-    // Si el pie repetido trae el número, manda sobre `pie_numero`
-    // (el folio suelto ya no alimenta nada: sus fragmentos se
-    // suprimieron del cuerpo). `total_paginas` es la caché del campo
-    // NUMPAGES. `primera_sin_repetido` pide titlePg en la primera
-    // sección cuando algún bloque falta en la página 1.
-    doc.total_paginas = paginas.len() as u32;
-    doc.encabezado_repetido = repetidos.encabezado;
-    doc.pie_repetido = repetidos.pie;
-    doc.primera_sin_repetido = doc
-        .encabezado_repetido
-        .iter()
-        .chain(doc.pie_repetido.iter())
-        .any(|s| !s.en_primera);
-    if !doc.pie_repetido.is_empty() {
-        reporte.encabezado_repetido = doc.encabezado_repetido.len();
-        reporte.pie_repetido = doc.pie_repetido.len();
-        let detalle = doc
-            .pie_repetido
-            .iter()
-            .map(|s| format!("{} de {} páginas", s.paginas, doc.total_paginas))
-            .collect::<Vec<_>>()
-            .join("; ");
-        reporte.avisos.push(format!(
-            "Pie repetido en encabezado/pie único con campo PAGE ({}).",
-            detalle
-        ));
-    }
-    if !doc.encabezado_repetido.is_empty() {
-        reporte.encabezado_repetido = doc.encabezado_repetido.len();
-        let detalle = doc
-            .encabezado_repetido
-            .iter()
-            .map(|s| format!("{} de {} páginas", s.paginas, doc.total_paginas))
-            .collect::<Vec<_>>()
-            .join("; ");
-        reporte.avisos.push(format!(
-            "Encabezado repetido en parte header única ({}).",
-            detalle
-        ));
-    }
-    // Folios impresos medidos (v0.42): un folio por página (el primero
-    // si una página trajera dos), ordenados por página; el desfase
-    // modal alimenta el pgNumType de cada sección del .docx.
-    {
-        let mut unicos: Vec<(u32, u32)> = Vec::new();
-        for (pag, folio) in folios_medidos {
-            if !unicos.iter().any(|(p, _)| *p == pag) {
-                unicos.push((pag, folio));
-            }
-        }
-        unicos.sort_by_key(|(p, _)| *p);
-        doc.desfase_folio = desfase_modal_folios(&unicos);
-        doc.folios_medidos = unicos;
-        doc.cierres_pagina = cierres_pagina;
-    }
-    (doc, reporte)
+
+    // (v0.97, R152) Cierre y medidas globales.
+    cerrar_reconstruccion(ctx, estado)
 }
 
 /// Simplificación del modo limpio (v0.43): sobre el documento ya
@@ -8747,6 +9487,388 @@ fn normalizar_modo_limpio(
     doc.fondos = Vec::new();
     doc.fondos_seccion = Vec::new();
     doc.topes_seccion = Vec::new();
+    // (v0.88, R136) Quien quita un fondo re-comprueba el contraste
+    // al final: las bandas eliminadas, los cuadros desenvueltos, el
+    // sombreado de párrafo que el escritor omite en limpio y el
+    // membrete llevado a imagen en línea dejan su texto claro sobre
+    // la página blanca. Sin este post-pase quedaba blanco invisible
+    // (el oscurecimiento de la reconstrucción corrió cuando el
+    // fondo aún existía y por eso lo conservó). En fiel no hace
+    // falta: banda, cuadro, sombreado y membrete sobreviven, y el
+    // texto claro se sigue leyendo sobre ellos.
+    reporte.texto_claro_oscurecido += recomprobar_contraste_tras_quitar_fondos(doc);
+}
+
+/// Post-pase de contraste del modo limpio (v0.88, R136): recorre el
+/// documento ya normalizado y oscurece el texto claro cuyo fondo
+/// resultante no lo sostiene. El fondo resultante es:
+/// - párrafo: la página blanca (su sombreado lo omite el escritor
+///   en limpio, y la banda o tarjeta que lo cubría ya se eliminó;
+///   los párrafos que salieron de un cuadro desenvuelto llegan aquí
+///   como párrafos sin relleno ni foto);
+/// - celda de tabla: su sombreado de celda, que sí sobrevive en
+///   limpio (cabecera blanca sobre azul oscuro se conserva); sin
+///   sombreado, la página blanca — incluida la celda de pie, cuya
+///   forma de fondo era una banda eliminada;
+/// - texto dentro de una forma: el relleno de la forma, que
+///   sobrevive en línea; sin relleno, la página blanca;
+/// - encabezado/pie repetido y notas al pie: la página blanca (el
+///   membrete ya no va detrás del encabezado).
+/// Devuelve cuántos párrafos, celdas, textos de forma, segmentos
+/// repetidos o notas se oscurecieron.
+fn recomprobar_contraste_tras_quitar_fondos(doc: &mut DocumentoSalida) -> usize {
+    let mut total = 0usize;
+    for b in doc.bloques.iter_mut() {
+        match b {
+            Bloque::Parrafo { corridas, .. } => {
+                if oscurecer_corridas_sobre_fondo_resultante(corridas, None) {
+                    total += 1;
+                }
+            }
+            Bloque::Tabla {
+                encabezado,
+                filas,
+                titulo,
+                ..
+            } => {
+                let mut celdas: Vec<&mut Celda> = Vec::new();
+                if let Some(enc) = encabezado.as_mut() {
+                    celdas.extend(enc.iter_mut());
+                }
+                if let Some(tit) = titulo.as_mut() {
+                    celdas.extend(tit.iter_mut());
+                }
+                for fila in filas.iter_mut() {
+                    celdas.extend(fila.iter_mut());
+                }
+                for celda in celdas {
+                    let fondo = celda.sombreado.as_deref().and_then(rgb_de_hex);
+                    let mut oscurecida = false;
+                    for linea in celda.lineas.iter_mut() {
+                        if oscurecer_corridas_sobre_fondo_resultante(linea, fondo) {
+                            oscurecida = true;
+                        }
+                    }
+                    if oscurecida {
+                        total += 1;
+                    }
+                }
+            }
+            Bloque::Forma {
+                color_relleno,
+                texto_dentro,
+                ..
+            } => {
+                for p in texto_dentro.iter_mut() {
+                    if oscurecer_corridas_sobre_fondo_resultante(
+                        &mut p.corridas,
+                        *color_relleno,
+                    ) {
+                        total += 1;
+                    }
+                }
+            }
+            // Un cuadro que sobreviviera a la normalización (hoy se
+            // desenvuelven todos) conserva su relleno: se comprueba
+            // contra él, y sin relleno contra la página blanca.
+            Bloque::CuadroTexto {
+                parrafos, relleno, ..
+            } => {
+                for p in parrafos.iter_mut() {
+                    if oscurecer_corridas_sobre_fondo_resultante(&mut p.corridas, *relleno) {
+                        total += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for segmento in doc
+        .encabezado_repetido
+        .iter_mut()
+        .chain(doc.pie_repetido.iter_mut())
+    {
+        let mut oscurecido = false;
+        for parte in segmento.partes.iter_mut() {
+            if let ParteRepetida::Texto(corrida) = parte {
+                let mut una = std::slice::from_mut(corrida);
+                if oscurecer_corridas_sobre_fondo_resultante(&mut una, None) {
+                    oscurecido = true;
+                }
+            }
+        }
+        if oscurecido {
+            total += 1;
+        }
+    }
+    for nota in doc.notas_pie.iter_mut() {
+        if oscurecer_corridas_sobre_fondo_resultante(nota, None) {
+            total += 1;
+        }
+    }
+    total
+}
+#[cfg(test)]
+mod pruebas_r136_contraste_tras_quitar_fondos {
+    use super::*;
+    use crate::documento_logico::SegmentoRepetido;
+
+    fn corrida(texto: &str, color: Option<(u8, u8, u8)>) -> Corrida {
+        Corrida {
+            texto: texto.to_string(),
+            negrita: false,
+            cursiva: false,
+            subrayado: false,
+            tachado: false,
+            vert_align: VertAlign::Ninguno,
+            resaltado: None,
+            tamano: 12.0,
+            fuente: String::new(),
+            color,
+            enlace: None,
+            enlace_interno: None,
+            nota_pie: None,
+            campo_formulario: None,
+            lang: None,
+            espaciado_letra_pt: 0.0,
+        }
+    }
+
+    fn parrafo(corridas: Vec<Corrida>, sombreado: Option<&str>) -> Bloque {
+        Bloque::Parrafo {
+            corridas,
+            estilo: Estilo::Normal,
+            lista: None,
+            espacio_antes_pt: 0.0,
+            espacio_despues_pt: -1.0,
+            centrado: false,
+            justificado: false,
+            colgante_pt: 0.0,
+            sangria_derecha_pt: None,
+            alineacion_derecha: false,
+            sombreado: sombreado.map(|s| s.to_string()),
+            capitular: None,
+            sangria_izquierda_pt: None,
+            keep_next: false,
+            titulo_por_rol: false,
+            fin: (0.0, 0.0),
+            paso_linea_pt: 0.0,
+            borde_inferior: None,
+            linea_exacta_panel: false,
+        }
+    }
+
+    fn banda() -> Bloque {
+        Bloque::Forma {
+            forma: crate::pdf_entrada::FormaNativa::Rectangulo,
+            x_pt: 0.0,
+            y_pt: 0.0,
+            ancho_pt: 612.0,
+            alto_pt: 60.0,
+            grosor_pt: 0.0,
+            color_trazo: (0, 0, 0),
+            color_relleno: Some((26, 71, 161)),
+            con_trazo: false,
+            anclado: true,
+            detras: true,
+            ancla_parrafo: false,
+            rect_original: None,
+            polilineas: vec![],
+            espacio_antes_pt: 0.0,
+            texto_dentro: Vec::new(),
+            de_racimo: false,
+            punteado: None,
+        }
+    }
+
+    fn color_parrafo(b: &Bloque) -> Option<(u8, u8, u8)> {
+        match b {
+            Bloque::Parrafo { corridas, .. } => corridas[0].color,
+            otro => panic!("se esperaba párrafo, hay {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn blanco_sobre_banda_eliminada_se_oscurece_en_limpio() {
+        // (v0.88, R136) El caso de la auditoría: banda azul que el
+        // limpio elimina y título blanco que quedaba invisible.
+        let mut doc = DocumentoSalida::default();
+        doc.bloques = vec![
+            banda(),
+            parrafo(
+                vec![corrida("Título blanco", Some((255, 255, 255)))],
+                None,
+            ),
+            parrafo(
+                vec![corrida("Gris claro", Some((217, 217, 217)))],
+                None,
+            ),
+            parrafo(vec![corrida("Cuerpo negro", None)], None),
+        ];
+        let mut cierres = Vec::new();
+        let mut reporte = ReporteReconstruccion::default();
+        normalizar_modo_limpio(&mut doc, &mut cierres, &mut reporte);
+        assert_eq!(reporte.bandas_eliminadas, 1);
+        assert_eq!(color_parrafo(&doc.bloques[0]), None, "el blanco se oscurece");
+        assert_eq!(color_parrafo(&doc.bloques[1]), None, "el gris claro también");
+        assert_eq!(color_parrafo(&doc.bloques[2]), None);
+        assert_eq!(reporte.texto_claro_oscurecido, 2);
+    }
+
+    #[test]
+    fn cuadro_desenvuelto_y_sombreado_de_parrafo_se_recomprueban() {
+        // Cuadro oscuro desenvuelto y párrafo con sombreado que el
+        // escritor omite en limpio: su texto claro queda sobre blanco.
+        let mut doc = DocumentoSalida::default();
+        doc.bloques = vec![
+            Bloque::CuadroTexto {
+                x_pt: 72.0,
+                y_pt: 100.0,
+                ancho_pt: 260.0,
+                alto_pt: 44.0,
+                parrafos: vec![ParrafoTexto {
+                    corridas: vec![corrida("Blanco en cuadro", Some((255, 255, 255)))],
+                    estilo: Estilo::Normal,
+                    lista: None,
+                    centrado: false,
+                }],
+                borde: None,
+                relleno: Some((38, 38, 38)),
+                sobre_foto: false,
+                rotacion_grados: 0.0,
+                ancla_parrafo: false,
+                anclado: true,
+                espacio_antes_pt: 0.0,
+                radio_pt: 0.0,
+            },
+            parrafo(
+                vec![corrida("Dorado con sombreado", Some((219, 202, 134)))],
+                Some("1A47A1"),
+            ),
+        ];
+        let mut cierres = Vec::new();
+        let mut reporte = ReporteReconstruccion::default();
+        normalizar_modo_limpio(&mut doc, &mut cierres, &mut reporte);
+        assert_eq!(color_parrafo(&doc.bloques[0]), None, "el cuadro desenvuelto");
+        assert_eq!(color_parrafo(&doc.bloques[1]), None, "el sombreado omitido");
+        assert_eq!(reporte.texto_claro_oscurecido, 2);
+    }
+
+    #[test]
+    fn celda_con_sombreado_oscuro_conserva_el_blanco_y_sin_el_se_oscurece() {
+        // El sombreado de celda sobrevive en limpio: la cabecera
+        // blanca sobre azul oscuro se conserva; la celda de pie sin
+        // sombreado (su fondo era la banda eliminada) se oscurece.
+        let mut cabecera = Celda::vacia();
+        cabecera.lineas = vec![vec![corrida("Cabecera", Some((255, 255, 255)))]];
+        cabecera.sombreado = Some("17365D".to_string());
+        let mut pie = Celda::vacia();
+        pie.lineas = vec![vec![corrida("Figura 1. Pie", Some((255, 255, 255)))]];
+        pie.es_pie = true;
+        let mut doc = DocumentoSalida::default();
+        doc.bloques = vec![Bloque::Tabla {
+            anchos_pt: vec![200.0, 200.0],
+            encabezado: None,
+            filas: vec![vec![cabecera, pie]],
+            con_bordes: true,
+            bordes_medidos: None,
+            titulo: None,
+            medidas_fila: vec![],
+            relleno_vertical_pt: 0.0,
+            x_pt: None,
+            sangria_pt: 0.0,
+        }];
+        let mut cierres = Vec::new();
+        let mut reporte = ReporteReconstruccion::default();
+        normalizar_modo_limpio(&mut doc, &mut cierres, &mut reporte);
+        match &doc.bloques[0] {
+            Bloque::Tabla { filas, .. } => {
+                assert_eq!(
+                    filas[0][0].lineas[0][0].color,
+                    Some((255, 255, 255)),
+                    "la cabecera sobre su sombreado se conserva"
+                );
+                assert_eq!(filas[0][1].lineas[0][0].color, None, "el pie se oscurece");
+            }
+            otro => panic!("se esperaba tabla, hay {:?}", otro),
+        }
+        assert_eq!(reporte.texto_claro_oscurecido, 1);
+    }
+
+    #[test]
+    fn forma_con_relleno_conserva_y_sin_relleno_oscurece() {
+        // Texto dentro de forma: el relleno sobrevive en línea en
+        // limpio; sin relleno, el blanco queda sobre la página.
+        let forma = |relleno: Option<(u8, u8, u8)>| Bloque::Forma {
+            forma: crate::pdf_entrada::FormaNativa::Rectangulo,
+            x_pt: 72.0,
+            y_pt: 100.0,
+            ancho_pt: 200.0,
+            alto_pt: 40.0,
+            grosor_pt: 0.0,
+            color_trazo: (0, 0, 0),
+            color_relleno: relleno,
+            con_trazo: false,
+            anclado: false,
+            detras: false,
+            ancla_parrafo: false,
+            rect_original: None,
+            polilineas: vec![],
+            espacio_antes_pt: 0.0,
+            texto_dentro: vec![ParrafoTexto {
+                corridas: vec![corrida("Dentro", Some((255, 255, 255)))],
+                estilo: Estilo::Normal,
+                lista: None,
+                centrado: false,
+            }],
+            de_racimo: false,
+            punteado: None,
+        };
+        let mut doc = DocumentoSalida::default();
+        doc.bloques = vec![forma(Some((26, 71, 161))), forma(None)];
+        let mut cierres = Vec::new();
+        let mut reporte = ReporteReconstruccion::default();
+        normalizar_modo_limpio(&mut doc, &mut cierres, &mut reporte);
+        let color_forma = |b: &Bloque| match b {
+            Bloque::Forma { texto_dentro, .. } => texto_dentro[0].corridas[0].color,
+            otro => panic!("se esperaba forma, hay {:?}", otro),
+        };
+        assert_eq!(color_forma(&doc.bloques[0]), Some((255, 255, 255)));
+        assert_eq!(color_forma(&doc.bloques[1]), None);
+        assert_eq!(reporte.texto_claro_oscurecido, 1);
+    }
+
+    #[test]
+    fn encabezado_repetido_y_amarillo_vivo() {
+        // Encabezado blanco cuyo membrete ya no va detrás: se
+        // oscurece. El amarillo vivo se conserva por la guarda de
+        // saturación de siempre (distingue elementos; no es blanco).
+        let mut doc = DocumentoSalida::default();
+        doc.bloques = vec![parrafo(
+            vec![corrida("Amarillo vivo", Some((245, 233, 21)))],
+            None,
+        )];
+        doc.encabezado_repetido = vec![SegmentoRepetido {
+            partes: vec![ParteRepetida::Texto(corrida(
+                "Encabezado blanco",
+                Some((255, 255, 255)),
+            ))],
+            alineacion: "left".to_string(),
+            alineacion_par: None,
+            en_primera: true,
+            paginas: 3,
+            y_mediana: 40.0,
+        }];
+        let mut cierres = Vec::new();
+        let mut reporte = ReporteReconstruccion::default();
+        normalizar_modo_limpio(&mut doc, &mut cierres, &mut reporte);
+        assert_eq!(color_parrafo(&doc.bloques[0]), Some((245, 233, 21)));
+        match &doc.encabezado_repetido[0].partes[0] {
+            ParteRepetida::Texto(c) => assert_eq!(c.color, None),
+            otro => panic!("se esperaba texto, hay {:?}", otro),
+        }
+        assert_eq!(reporte.texto_claro_oscurecido, 1);
+    }
 }
 /// (folio − página) entre los folios medidos de las primeras 20
 /// páginas con folio; 0 si no hay folios medidos. En un libro los
@@ -8809,6 +9931,8 @@ mod pruebas_pagina_capitulo {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -8858,6 +9982,7 @@ mod pruebas_pagina_capitulo {
             imagenes_fallidas: vec![],
             texto_rotado: false,
             contenido_truncado: false,
+            cota_memoria: false,
             uso_fuente_defecto: false,
             glifos_sin_decodificar: 0,
             reglas_horizontales: vec![],
@@ -8871,6 +9996,7 @@ mod pruebas_pagina_capitulo {
             anotaciones: vec![],
             fuentes_mapeadas: vec![],
             contenido_oculto: 0,
+            artefactos: Default::default(),
             destinos_enlace: vec![],
             dibujos_agrupados: 0,
             racimos_dibujos: 0,
@@ -8948,6 +10074,7 @@ mod pruebas_pagina_capitulo {
             imagenes_fallidas: vec![],
             texto_rotado: false,
             contenido_truncado: false,
+            cota_memoria: false,
             uso_fuente_defecto: false,
             glifos_sin_decodificar: 0,
             reglas_horizontales: vec![],
@@ -8961,6 +10088,7 @@ mod pruebas_pagina_capitulo {
             anotaciones: vec![],
             fuentes_mapeadas: vec![],
             contenido_oculto: 0,
+            artefactos: Default::default(),
             destinos_enlace: vec![],
             dibujos_agrupados: 0,
             racimos_dibujos: 0,
@@ -9053,6 +10181,7 @@ mod pruebas_pagina_capitulo {
             imagenes_fallidas: vec![],
             texto_rotado: false,
             contenido_truncado: false,
+            cota_memoria: false,
             uso_fuente_defecto: false,
             glifos_sin_decodificar: 0,
             reglas_horizontales: vec![],
@@ -9066,6 +10195,7 @@ mod pruebas_pagina_capitulo {
             anotaciones: vec![],
             fuentes_mapeadas: vec![],
             contenido_oculto: 0,
+            artefactos: Default::default(),
             destinos_enlace: vec![],
             dibujos_agrupados: 0,
             racimos_dibujos: 0,
@@ -9766,18 +10896,18 @@ mod pruebas_pagina_capitulo {
                 y: 130.0,
                 x0: 20.0,
                 x1: 320.0,
-            },
+             color: None, grosor_pt: 0.0 },
             crate::pdf_entrada::ReglaHorizontal {
                 y: 160.0,
                 x0: 20.0,
                 x1: 320.0,
-            },
+             color: None, grosor_pt: 0.0 },
         ];
         pagina.reglas_verticales = vec![crate::pdf_entrada::ReglaVertical {
             x: 170.0,
             y0: 100.0,
             y1: 200.0,
-        }];
+         color: None, grosor_pt: 0.0 }];
         pagina.dibujos = vec![dibujo_rect_pintado(20.0, 100.0, 300.0, 100.0, true, None)];
         let mut cuerpo = vec![
             fragmento_texto("Celda uno", 30.0, 120.0, 9.0, 60.0, false),
@@ -9910,6 +11040,7 @@ mod pruebas_pagina_capitulo {
             encabezado: None,
             filas: vec![],
             con_bordes: false,
+            bordes_medidos: None,
             titulo: None,
             medidas_fila: medidas,
             relleno_vertical_pt: relleno,
@@ -10018,6 +11149,7 @@ mod pruebas_pagina_capitulo {
             ancla_parrafo,
             anclado: true,
             espacio_antes_pt: 0.0,
+            radio_pt: 0.0,
         }
     }
 
@@ -10309,6 +11441,7 @@ mod pruebas_marco_imagen {
                 encabezado: None,
                 filas: vec![vec![celda]],
                 con_bordes: false,
+                bordes_medidos: None,
                 titulo: None,
                 medidas_fila: vec![],
                 relleno_vertical_pt: 0.0,
@@ -10617,6 +11750,8 @@ mod pruebas_marco_imagen {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -11063,6 +12198,27 @@ mod pruebas_marco_imagen {
     }
 
     #[test]
+    fn r147_hueco_grande_entre_piezas_altas_se_paga_entero() {
+        // Dos piezas altas (40 pt) con 40 pt de hueco: el tope
+        // de 6 pt de R118 las desplazaba hacia arriba y el
+        // hueco se compensaba después. Se paga hueco − exceso.
+        let mut bloques = vec![
+            (imagen_alto(40.0), 100.0),
+            (imagen_alto(40.0), 180.0),
+        ];
+        espaciado_alrededor_imagenes(&mut bloques, false);
+        match &bloques[1].0 {
+            Bloque::Imagen {
+                espacio_antes_pt, ..
+            } => assert!(
+                (*espacio_antes_pt - 39.0).abs() < 0.01,
+                "antes = 40 − 1 de exceso: {espacio_antes_pt}"
+            ),
+            otro => panic!("se esperaba Imagen, hay {:?}", otro),
+        }
+    }
+
+    #[test]
     fn antes_imagen_tras_imagen_pegada_queda_en_cero() {
         let mut bloques = vec![
             (imagen_alto(50.0), 100.0),
@@ -11289,6 +12445,7 @@ mod pruebas_tarjeta_degradado {
             imagenes_fallidas: vec![],
             texto_rotado: false,
             contenido_truncado: false,
+            cota_memoria: false,
             uso_fuente_defecto: false,
             glifos_sin_decodificar: 0,
             reglas_horizontales: vec![],
@@ -11302,6 +12459,7 @@ mod pruebas_tarjeta_degradado {
             anotaciones: vec![],
             fuentes_mapeadas: vec![],
             contenido_oculto: 0,
+            artefactos: Default::default(),
             destinos_enlace: vec![],
             dibujos_agrupados: 0,
             racimos_dibujos: 0,
@@ -11341,6 +12499,8 @@ mod pruebas_tarjeta_degradado {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -12350,6 +13510,8 @@ mod pruebas_borde_titulo {
             y: 117.25,
             x0: 80.37,
             x1: 480.37,
+            color: None,
+            grosor_pt: 0.0,
         }
     }
 
@@ -12368,7 +13530,7 @@ mod pruebas_borde_titulo {
             y: 117.25,
             x0: 80.37,
             x1: 200.0,
-        };
+         color: None, grosor_pt: 0.0 };
         assert!(!es_borde(&corta, &[]));
     }
 
@@ -12379,7 +13541,7 @@ mod pruebas_borde_titulo {
             x: 200.0,
             y0: 100.0,
             y1: 130.0,
-        };
+         color: None, grosor_pt: 0.0 };
         assert!(!es_borde(&regla_planetas(), &[vertical]));
     }
 
@@ -12390,7 +13552,7 @@ mod pruebas_borde_titulo {
             y: 133.1,
             x0: 80.37,
             x1: 480.37,
-        };
+         color: None, grosor_pt: 0.0 };
         assert!(!es_borde(&lejos, &[]));
     }
 
@@ -12400,7 +13562,7 @@ mod pruebas_borde_titulo {
             y: 100.0,
             x0: 80.37,
             x1: 480.37,
-        };
+         color: None, grosor_pt: 0.0 };
         assert!(!es_borde(&encima, &[]));
     }
 
@@ -12411,7 +13573,7 @@ mod pruebas_borde_titulo {
             y: 117.25,
             x0: 200.0,
             x1: 480.37,
-        };
+         color: None, grosor_pt: 0.0 };
         assert!(!es_borde(&desplazada, &[]));
     }
 
@@ -12496,6 +13658,8 @@ mod pruebas_borde_titulo {
                 lang: None,
                 campo_formulario: None,
                 de_ocr: false,
+                artefacto: None,
+                glifos_x: Vec::new(),
             }],
             x: 80.1,
             y,
@@ -12523,7 +13687,7 @@ mod pruebas_borde_titulo {
                 y: 303.35,
                 x0: 80.37,
                 x1: 480.37,
-            },
+             color: None, grosor_pt: 0.0 },
         ];
         let mut bloques: Vec<(Bloque, f32)> = vec![
             (titulo("Mercurio", (103.1, 17.0)), 103.1),
@@ -12547,12 +13711,13 @@ mod pruebas_borde_titulo {
             y: 114.0,
             x0: 80.37,
             x1: 480.37,
-        }];
+         color: None, grosor_pt: 0.0 }];
         let tabla = Bloque::Tabla {
             anchos_pt: vec![200.0, 200.0],
             encabezado: None,
             filas: vec![],
             con_bordes: true,
+            bordes_medidos: None,
             titulo: None,
             medidas_fila: vec![],
             relleno_vertical_pt: 0.0,
@@ -12602,6 +13767,8 @@ mod pruebas_rotulos_figura {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -12816,6 +13983,7 @@ mod pruebas_w4_duplicado_y_palido {
             ancla_parrafo: false,
             anclado: true,
             espacio_antes_pt: 0.0,
+            radio_pt: 0.0,
         }
     }
 
@@ -12833,6 +14001,7 @@ mod pruebas_w4_duplicado_y_palido {
             encabezado: None,
             filas: vec![celdas],
             con_bordes: true,
+            bordes_medidos: None,
             titulo: None,
             medidas_fila: vec![],
             relleno_vertical_pt: 0.0,
@@ -13163,6 +14332,8 @@ mod pruebas_columnas_n {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -13925,6 +15096,8 @@ mod pruebas_cuadro_columnas {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -14265,6 +15438,8 @@ mod pruebas_columnas_flujo {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -14405,6 +15580,8 @@ mod pruebas_titulo_relativo {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -15021,6 +16198,8 @@ mod pruebas_anclas {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -15059,6 +16238,7 @@ mod pruebas_anclas {
             imagenes_fallidas: vec![],
             texto_rotado: false,
             contenido_truncado: false,
+            cota_memoria: false,
             uso_fuente_defecto: false,
             glifos_sin_decodificar: 0,
             reglas_horizontales: vec![],
@@ -15072,6 +16252,7 @@ mod pruebas_anclas {
             anotaciones: vec![],
             fuentes_mapeadas: vec![],
             contenido_oculto: 0,
+            artefactos: Default::default(),
             destinos_enlace: vec![],
             dibujos_agrupados: 0,
             racimos_dibujos: 0,
@@ -15653,6 +16834,7 @@ mod pruebas_anclas {
                         ],
                     ],
                     con_bordes: false,
+                    bordes_medidos: None,
                     titulo: None,
                     medidas_fila: vec![],
                     relleno_vertical_pt: 0.0,
@@ -16338,6 +17520,7 @@ mod pruebas_anclas {
                     ancla_parrafo: true,
                     anclado: true,
                     espacio_antes_pt: 0.0,
+                    radio_pt: 0.0,
                 },
                 280.0,
             ),
@@ -16672,6 +17855,7 @@ mod pruebas_anclas {
                 encabezado: None,
                 filas: vec![],
                 con_bordes: false,
+                bordes_medidos: None,
                 titulo: None,
                 medidas_fila: vec![],
                 relleno_vertical_pt: 0.0,
@@ -16926,6 +18110,8 @@ mod pruebas_region_wd {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -16953,11 +18139,11 @@ mod pruebas_region_wd {
     }
 
     fn regla_h(y: f32, x0: f32, x1: f32) -> ReglaHorizontal {
-        ReglaHorizontal { y, x0, x1 }
+        ReglaHorizontal { y, x0, x1, color: None, grosor_pt: 0.0 }
     }
 
     fn regla_v(x: f32, y0: f32, y1: f32) -> ReglaVertical {
-        ReglaVertical { x, y0, y1 }
+        ReglaVertical { x, y0, y1, color: None, grosor_pt: 0.0 }
     }
 
     fn reconstruir(
@@ -17640,6 +18826,8 @@ mod pruebas_continuacion_columnas {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -17658,6 +18846,7 @@ mod pruebas_continuacion_columnas {
             imagenes_fallidas: vec![],
             texto_rotado: false,
             contenido_truncado: false,
+            cota_memoria: false,
             uso_fuente_defecto: false,
             glifos_sin_decodificar: 0,
             reglas_horizontales: vec![],
@@ -17671,6 +18860,7 @@ mod pruebas_continuacion_columnas {
             anotaciones: vec![],
             fuentes_mapeadas: vec![],
             contenido_oculto: 0,
+            artefactos: Default::default(),
             destinos_enlace: vec![],
             dibujos_agrupados: 0,
             racimos_dibujos: 0,

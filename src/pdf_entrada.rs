@@ -9,7 +9,7 @@ use std::error::Error;
 use crate::pdf_entrada_color::{color_dominante_shading, color_dominante_tiling, es_sombreado_gouraud, numeros_array};
 use crate::config::Config;
 use crate::pdf_entrada_color::{EspacioColorResuelto, ExtGState, resolver_espacio_color};
-use crate::pdf_entrada_filtros::descomprimir_stream;
+use crate::pdf_entrada_filtros::{descomprimir_stream, filtros_de, pelar_filtros};
 pub use crate::pdf_entrada_formularios::{MetadatosPdf, PdfLeido, RangoEtiqueta, TipoCampo};
 use crate::pdf_entrada_formularios::{evaluar_ocmd, resolver_destino};
 pub use crate::pdf_entrada_cifrado::{leer_pdf, leer_pdf_con_contrasena};
@@ -109,6 +109,467 @@ pub struct Fragmento {
     /// fragmentos son texto lineal sin estructura tabular y no
     /// participan en la detección de tablas (ver `region_a_tabla`).
     pub de_ocr: bool,
+    /// Clase de artefacto declarada por el productor (v0.87, R135):
+    /// Some(Encabezado) o Some(Pie) si el fragmento venía dentro de
+    /// un `/Artifact << /Subtype /Header|/Footer >>`. El productor ya
+    /// dijo qué es: la reconstrucción lo trata como encabezado/pie
+    /// (detector de repetidos con zona declarada, sin descarte por
+    /// folio, marca de producción ni zona de pie) en vez de
+    /// adivinarlo solo por posición. None = texto normal, o texto
+    /// de un artefacto descartable (ese no llega a fragmento: se
+    /// cuenta en `ConteosArtefacto`).
+    pub artefacto: Option<ClaseArtefacto>,
+    /// x de página de cada carácter de `texto` (v0.90, R138): la
+    /// posición donde el productor dibujó cada glifo, en el mismo
+    /// orden que los caracteres. Qué pasa: un glifo de fuente de
+    /// respaldo (el saltillo ʼ del didxazá, un «:») va en su propio
+    /// Tj dentro del span de la línea principal, y al ordenar por
+    /// arranque de fragmento caía al final de la línea. Por qué: el
+    /// fragmento solo guardaba su x y su ancho total, no dónde va
+    /// cada glifo. Con la x por glifo, la línea se entrelaza por
+    /// posición de glifo (ver `entrelazar_contenidos` en lineas.rs).
+    /// Vacío si el fragmento no viene del intérprete (formulario,
+    /// OCR, sintético) o si el texto se transformó después: quien
+    /// lo usa exige que mida lo mismo que `texto` en caracteres y
+    /// si no, estima las posiciones por anchos típicos.
+    pub glifos_x: Vec<f32>,
+}
+
+/// Clase de un bloque `/Artifact` según su `/Type` y `/Subtype`
+/// (v0.87, R135). Qué pasa: hasta v0.86 cualquier `/Artifact` se
+/// descartaba sin leer el subtipo y sin contar, así que el
+/// encabezado y el pie de un PDF etiquetado normal desaparecían y
+/// el verificador daba ~100% sobre el documento mutilado. Por qué:
+/// un contador de artefactos no distingue contenido de decoración
+/// y el `EMC` decrementaba cerrara lo que cerrara, filtrando texto
+/// tras un bloque anidado. Regla general: pila por bloque con la
+/// clase leída de `/Subtype` (dict en línea o `/Properties`);
+/// Header/Footer es contenido y se conserva marcado; el resto
+/// (paginación suelta, marca de agua, disposición) se descarta
+/// como manda la norma, pero contado y declarado en el reporte y
+/// en el denominador del verificador: nunca borrado silencioso.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaseArtefacto {
+    /// `/Subtype /Header`: encabezado real, se conserva.
+    Encabezado,
+    /// `/Subtype /Footer`: pie real, se conserva.
+    Pie,
+    /// `/Type /Pagination` sin subtipo Header/Footer: folio o
+    /// numeración suelta. Se descarta contado (el número de página
+    /// lo pone Word con su campo PAGE cuando toca).
+    Paginacion,
+    /// `/Subtype /Watermark`: marca de agua. Se descarta contada.
+    MarcaAgua,
+    /// `/Type /Layout|/Page|/Background`, sin subtipo o subtipo
+    /// desconocido: decoración/disposición. Se descarta contada.
+    Disposicion,
+}
+
+impl ClaseArtefacto {
+    /// Clase desde el `/Type` y el `/Subtype` del dict de
+    /// propiedades del artefacto (cualquiera puede faltar). El
+    /// subtipo manda sobre el tipo: el patrón normal es
+    /// `<< /Type /Pagination /Subtype /Header >>`.
+    pub fn desde(tipo: Option<&str>, subtipo: Option<&str>) -> Self {
+        match subtipo {
+            Some("Header") => ClaseArtefacto::Encabezado,
+            Some("Footer") => ClaseArtefacto::Pie,
+            Some("Watermark") => ClaseArtefacto::MarcaAgua,
+            _ => match tipo {
+                Some("Pagination") => ClaseArtefacto::Paginacion,
+                _ => ClaseArtefacto::Disposicion,
+            },
+        }
+    }
+
+    /// True si el texto de esta clase es contenido que se conserva
+    /// (encabezado/pie reales); false si se descarta contado.
+    pub fn conserva(self) -> bool {
+        matches!(self, ClaseArtefacto::Encabezado | ClaseArtefacto::Pie)
+    }
+
+    /// Nombre en español para el reporte.
+    pub fn nombre(self) -> &'static str {
+        match self {
+            ClaseArtefacto::Encabezado => "encabezado",
+            ClaseArtefacto::Pie => "pie",
+            ClaseArtefacto::Paginacion => "paginación",
+            ClaseArtefacto::MarcaAgua => "marca de agua",
+            ClaseArtefacto::Disposicion => "disposición/decoración",
+        }
+    }
+}
+
+/// Conteos de artefactos de una página o de todo el documento
+/// (v0.87, R135): fragmentos conservados por ser encabezado/pie
+/// declarados y fragmentos/palabras descartados por clase. Es la
+/// declaración que sustituye al borrado silencioso: el reporte lo
+/// imprime y el verificador suma las palabras descartadas a su
+/// denominador, así que no puede dar 100% sobre lo mutilado.
+#[derive(Debug, Clone, Default)]
+pub struct ConteosArtefacto {
+    pub conservados_encabezado: usize,
+    pub conservados_pie: usize,
+    pub descartados_paginacion_fragmentos: usize,
+    pub descartados_paginacion_palabras: usize,
+    pub descartados_marca_agua_fragmentos: usize,
+    pub descartados_marca_agua_palabras: usize,
+    pub descartados_disposicion_fragmentos: usize,
+    pub descartados_disposicion_palabras: usize,
+}
+
+impl ConteosArtefacto {
+    /// Registra un fragmento de texto visible de la clase dada
+    /// (conservado si es encabezado/pie, descartado si no).
+    pub fn registrar(&mut self, clase: ClaseArtefacto, palabras: usize) {
+        match clase {
+            ClaseArtefacto::Encabezado => self.conservados_encabezado += 1,
+            ClaseArtefacto::Pie => self.conservados_pie += 1,
+            ClaseArtefacto::Paginacion => {
+                self.descartados_paginacion_fragmentos += 1;
+                self.descartados_paginacion_palabras += palabras;
+            }
+            ClaseArtefacto::MarcaAgua => {
+                self.descartados_marca_agua_fragmentos += 1;
+                self.descartados_marca_agua_palabras += palabras;
+            }
+            ClaseArtefacto::Disposicion => {
+                self.descartados_disposicion_fragmentos += 1;
+                self.descartados_disposicion_palabras += palabras;
+            }
+        }
+    }
+
+    /// Suma los conteos de una página a los del documento.
+    pub fn sumar(&mut self, otro: &ConteosArtefacto) {
+        self.conservados_encabezado += otro.conservados_encabezado;
+        self.conservados_pie += otro.conservados_pie;
+        self.descartados_paginacion_fragmentos += otro.descartados_paginacion_fragmentos;
+        self.descartados_paginacion_palabras += otro.descartados_paginacion_palabras;
+        self.descartados_marca_agua_fragmentos += otro.descartados_marca_agua_fragmentos;
+        self.descartados_marca_agua_palabras += otro.descartados_marca_agua_palabras;
+        self.descartados_disposicion_fragmentos += otro.descartados_disposicion_fragmentos;
+        self.descartados_disposicion_palabras += otro.descartados_disposicion_palabras;
+    }
+
+    pub fn conservados(&self) -> usize {
+        self.conservados_encabezado + self.conservados_pie
+    }
+
+    pub fn descartados_fragmentos(&self) -> usize {
+        self.descartados_paginacion_fragmentos
+            + self.descartados_marca_agua_fragmentos
+            + self.descartados_disposicion_fragmentos
+    }
+
+    pub fn descartados_palabras(&self) -> usize {
+        self.descartados_paginacion_palabras
+            + self.descartados_marca_agua_palabras
+            + self.descartados_disposicion_palabras
+    }
+
+    pub fn hay_algo(&self) -> bool {
+        self.conservados() + self.descartados_fragmentos() > 0
+    }
+}
+
+/// Censo de UNA página del original (v0.91, R140): lo que el árbol
+/// de páginas y los flujos crudos declaran, contado sin pasar por
+/// el intérprete ni por la reconstrucción.
+#[derive(Debug, Clone, Default)]
+pub struct CensoPagina {
+    pub numero: u32,
+    /// Flujos /Contents que la página declara (referencias, o
+    /// elementos si /Contents es un array). 0 = página en blanco
+    /// legítima o sin contenido declarado.
+    pub flujos_declarados: usize,
+    /// De los declarados, cuántos existen en el archivo y se
+    /// pudieron descomprimir. Declarados > 0 y legibles = 0 es la
+    /// firma del truncado: la página existe, su contenido no llegó.
+    pub flujos_legibles: usize,
+    /// Operadores que muestran texto (Tj, TJ, ', ") en los flujos
+    /// legibles, contados sobre los bytes descomprimidos sin
+    /// decodificar fuentes: incluye artefactos, invisible y capas
+    /// ocultas, porque el denominador es el original entero.
+    pub operaciones_texto: usize,
+    /// Operadores Do (XObject: imagen o formulario) en los flujos.
+    pub operaciones_imagen: usize,
+}
+
+/// Denominador independiente del verificador (v0.91, R140).
+/// Qué pasa: la nota se calculaba sobre lo que la propia
+/// extracción conservó; un PDF truncado tras la página 1 daba
+/// «80 palabras en el PDF, 80 en el Word» y similitud 100%, porque
+/// las páginas perdidas salían vacías en los dos lados y una
+/// página vacía en ambos puntúa 100. Por qué: el denominador
+/// salía de lo conservado, no del original. El censo cuenta el
+/// original por otra vía — /Count del árbol de páginas, flujos
+/// /Contents declarados contra legibles, operadores de texto e
+/// imagen en los bytes crudos y presencia de %%EOF — antes de
+/// extraer y sin depender de la reconstrucción. Con él, una
+/// página declarada sin contenido legible puntúa 0 en la nota y
+/// ninguna pérdida sin declarar puede dar 100%.
+#[derive(Debug, Clone)]
+pub struct CensoIndependiente {
+    /// Páginas que declara el /Count del árbol de páginas (0 si
+    /// no se pudo leer: manda entonces el nº de páginas leídas).
+    pub paginas_declaradas_arbol: usize,
+    /// El archivo trae su marca %%EOF al final. Sin ella el
+    /// archivo puede estar truncado aunque todo lo leído parezca
+    /// completo: no se puede certificar el 100%.
+    pub eof_presente: bool,
+    pub paginas: Vec<CensoPagina>,
+}
+
+impl Default for CensoIndependiente {
+    fn default() -> Self {
+        // Sin censo (construcciones de prueba) no se inventa una
+        // pérdida: EOF presente y ninguna página declarada.
+        CensoIndependiente {
+            paginas_declaradas_arbol: 0,
+            eof_presente: true,
+            paginas: Vec::new(),
+        }
+    }
+}
+
+impl CensoIndependiente {
+    pub fn operaciones_texto(&self) -> usize {
+        self.paginas.iter().map(|p| p.operaciones_texto).sum()
+    }
+    pub fn operaciones_imagen(&self) -> usize {
+        self.paginas.iter().map(|p| p.operaciones_imagen).sum()
+    }
+}
+
+/// Cuenta operadores de texto (Tj, TJ, ', ") y Do en un flujo de
+/// contenido descomprimido, sin decodificar nada: se saltan
+/// cadenas (...), hexadecimales <...>, comentarios y los datos
+/// binarios de una imagen en línea (BI...ID...EI), que podrían
+/// fingir operadores. Es un censo de elementos del original, no
+/// un conteo de palabras: las palabras exigen decodificar la
+/// fuente, y esa vía es justo la que el denominador no debe
+/// compartir con lo conservado.
+pub(crate) fn contar_operaciones_censo(datos: &[u8]) -> (usize, usize) {
+    let (mut texto, mut imagen) = (0usize, 0usize);
+    let mut i = 0usize;
+    let es_delim = |b: u8| {
+        matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+            || b.is_ascii_whitespace()
+    };
+    while i < datos.len() {
+        let b = datos[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'%' => {
+                while i < datos.len() && datos[i] != b'\n' && datos[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                // Cadena literal con paréntesis anidados y escapes.
+                let mut profundidad = 1usize;
+                i += 1;
+                while i < datos.len() && profundidad > 0 {
+                    match datos[i] {
+                        b'\\' => i += 1,
+                        b'(' => profundidad += 1,
+                        b')' => profundidad -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            b'<' => {
+                if datos.get(i + 1) == Some(&b'<') {
+                    i += 2; // dict en línea
+                } else {
+                    while i < datos.len() && datos[i] != b'>' {
+                        i += 1;
+                    }
+                    i += 1; // cadena hexadecimal
+                }
+            }
+            b'>' => {
+                i += if datos.get(i + 1) == Some(&b'>') { 2 } else { 1 };
+            }
+            b'/' => {
+                // Nombre: no es operador.
+                i += 1;
+                while i < datos.len() && !es_delim(datos[i]) {
+                    i += 1;
+                }
+            }
+            b'[' | b']' | b'{' | b'}' => i += 1,
+            _ => {
+                let inicio = i;
+                while i < datos.len() && !es_delim(datos[i]) {
+                    i += 1;
+                }
+                if i == inicio {
+                    i += 1;
+                    continue;
+                }
+                match &datos[inicio..i] {
+                    b"Tj" | b"TJ" | b"'" | b"\"" => texto += 1,
+                    b"Do" => imagen += 1,
+                    b"BI" => {
+                        // Imagen en línea: tras ID viene un byte de
+                        // espacio y los datos binarios hasta EI
+                        // rodeado de espacio. Sin saltarlos, la
+                        // basura binaria fingiría operadores.
+                        let mut j = i;
+                        let mut datos_binarios = None;
+                        while j < datos.len() {
+                            while j < datos.len() && datos[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            let ini = j;
+                            while j < datos.len() && !es_delim(datos[j]) {
+                                j += 1;
+                            }
+                            if &datos[ini..j] == b"ID" {
+                                datos_binarios = Some(j + 1);
+                                break;
+                            }
+                            if j == ini {
+                                // Delimitador suelto (p. ej. el `/`
+                                // de /W): sin avanzar, el escaneo
+                                // de la imagen en línea no termina.
+                                j += 1;
+                            }
+                            if j >= datos.len() {
+                                break;
+                            }
+                        }
+                        if let Some(mut k) = datos_binarios {
+                            while k + 3 < datos.len() {
+                                if datos[k].is_ascii_whitespace()
+                                    && &datos[k + 1..k + 3] == b"EI"
+                                    && (datos[k + 3].is_ascii_whitespace()
+                                        || es_delim(datos[k + 3]))
+                                {
+                                    break;
+                                }
+                                k += 1;
+                            }
+                            i = (k + 3).min(datos.len());
+                        } else {
+                            i = datos.len();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (texto, imagen)
+}
+
+/// Flujos que un /Contents declara: una referencia cuenta 1
+/// (aunque el objeto no exista en el archivo: eso es justo la
+/// pérdida que el censo debe ver), un array suma sus elementos y
+/// una referencia a un array suma los del array.
+fn flujos_declarados(doc: &Document, obj: &Object, profundidad: usize) -> usize {
+    if profundidad > 4 {
+        return 0;
+    }
+    match obj {
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(Object::Array(arr)) => arr
+                .iter()
+                .map(|e| flujos_declarados(doc, e, profundidad + 1))
+                .sum(),
+            _ => 1,
+        },
+        Object::Array(arr) => arr
+            .iter()
+            .map(|e| flujos_declarados(doc, e, profundidad + 1))
+            .sum(),
+        Object::Stream(_) => 1,
+        _ => 0,
+    }
+}
+
+/// Levanta el censo independiente (v0.91, R140) sobre el documento
+/// ya abierto (y descifrado, si lo estaba) y los bytes originales
+/// del archivo, ANTES de extraer ninguna página: ni el intérprete
+/// ni la reconstrucción pueden esconderle una página.
+pub(crate) fn censar_documento(
+    doc: &Document,
+    paginas_doc: &std::collections::BTreeMap<u32, lopdf::ObjectId>,
+    bytes_originales: &[u8],
+) -> CensoIndependiente {
+    // /Count del árbol de páginas: lo que el productor declaró,
+    // aunque falten objetos de página en el archivo.
+    let mut declaradas = 0usize;
+    if let Ok(catalogo) = doc.catalog() {
+        if let Some(paginas) = dict_get(catalogo, b"Pages") {
+            if let Some(dict) = resolver(doc, paginas).and_then(|o| o.as_dict().ok()) {
+                if let Some(conteo) = dict_get(dict, b"Count") {
+                    if let Some(n) = resolver(doc, conteo).and_then(|o| o.as_i64().ok()) {
+                        if n > 0 {
+                            declaradas = n as usize;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // %%EOF en la cola del archivo original (los incrementales
+    // traen varios; basta el último tramo).
+    let cola = &bytes_originales[bytes_originales.len().saturating_sub(2048)..];
+    let eof_presente = cola.windows(5).any(|v| v == b"%%EOF");
+    let mut paginas = Vec::with_capacity(paginas_doc.len());
+    for (numero, id_pagina) in paginas_doc {
+        let mut censo = CensoPagina {
+            numero: *numero,
+            ..CensoPagina::default()
+        };
+        if let Ok(dict) = doc.get_dictionary(*id_pagina) {
+            if let Some(contents) = dict_get(dict, b"Contents") {
+                censo.flujos_declarados = flujos_declarados(doc, contents, 0);
+                let mut streams: Vec<lopdf::ObjectId> = Vec::new();
+                recolectar_streams_contents(doc, contents, &mut streams, 0);
+                for id_stream in streams {
+                    let Ok(stream) = doc.get_object(id_stream).and_then(Object::as_stream)
+                    else {
+                        continue;
+                    };
+                    // Legible es que descomprima de verdad: la
+                    // vía normal (descomprimir_stream) cae a los
+                    // bytes crudos si no puede, y eso escondería
+                    // un flujo corrupto tras un objeto presente.
+                    // Se pelan los filtros por la vía estricta
+                    // primero: lopdf devuelve Ok con una
+                    // descompresión parcial de un Flate corrupto,
+                    // y eso contaría legible un flujo perdido.
+                    let filtros = filtros_de(&stream.dict);
+                    let datos = if filtros.is_empty() {
+                        stream.content.clone()
+                    } else {
+                        match pelar_filtros(&stream.content, &filtros, &stream.dict) {
+                            Ok(c) => c,
+                            Err(_) => continue,
+                        }
+                    };
+                    censo.flujos_legibles += 1;
+                    let (t, im) = contar_operaciones_censo(&datos);
+                    censo.operaciones_texto += t;
+                    censo.operaciones_imagen += im;
+                }
+            }
+        }
+        paginas.push(censo);
+    }
+    CensoIndependiente {
+        paginas_declaradas_arbol: declaradas,
+        eof_presente,
+        paginas,
+    }
 }
 
 /// Formato de una imagen extraída, lista para incrustar en el .docx.
@@ -266,6 +727,11 @@ pub struct PaginaExtraida {
     /// El contenido de la página se cortó por el límite de tokens
     /// (v0.12): estaba dañado o era demasiado complejo; puede faltar texto.
     pub contenido_truncado: bool,
+    /// La página alcanzó la cota global de memoria (v0.95, R150):
+    /// el resto de su contenido no se procesó. Degradación
+    /// declarada en el reporte (E009) y en el verificador, que
+    /// no puede dar 100% sobre una página recortada por la cota.
+    pub cota_memoria: bool,
     /// Algún fragmento de la página se extrajo con la fuente por
     /// defecto (v0.28): la página no traía ninguna fuente legible y
     /// la reparación (v0.17) aún puede recuperar las reales.
@@ -298,6 +764,10 @@ pub struct PaginaExtraida {
     /// Fragmentos e imágenes descartados por estar en capas ocultas
     /// (OCG, v0.15, Paquete C).
     pub contenido_oculto: usize,
+    /// Artefactos de la página (v0.87, R135): encabezado/pie
+    /// declarados conservados y texto de artefacto descartado por
+    /// clase, contado para el reporte y el verificador.
+    pub artefactos: ConteosArtefacto,
     /// Páginas destino de los enlaces internos (/GoTo) de esta página
     /// (v0.15, Paquete C): cada una lleva un marcador en el Word.
     pub destinos_enlace: Vec<u32>,
@@ -400,20 +870,31 @@ pub fn nombre_formato(ancho_pt: f32, alto_pt: f32) -> String {
 
 /// Segmento horizontal dibujado en la página (borde de tabla, rectángulo
 /// de fondo de celda o línea decorativa). Coordenadas desde arriba, en pt.
+/// (v0.92, R141) `color`/`grosor_pt` son los MEDIDOS al pintar: el color
+/// y el ancho de línea del trazo, o el color de relleno y el espesor si
+/// el borde se dibujó como rectángulo fino relleno. None/0 = no medidos
+/// (el segmento es el borde de un rectángulo de fondo grande, cuyo
+/// relleno no es un borde, o viene de una construcción sintética): la
+/// geometría vale igual, pero no se inventa un color de borde.
 #[derive(Debug, Clone)]
 pub struct ReglaHorizontal {
     pub y: f32,
     pub x0: f32,
     pub x1: f32,
+    pub color: Option<(u8, u8, u8)>,
+    pub grosor_pt: f32,
 }
 
 /// Segmento vertical dibujado en la página (borde de columna de tabla).
 /// Coordenadas desde arriba, en pt: y0 arriba, y1 abajo.
+/// `color`/`grosor_pt` medidos como en ReglaHorizontal (R141).
 #[derive(Debug, Clone)]
 pub struct ReglaVertical {
     pub x: f32,
     pub y0: f32,
     pub y1: f32,
+    pub color: Option<(u8, u8, u8)>,
+    pub grosor_pt: f32,
 }
 
 /// Un degradado pintado en la página (operador `sh` o relleno con un
@@ -926,7 +1407,7 @@ fn girar_pagina_a_visual(pag: &mut PaginaExtraida) {
             } else {
                 (r.y, w - r.x1, w - r.x0)
             };
-            pag.reglas_verticales.push(ReglaVertical { x, y0, y1 });
+            pag.reglas_verticales.push(ReglaVertical { x, y0, y1, color: r.color, grosor_pt: r.grosor_pt });
         }
         for r in viejas_v {
             let (y, x0, x1) = if rot == 90 {
@@ -934,7 +1415,7 @@ fn girar_pagina_a_visual(pag: &mut PaginaExtraida) {
             } else {
                 (w - r.x, r.y0, r.y1)
             };
-            pag.reglas_horizontales.push(ReglaHorizontal { y, x0, x1 });
+            pag.reglas_horizontales.push(ReglaHorizontal { y, x0, x1, color: r.color, grosor_pt: r.grosor_pt });
         }
     } else {
         for r in &mut pag.reglas_horizontales {
@@ -1567,6 +2048,9 @@ pub(crate) fn leer_pagina(
     paginas_por_id: &HashMap<lopdf::ObjectId, u32>,
     destinos: &HashMap<String, u32>,
     config: &Config,
+    // Presupuesto global ya consumido por las páginas anteriores
+    // (v0.95, R150): (elementos, bytes de texto, bytes de imagen).
+    presupuesto_previo: (usize, usize, usize),
 ) -> Result<PaginaExtraida, Box<dyn Error>> {
     let dict_pagina = doc.get_dictionary(id_pagina)?;
     // MediaBox y Resources se heredan del árbol de páginas: se sube por
@@ -1658,6 +2142,10 @@ pub(crate) fn leer_pagina(
     let mut xobjects: HashMap<String, lopdf::ObjectId> = HashMap::new();
     // Propiedades de contenido marcado (/Properties, v0.14): nombre -> MCID.
     let mut propiedades: HashMap<String, u32> = HashMap::new();
+    // Propiedades de artefacto con nombre (/Properties, v0.87 R135):
+    // nombre -> clase leída de /Type y /Subtype, para los
+    // `/Artifact /Nombre BDC` que no traen dict en línea.
+    let mut propiedades_artefacto: HashMap<String, ClaseArtefacto> = HashMap::new();
     // Propiedades de capa (v0.15, Paquete C): nombre -> id del dict de
     // la propiedad (OCG u OCMD) y nombre -> dict resuelto (para los
     // dicts en línea, sin referencia).
@@ -1748,6 +2236,23 @@ pub(crate) fn leer_pagina(
                                     if let Ok(dict_p) = res_p.as_dict() {
                                         propiedades_oc_dict
                                             .insert(nombre.clone(), dict_p.clone());
+                                        // (v0.87, R135) Clase de artefacto
+                                        // de este dict de propiedades.
+                                        let tipo = dict_get(dict_p, b"Type")
+                                            .and_then(|o| resolver(doc, o))
+                                            .map(|o| nombre_a_str(&o));
+                                        let subtipo = dict_get(dict_p, b"Subtype")
+                                            .and_then(|o| resolver(doc, o))
+                                            .map(|o| nombre_a_str(&o));
+                                        if tipo.is_some() || subtipo.is_some() {
+                                            propiedades_artefacto.insert(
+                                                nombre.clone(),
+                                                ClaseArtefacto::desde(
+                                                    tipo.as_deref(),
+                                                    subtipo.as_deref(),
+                                                ),
+                                            );
+                                        }
                                         if let Some(obj_mcid) = dict_get(dict_p, b"MCID") {
                                             if let Some(res_m) = resolver(doc, obj_mcid) {
                                                 if let Ok(m) = res_m.as_i64() {
@@ -2179,6 +2684,8 @@ pub(crate) fn leer_pagina(
         fuentes_mapeadas: Vec::new(),
         xobjects,
         propiedades,
+        propiedades_artefacto,
+        artefactos: ConteosArtefacto::default(),
         propiedades_oc_id,
         propiedades_oc_dict,
         ocg_visible: ocg_visible.clone(),
@@ -2220,6 +2727,14 @@ pub(crate) fn leer_pagina(
         dibujos: Vec::new(),
         contador_orden: 0,
         contador_inline: 0,
+        cota_excedida: false,
+        elementos_previos: presupuesto_previo.0,
+        texto_previo: presupuesto_previo.1,
+        texto_pagina: 0,
+        profundidad_formas: 0,
+        puntos_dibujos: 0,
+        bytes_imagenes_previos: presupuesto_previo.2,
+        bytes_imagenes_pagina: 0,
     };
     interprete.ejecutar(&contenido);
 
@@ -2387,6 +2902,7 @@ pub(crate) fn leer_pagina(
         texto_rotado: false,
         glifos_sin_decodificar: interprete.sin_decodificar,
         contenido_truncado: interprete.contenido_truncado,
+        cota_memoria: interprete.cota_excedida,
         uso_fuente_defecto: interprete.uso_fuente_defecto,
         reglas_horizontales: interprete.reglas_horizontales,
         reglas_verticales: interprete.reglas_verticales,
@@ -2399,6 +2915,7 @@ pub(crate) fn leer_pagina(
         anotaciones,
         fuentes_mapeadas,
         contenido_oculto: interprete.ocultos,
+        artefactos: interprete.artefactos,
         destinos_enlace,
         dibujos_agrupados,
         racimos_dibujos,
@@ -2945,6 +3462,7 @@ mod pruebas_cropbox {
             imagenes_fallidas: vec![],
             texto_rotado: false,
             contenido_truncado: false,
+            cota_memoria: false,
             uso_fuente_defecto: false,
             glifos_sin_decodificar: 0,
             reglas_horizontales: vec![],
@@ -2958,6 +3476,7 @@ mod pruebas_cropbox {
             anotaciones: vec![],
             fuentes_mapeadas: vec![],
             contenido_oculto: 0,
+            artefactos: Default::default(),
             destinos_enlace: vec![],
             dibujos_agrupados: 0,
             racimos_dibujos: 0,
@@ -3031,6 +3550,8 @@ mod pruebas_cropbox {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -3511,10 +4032,10 @@ mod pruebas_cropbox {
     fn reglas_se_recortan_al_cropbox() {
         let mut pag = pagina_cropbox();
         pag.cropbox = Some((100.0, 180.0, 500.0, 792.0));
-        pag.reglas_horizontales.push(ReglaHorizontal { y: 100.0, x0: 0.0, x1: 612.0 });
-        pag.reglas_horizontales.push(ReglaHorizontal { y: 200.0, x0: 0.0, x1: 612.0 });
-        pag.reglas_verticales.push(ReglaVertical { x: 50.0, y0: 0.0, y1: 792.0 });
-        pag.reglas_verticales.push(ReglaVertical { x: 200.0, y0: 100.0, y1: 500.0 });
+        pag.reglas_horizontales.push(ReglaHorizontal { y: 100.0, x0: 0.0, x1: 612.0 , color: None, grosor_pt: 0.0 });
+        pag.reglas_horizontales.push(ReglaHorizontal { y: 200.0, x0: 0.0, x1: 612.0 , color: None, grosor_pt: 0.0 });
+        pag.reglas_verticales.push(ReglaVertical { x: 50.0, y0: 0.0, y1: 792.0 , color: None, grosor_pt: 0.0 });
+        pag.reglas_verticales.push(ReglaVertical { x: 200.0, y0: 100.0, y1: 500.0 , color: None, grosor_pt: 0.0 });
         pag.lineas_finas.push(LineaFina {
             x0: 0.0,
             y: 200.0,
@@ -3553,12 +4074,12 @@ mod pruebas_cropbox {
     fn reglas_de_rect(x: f32, y: f32, w: f32, h: f32) -> (Vec<ReglaHorizontal>, Vec<ReglaVertical>) {
         (
             vec![
-                ReglaHorizontal { y, x0: x, x1: x + w },
-                ReglaHorizontal { y: y + h, x0: x, x1: x + w },
+                ReglaHorizontal { y, x0: x, x1: x + w , color: None, grosor_pt: 0.0 },
+                ReglaHorizontal { y: y + h, x0: x, x1: x + w , color: None, grosor_pt: 0.0 },
             ],
             vec![
-                ReglaVertical { x, y0: y, y1: y + h },
-                ReglaVertical { x: x + w, y0: y, y1: y + h },
+                ReglaVertical { x, y0: y, y1: y + h , color: None, grosor_pt: 0.0 },
+                ReglaVertical { x: x + w, y0: y, y1: y + h , color: None, grosor_pt: 0.0 },
             ],
         )
     }
@@ -3877,7 +4398,7 @@ mod pruebas_tamano_tf {
     /// PDF mínimo de 1 página con una fuente estándar (Helvetica, sin
     /// /Widths: las métricas salen de la tabla AFM) y el contenido
     /// dado. Xref calculada: los desplazamientos se miden al escribir.
-    fn pdf_minimo(contenido: &str) -> Vec<u8> {
+    pub(super) fn pdf_minimo(contenido: &str) -> Vec<u8> {
         pdf_minimo_con_fuente(
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
             contenido,
@@ -4036,5 +4557,168 @@ mod pruebas_tamano_tf {
             "ancho espacio={}",
             frags[1].ancho
         );
+    }
+}
+
+#[cfg(test)]
+mod pruebas_artefacto_r135 {
+    //! (v0.87, R135) Artefactos con pila y conteo: el encabezado y
+    //! el pie declarados se conservan marcados; paginación, marca
+    //! de agua y disposición se descartan contados; un bloque
+    //! anidado no filtra ni traga texto al cerrarse.
+    use super::pruebas_tamano_tf::pdf_minimo;
+    use super::*;
+
+    fn pagina_de(contenido: &str) -> PaginaExtraida {
+        let pdf = leer_pdf(&pdf_minimo(contenido)).expect("el PDF mínimo debe leerse");
+        assert_eq!(pdf.paginas.len(), 1);
+        pdf.paginas.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn r135_header_y_footer_se_conservan_marcados() {
+        let p = pagina_de(
+            "/Artifact << /Type /Pagination /Subtype /Header >> BDC \
+             BT /F1 11 Tf 72 742 Td (Encabezado real) Tj ET EMC \
+             BT /F1 12 Tf 72 700 Td (Cuerpo) Tj ET \
+             /Artifact << /Subtype /Footer >> BDC \
+             BT /F1 10 Tf 72 36 Td (Pie real) Tj ET EMC",
+        );
+        let textos: Vec<&str> = p.fragmentos.iter().map(|f| f.texto.as_str()).collect();
+        assert_eq!(textos, vec!["Encabezado real", "Cuerpo", "Pie real"]);
+        assert_eq!(p.fragmentos[0].artefacto, Some(ClaseArtefacto::Encabezado));
+        assert_eq!(p.fragmentos[1].artefacto, None);
+        assert_eq!(p.fragmentos[2].artefacto, Some(ClaseArtefacto::Pie));
+        assert_eq!(p.artefactos.conservados_encabezado, 1);
+        assert_eq!(p.artefactos.conservados_pie, 1);
+        assert_eq!(p.artefactos.descartados_fragmentos(), 0);
+    }
+
+    #[test]
+    fn r135_descartables_se_cuentan_por_clase() {
+        let p = pagina_de(
+            "BT /F1 12 Tf 72 700 Td (Cuerpo) Tj ET \
+             /Artifact << /Type /Layout >> BDC \
+             BT /F1 9 Tf 72 620 Td (Decoracion de disposicion) Tj ET EMC \
+             /Artifact << /Subtype /Watermark >> BDC \
+             BT /F1 28 Tf 200 400 Td (BORRADOR) Tj ET EMC \
+             /Artifact << /Type /Pagination >> BDC \
+             BT /F1 9 Tf 540 760 Td (7) Tj ET EMC \
+             /Artifact BMC \
+             BT /F1 9 Tf 72 600 Td (Sin subtipo) Tj ET EMC",
+        );
+        let textos: Vec<&str> = p.fragmentos.iter().map(|f| f.texto.as_str()).collect();
+        assert_eq!(textos, vec!["Cuerpo"]);
+        assert_eq!(p.artefactos.descartados_disposicion_fragmentos, 2);
+        assert_eq!(p.artefactos.descartados_disposicion_palabras, 5);
+        assert_eq!(p.artefactos.descartados_marca_agua_palabras, 1);
+        assert_eq!(p.artefactos.descartados_paginacion_palabras, 1);
+        assert_eq!(p.artefactos.descartados_palabras(), 7);
+    }
+
+    #[test]
+    fn r135_span_anidado_no_filtra_ni_traga() {
+        // Cerrar el /Span dentro del Header no cierra el Header
+        // (antes el contador bajaba y «final» salía sin marca, y el
+        // resto del encabezado desaparecía); cerrar el /Span
+        // dentro de un Layout no filtra su resto al cuerpo.
+        let p = pagina_de(
+            "/Artifact << /Subtype /Header >> BDC \
+             BT /F1 11 Tf 72 742 Td (Encabezado) Tj ET \
+             /Span << /Lang (es) >> BDC \
+             BT /F1 11 Tf 200 742 Td (de prueba) Tj ET EMC \
+             BT /F1 11 Tf 300 742 Td (final) Tj ET EMC \
+             /Artifact << /Type /Layout >> BDC \
+             /Span << /Lang (es) >> BDC \
+             BT /F1 9 Tf 72 580 Td (Dentro) Tj ET EMC \
+             BT /F1 9 Tf 72 560 Td (Tras el span) Tj ET EMC \
+             BT /F1 12 Tf 72 540 Td (Cuerpo visible) Tj ET",
+        );
+        let textos: Vec<&str> = p.fragmentos.iter().map(|f| f.texto.as_str()).collect();
+        assert_eq!(
+            textos,
+            vec!["Encabezado", "de prueba", "final", "Cuerpo visible"]
+        );
+        assert!(p.fragmentos[..3]
+            .iter()
+            .all(|f| f.artefacto == Some(ClaseArtefacto::Encabezado)));
+        assert_eq!(p.artefactos.descartados_disposicion_palabras, 4);
+    }
+
+    #[test]
+    fn r150_bomba_de_operadores_se_degrada_declarado() {
+        // 150.000 operadores (a) Tj en una página: sin cota se
+        // materializan 150.000 fragmentos (con 3 millones, OOM en
+        // v0.94). Con la cota se corta en el tope de página, el
+        // título legítimo previo sobrevive y queda declarado.
+        let mut contenido =
+            String::from("BT /F1 16 Tf 72 720 Td (Titulo legitimo) Tj ET BT /F1 11 Tf 72 700 Td ");
+        contenido.push_str(&"(a) Tj ".repeat(150_000));
+        contenido.push_str("ET");
+        let p = pagina_de(&contenido);
+        assert!(p.cota_memoria, "la degradación debe declararse");
+        assert!(
+            p.fragmentos.len() <= 10_000,
+            "fragmentos acotados: {}",
+            p.fragmentos.len()
+        );
+        assert_eq!(p.fragmentos[0].texto, "Titulo legitimo");
+    }
+
+    #[test]
+    fn r150_pagina_densa_legitima_no_se_degrada() {
+        // Control: 4.000 fragmentos cortos en una página es denso
+        // pero legítimo; no debe tocar la cota.
+        let mut contenido = String::from("BT /F1 11 Tf 72 720 Td ");
+        contenido.push_str(&"(x) Tj ".repeat(4_000));
+        contenido.push_str("ET");
+        let p = pagina_de(&contenido);
+        assert!(!p.cota_memoria);
+        assert_eq!(p.fragmentos.len(), 4_000);
+    }
+
+    #[test]
+    fn r150_trazado_enorme_se_corta() {
+        // La cota cubre también el trazado, no solo fragmentos.
+        let mut contenido = String::from("72 700 m ");
+        contenido.push_str(&"100 100 l ".repeat(150_000));
+        contenido.push_str("S");
+        let p = pagina_de(&contenido);
+        assert!(p.cota_memoria);
+    }
+
+    #[test]
+    fn r150_anidamiento_patologico_no_recursa() {
+        // [[[[... recursaba en el tokenizador hasta agotar la
+        // pila del proceso; ahora se recorta y se declara.
+        let mut contenido = "[".repeat(100_000);
+        contenido.push_str(&"]".repeat(100_000));
+        let p = pagina_de(&contenido);
+        assert!(p.cota_memoria);
+    }
+
+    #[test]
+    fn r135_clase_desde_tipo_y_subtipo() {
+        assert_eq!(
+            ClaseArtefacto::desde(Some("Pagination"), Some("Header")),
+            ClaseArtefacto::Encabezado
+        );
+        assert_eq!(
+            ClaseArtefacto::desde(None, Some("Footer")),
+            ClaseArtefacto::Pie
+        );
+        assert_eq!(
+            ClaseArtefacto::desde(Some("Pagination"), None),
+            ClaseArtefacto::Paginacion
+        );
+        assert_eq!(
+            ClaseArtefacto::desde(None, Some("Watermark")),
+            ClaseArtefacto::MarcaAgua
+        );
+        assert_eq!(
+            ClaseArtefacto::desde(Some("Layout"), None),
+            ClaseArtefacto::Disposicion
+        );
+        assert_eq!(ClaseArtefacto::desde(None, None), ClaseArtefacto::Disposicion);
     }
 }

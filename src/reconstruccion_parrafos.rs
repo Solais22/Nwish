@@ -638,8 +638,8 @@ pub(crate) fn lineas_a_parrafos(
             // 1. El nivel es nº componentes − 1: la sangría sola
             // nunca crea un sub-nivel (el caso evolución, lista
             // indentada 1.–6. de un solo nivel, sigue en ilvl 0).
-            // Las viñetas siguen como antes (nivel por sangría,
-            // numId 1).
+            // Las viñetas: nivel por sangría y numId por grupo
+            // (v0.94, R149, marcador medido).
             let (nivel, num_id, inicios) = if marcador.numerada {
                 let c: &[u32] = &marcador.componentes;
                 let prev: &[u32] = &estado.ultimo_comp;
@@ -684,12 +684,39 @@ pub(crate) fn lineas_a_parrafos(
                     estado.x_base = linea.x;
                 }
                 estado.ultimo_tipo = Some(TipoLista::Vineta);
-                (
-                    (((linea.x - estado.x_base) / 36.0).round() as i32)
-                        .clamp(0, 8) as u32,
-                    1,
-                    [None; 3],
-                )
+                // (v0.94, R149) Cada grupo de viñetas lleva su
+                // numId (antes todas compartían el 1): qué pasa —
+                // el marcador medido («-», «▪») salía siempre
+                // •/o/▪ por nivel; por qué — un solo abstractNum
+                // para todas las listas no puede guardar el
+                // marcador de cada una. Grupo nuevo, numId nuevo,
+                // como las numeradas; la continuidad es la misma
+                // de siempre (último tipo viñeta).
+                let nivel = (((linea.x - estado.x_base) / 36.0).round() as i32)
+                    .clamp(0, 8) as u32;
+                // Cambio de marcador en el mismo nivel = otra
+                // lista (guion y luego cuadrado pegados no son
+                // un solo grupo con el primer marcador).
+                let cambio_marca = continua
+                    && estado.vinetas_nivel[nivel as usize].is_some()
+                    && estado.vinetas_nivel[nivel as usize] != marcador.vineta;
+                let num_id = if continua
+                    && !cambio_marca
+                    && estado.ultimo_num_id_vineta != 0
+                {
+                    estado.ultimo_num_id_vineta
+                } else {
+                    let id = estado.siguiente_num_id;
+                    estado.siguiente_num_id += 1;
+                    estado.ultimo_num_id_vineta = id;
+                    estado.vinetas_nivel = [None; 9];
+                    if cambio_marca {
+                        estado.x_base = linea.x;
+                    }
+                    id
+                };
+                estado.vinetas_nivel[nivel as usize] = marcador.vineta;
+                (nivel, num_id, [None; 3])
             };
             let limpia = quitar_marcador(linea, marcador.ancho);
             actual_x_texto = limpia.x;
@@ -716,6 +743,7 @@ pub(crate) fn lineas_a_parrafos(
                 inicios,
                 sangria_texto_pt,
                 colgante_pt,
+                vineta: marcador.vineta,
             });
             actual.push(limpia);
             continue;
@@ -1056,6 +1084,7 @@ pub(crate) fn lineas_a_parrafos(
                             ancla_parrafo: false,
                             anclado: true,
                             espacio_antes_pt: 0.0,
+                            radio_pt: 0.0,
                         },
                         y0,
                     ));
@@ -2304,6 +2333,57 @@ pub(crate) fn oscurecer_corridas_cercanas_a_fondo(
     cambio
 }
 
+/// ¿El resaltado de Word que lleva la corrida es un fondo oscuro
+/// que sobrevive en la salida? (v0.88, R136) Un texto blanco con
+/// resaltado azul o negro se lee sobre el resaltado aunque se quite
+/// la banda; con resaltado amarillo o gris claro, no.
+fn resaltado_oscuro(resaltado: &Option<String>) -> bool {
+    matches!(
+        resaltado.as_deref(),
+        Some(
+            "blue" | "darkBlue" | "darkCyan" | "darkGreen" | "darkMagenta" | "darkRed"
+                | "darkYellow" | "darkGray" | "black" | "red" | "magenta"
+        )
+    )
+}
+
+/// Re-comprobación de contraste tras quitar fondos (v0.88, R136).
+/// Qué pasa: el oscurecimiento de texto claro corre durante la
+/// reconstrucción, cuando la banda, el cuadro o el sombreado aún
+/// existen, y el modo limpio quita esos fondos después sin que nadie
+/// re-compruebe el contraste: el título blanco sobre banda azul
+/// quedaba blanco sobre blanco, pérdida silenciosa. Por qué: el
+/// contraste se comprobaba antes de quitar el fondo y nunca después.
+/// Esta función se llama al final de `normalizar_modo_limpio`, con el
+/// fondo RESULTANTE: `fondo` es el que sobrevive en la salida
+/// (sombreado de celda, relleno de forma) o None si el texto queda
+/// sobre la página blanca (banda eliminada, cuadro desenvuelto,
+/// sombreado de párrafo que el escritor omite en limpio, membrete
+/// llevado a imagen en línea). Oscurece a negro el texto claro
+/// (`es_color_claro`, con su guarda de saturación: el amarillo o
+/// verde vivo se conserva, como en el post-pase de siempre) cuyo
+/// contraste contra ese fondo resultante es < 2:1. Devuelve true si
+/// cambió alguna corrida.
+pub(crate) fn oscurecer_corridas_sobre_fondo_resultante(
+    corridas: &mut [Corrida],
+    fondo: Option<(u8, u8, u8)>,
+) -> bool {
+    let fondo = fondo.unwrap_or((255, 255, 255));
+    let mut cambio = false;
+    for c in corridas.iter_mut() {
+        if let Some(color) = c.color {
+            if es_color_claro(color)
+                && !resaltado_oscuro(&c.resaltado)
+                && contraste(luminancia_relativa(color), luminancia_relativa(fondo)) < 2.0
+            {
+                c.color = None;
+                cambio = true;
+            }
+        }
+    }
+    cambio
+}
+
 /// Post-pase de texto claro sin fondo (v0.21): recorre los bloques de
 /// una página y oscurece el texto claro de cada párrafo, celda o
 /// cuadro de texto que no lleve fondo. El texto claro CON fondo
@@ -2722,6 +2802,135 @@ pub(crate) fn nivel_titulo_por_tamano(tam: f32, tam_cuerpo: f32) -> Option<Estil
     }
 }
 
+/// (v0.93, R144) Evidencia de justificado medida en los bordes,
+/// decidida ANTES que el centrado. Qué pasa: un párrafo justificado
+/// sin última línea corta (todas las líneas llenan el ancho) salía
+/// centrado. Por qué: cada línea llena tiene su centro sobre el
+/// centro del área, así que el centrado se decidía primero y el
+/// justificado (R120) exigía además «no centrado» y una última
+/// línea corta (≥20 pt) con ≥4 líneas. La señal real de la
+/// justificación no es la última línea: son los bordes alineados
+/// entre líneas (izquierdo de la continuación y derecho de las
+/// líneas que no son la última) y, cuando se puede medir, el
+/// estiramiento de los espacios entre palabras. Regla:
+/// - La evidencia se cuenta en líneas LLENAS alineadas: ≥3 líneas
+///   llenas (la última también llena o casi) o el caso clásico de
+///   R120 (≥4 líneas con última corta, ≥3 en referencia) es
+///   justificado. Con última corta y solo 2 líneas llenas la
+///   coincidencia de borde derecho puede ser azar de un texto a la
+///   izquierda: no basta, como ya pedía R120.
+/// - 2 líneas: además la última debe terminar en el borde derecho
+///   común y haber estiramiento medido o llenado del área (con dos
+///   líneas el borde derecho «común» de la primera es trivial y un
+///   par a la izquierda puede coincidir por azar).
+/// - Guarda de verso: líneas del mismo ancho con márgenes reales
+///   simétricos a ambos lados del área y sin estiramiento medido
+///   son un bloque centrado, no justificado; el centrado real es
+///   el de márgenes simétricos. Si hay estiramiento, manda el
+///   justificado aunque la columna vaya centrada en la página.
+/// El tamaño se acota al cuerpo (≤13 pt, o el cuerpo medido de la
+/// página): un título grande de líneas llenas no es cuerpo
+/// justificado.
+fn evidencia_justificado(
+    lineas: &[Linea],
+    tam_max: f32,
+    tam_cuerpo_pagina: f32,
+    es_referencia: bool,
+    area_izq: f32,
+    area_der: f32,
+) -> bool {
+    if lineas.len() < 2
+        || !(tam_max <= 13.0
+            || (tam_cuerpo_pagina > 0.0 && tam_max <= tam_cuerpo_pagina + 0.5))
+    {
+        return false;
+    }
+    let x0_linea = |l: &Linea| {
+        l.fragmentos.iter().map(|f| f.x).fold(f32::INFINITY, f32::min)
+    };
+    let x1_linea = |l: &Linea| {
+        l.fragmentos.iter().map(|f| f.x + f.ancho).fold(0.0f32, f32::max)
+    };
+    let x0s: Vec<f32> = lineas.iter().map(x0_linea).collect();
+    let x1s: Vec<f32> = lineas.iter().map(x1_linea).collect();
+    if x0s.iter().any(|x| !x.is_finite()) {
+        return false;
+    }
+    // Borde izquierdo: la continuación comparte x0 (≤2,5 pt); la
+    // primera puede llevar sangría de primera línea o colgante de
+    // referencia (≤25 pt a un lado u otro, como en R120).
+    let cont = &x0s[1..];
+    let x0_min = cont.iter().copied().fold(f32::INFINITY, f32::min);
+    let x0_max = cont.iter().copied().fold(0.0f32, f32::max);
+    if x0_max - x0_min > 2.5 || (x0s[0] - x0_min).abs() > 25.0 {
+        return false;
+    }
+    // Borde derecho: las líneas que no son la última comparten x1
+    // (≤2 pt). La última puede acabar corta, alineada o casi: eso
+    // ya no decide.
+    let no_ult = &x1s[..x1s.len() - 1];
+    let x1_min = no_ult.iter().copied().fold(f32::INFINITY, f32::min);
+    let x1_max = no_ult.iter().copied().fold(0.0f32, f32::max);
+    let ancho = x1_max - x0_min;
+    if x1_max - x1_min > 2.0 || ancho <= 140.0 {
+        return false;
+    }
+    // Estiramiento de espacios: huecos entre fragmentos vecinos de
+    // la misma línea en rango de espacio de palabra (0,5 pt a
+    // 3×tamaño; más es columna o tabulación). El espacio natural
+    // ronda 0,25–0,33 em; mediana >0,40 em es espacio estirado
+    // por la justificación. Solo evidencia positiva: si la línea
+    // viene en un solo fragmento no hay hueco que medir.
+    let mut huecos: Vec<f32> = Vec::new();
+    for l in lineas {
+        let mut frags: Vec<&crate::pdf_entrada::Fragmento> =
+            l.fragmentos.iter().collect();
+        frags.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        for par in frags.windows(2) {
+            let hueco = par[1].x - (par[0].x + par[0].ancho);
+            if hueco > 0.5 && hueco < 3.0 * tam_max.max(1.0) {
+                huecos.push(hueco);
+            }
+        }
+    }
+    huecos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let estiramiento = huecos.len() >= 4
+        && huecos[huecos.len() / 2] > 0.40 * tam_max.max(1.0);
+    // Márgenes simétricos reales: el bloque deja holgura parecida
+    // (>8 pt) a ambos lados del área. Sin estiramiento medido eso
+    // es un bloque centrado (verso de igual ancho), no justificado.
+    let x1_bloque = x1s.iter().copied().fold(0.0f32, f32::max);
+    let holgura_izq = x0_min.min(x0s[0]) - area_izq;
+    let holgura_der = area_der - x1_bloque;
+    let simetricos_reales = holgura_izq > 8.0
+        && holgura_der > 8.0
+        && (holgura_izq - holgura_der).abs() <= 3.0;
+    if simetricos_reales && !estiramiento {
+        // Excepción clásica: última línea corta pegada al borde
+        // izquierdo común (su x0 es el del bloque, no el simétrico
+        // de una línea corta centrada).
+        let ultima_corta_izquierda = x1_max - x1s[x1s.len() - 1] >= 20.0
+            && (x0s[x0s.len() - 1] - x0_min).abs() <= 2.5;
+        if !ultima_corta_izquierda {
+            return false;
+        }
+    }
+    // Última corta: solo vale el caso clásico (≥4 líneas, ≥3 en
+    // referencia); sin última corta, 3 líneas llenas alineadas ya
+    // son evidencia suficiente y no se exige la corta.
+    if x1_max - x1s[x1s.len() - 1] >= 20.0 {
+        return lineas.len() >= 4 || (es_referencia && lineas.len() >= 3);
+    }
+    if lineas.len() >= 3 {
+        return true;
+    }
+    // Dos líneas: la última también termina en el borde derecho y
+    // hay estiramiento o el bloque llena el área de lado a lado.
+    let ultima_alineada = (x1s[1] - x1s[0]).abs() <= 2.0;
+    let llena_area = holgura_izq <= 3.0 && holgura_der <= 3.0;
+    ultima_alineada && (estiramiento || llena_area)
+}
+
 pub(crate) fn parrafo_de_lineas(
     lineas: &[Linea],
     lista: Option<Lista>,
@@ -2977,9 +3186,9 @@ pub(crate) fn parrafo_de_lineas(
     // [36.5, 770.6], centro 403.55; página 396) y juzgar contra la
     // página dejaba los roles del cierre («SECRETARIA DE...», centro
     // 390,55) como «centrados» cuando se renderizan a 403,75, 13 pt
-    // a la derecha. Un párrafo justificado no cumple (su última línea
-    // es corta y va a la izquierda), y una línea que llena todo el
-    // ancho se ve igual centrada que a la izquierda.
+    // a la derecha. Un párrafo justificado ya quedó decidido antes
+    // (R144): sus líneas llenas tienen el centro sobre el del área
+    // y sin esa guarda salían centradas.
     let centro_linea = |l: &Linea| -> (f32, f32) {
         let x0 = l.fragmentos.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
         let x1 = l
@@ -2996,7 +3205,20 @@ pub(crate) fn parrafo_de_lineas(
     let area_der = centro_pagina * 2.0 - margenes.1;
     let area_centro = (area_izq + area_der) / 2.0;
     let area_ancho = (area_der - area_izq).max(1.0);
-    let centrado_pagina = centro_pagina > 0.0
+    // (v0.93, R144) El justificado se decide antes que el centrado:
+    // una línea que llena el ancho tiene el centro sobre el centro
+    // del área y parecía centrada; con bordes alineados entre
+    // líneas es justificada, acabe o no en línea corta.
+    let justificado = evidencia_justificado(
+        lineas,
+        tam_max,
+        tam_cuerpo_pagina,
+        estilo == Estilo::Referencia,
+        area_izq,
+        area_der,
+    );
+    let centrado_pagina = !justificado
+        && centro_pagina > 0.0
         && !lineas.is_empty()
         && lineas
             .iter()
@@ -3028,7 +3250,7 @@ pub(crate) fn parrafo_de_lineas(
     let mut centrado_area = false;
     let mut sangria_centro_izq: Option<f32> = None;
     let mut sangria_centro_der: Option<f32> = None;
-    if !centrado_pagina && centro_pagina > 0.0 && !lineas.is_empty() {
+    if !justificado && !centrado_pagina && centro_pagina > 0.0 && !lineas.is_empty() {
         let desplazamiento = (centro_medio - area_centro).abs();
         // (v0.46, R3) La línea ancha solo se centra por ajuste si no
         // toca ningún margen: un renglón de cuerpo empieza en el
@@ -3080,7 +3302,7 @@ pub(crate) fn parrafo_de_lineas(
     // dentro. Y un ítem de lista nunca es un bloque de firmas: su
     // sangría francesa hace variar las x0 y burlaba la guarda.
     let mut centrado_mitad: Option<(bool, f32, f32)> = None;
-    if !centrado_pagina && !centrado_area && centro_pagina > 0.0 && !lineas.is_empty() {
+    if !justificado && !centrado_pagina && !centrado_area && centro_pagina > 0.0 && !lineas.is_empty() {
         let x0_min = lineas
             .iter()
             .flat_map(|l| l.fragmentos.iter().map(|f| f.x))
@@ -3127,7 +3349,8 @@ pub(crate) fn parrafo_de_lineas(
     // centrar sin sangría antes que dejarla a la izquierda: se
     // renderiza en el centro del área, a ≤8 pt del medido, en una
     // sola línea.
-    let centrado_rescate = !centrado_pagina
+    let centrado_rescate = !justificado
+        && !centrado_pagina
         && !centrado_area
         && centrado_mitad.is_none()
         && centro_pagina > 0.0
@@ -3137,6 +3360,7 @@ pub(crate) fn parrafo_de_lineas(
     // francesa desplaza el centro medio y el rescate lo centraba
     // (primer ítem del demo con jc=center y el número corrido).
     let centrado = lista.is_none()
+        && !justificado
         && (centrado_pagina || centrado_area || centrado_mitad.is_some() || centrado_rescate);
     // Sangrías del centrado (área o mitad): estrechan la caja para
     // que el centro renderizado sea el medido.
@@ -3254,36 +3478,14 @@ pub(crate) fn parrafo_de_lineas(
             sombreado
         }
     };
-    // (v0.84, R120) Justificado y sangría francesa medidos: qué
-    // pasa — el PDF justifica el cuerpo y sangra las referencias,
-    // y el Word salía todo a la izquierda (jc both: 0 en el
-    // pesado), con renglones que rinden menos. Justificado si los
-    // renglones que no son el último comparten borde derecho
-    // (≤2,5 pt) y la continuación comparte borde izquierdo; la
-    // francesa de la referencia es continuación − primera línea.
+    // (v0.84, R120; v0.93, R144) El justificado ya se decidió
+    // arriba, antes que el centrado, por bordes alineados y
+    // estiramiento de espacios (`evidencia_justificado`), sin
+    // exigir última línea corta. Aquí solo queda la sangría
+    // francesa de la referencia: continuación − primera línea.
     let x0_linea = |l: &Linea| {
         l.fragmentos.iter().map(|f| f.x).fold(f32::INFINITY, f32::min)
     };
-    let x1_linea = |l: &Linea| {
-        l.fragmentos.iter().map(|f| f.x + f.ancho).fold(0.0f32, f32::max)
-    };
-    let justificado = !centrado
-        && (lineas.len() >= 4 || (estilo == Estilo::Referencia && lineas.len() >= 3))
-        && tam_max <= 13.0
-        && {
-            let cont = &lineas[1..];
-            let x0_min = cont.iter().map(|l| x0_linea(l)).fold(f32::INFINITY, f32::min);
-            let x0_max = cont.iter().map(|l| x0_linea(l)).fold(0.0f32, f32::max);
-            let no_ult = &lineas[..lineas.len() - 1];
-            let x1_min = no_ult.iter().map(|l| x1_linea(l)).fold(f32::INFINITY, f32::min);
-            let x1_max = no_ult.iter().map(|l| x1_linea(l)).fold(0.0f32, f32::max);
-            let ancho = x1_max - x0_min;
-            x0_max - x0_min <= 2.5
-                && x1_max - x1_min <= 2.0
-                && x1_max - x1_linea(lineas.last().unwrap()) >= 20.0
-                && ancho > 140.0
-                && (x0_linea(&lineas[0]) - x0_min).abs() <= 25.0
-        };
     let colgante_pt = if estilo == Estilo::Referencia && lineas.len() >= 2 {
         let mut cont: Vec<f32> = lineas[1..].iter().map(|l| x0_linea(l)).collect();
         cont.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -3706,6 +3908,7 @@ pub(crate) fn bloque_dos_columnas(
         filas: vec![celdas],
         // El bloque de firmas no tiene bordes dibujados en el PDF.
         con_bordes: false,
+        bordes_medidos: None,
         titulo: None,
         // Una sola fila: no hay paso entre filas que medir; el relleno
         // queda en 0 (no se inventa).
@@ -3842,6 +4045,8 @@ mod tests {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -4144,6 +4349,7 @@ mod tests {
                 inicios: [None; 3],
                 sangria_texto_pt: -1.0,
                 colgante_pt: -1.0,
+                vineta: None,
             });
         }
         assert_eq!(partir_capitular(b, 100.0).len(), 1);
@@ -4197,6 +4403,8 @@ mod tests {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -4244,6 +4452,8 @@ mod tests {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -4385,6 +4595,8 @@ mod tests {
             ultimos_nivel: [None; 3],
             primeros: [None; 3],
             siguiente_num_id: 2,
+            ultimo_num_id_vineta: 0,
+            vinetas_nivel: [None; 9],
             x_base: 0.0,
         };
         let mut muestras_paso = Vec::new();
@@ -4439,6 +4651,8 @@ mod tests {
             ultimos_nivel: [None; 3],
             primeros: [None; 3],
             siguiente_num_id: 2,
+            ultimo_num_id_vineta: 0,
+            vinetas_nivel: [None; 9],
             x_base: 0.0,
         };
         let mut muestras_paso = Vec::new();
@@ -4560,6 +4774,8 @@ mod tests {
             ultimos_nivel: [None; 3],
             primeros: [None; 3],
             siguiente_num_id: 2,
+            ultimo_num_id_vineta: 0,
+            vinetas_nivel: [None; 9],
             x_base: 0.0,
         };
         let mut muestras_paso = Vec::new();
@@ -4623,6 +4839,8 @@ mod tests {
             ultimos_nivel: [None; 3],
             primeros: [None; 3],
                 siguiente_num_id: 2,
+                ultimo_num_id_vineta: 0,
+                vinetas_nivel: [None; 9],
                 x_base: 0.0,
             };
             let mut muestras_paso = Vec::new();
@@ -4666,6 +4884,8 @@ mod tests {
             ultimos_nivel: [None; 3],
             primeros: [None; 3],
             siguiente_num_id: 2,
+            ultimo_num_id_vineta: 0,
+            vinetas_nivel: [None; 9],
             x_base: 0.0,
         };
         let mut muestras_paso = Vec::new();
@@ -4890,6 +5110,139 @@ mod tests {
         }
     }
 
+    fn alineacion_r144(b: &Bloque) -> (bool, bool) {
+        match b {
+            Bloque::Parrafo {
+                centrado,
+                justificado,
+                ..
+            } => (*centrado, *justificado),
+            _ => panic!("se esperaba párrafo"),
+        }
+    }
+
+    #[test]
+    fn r144_justificado_sin_ultima_corta_no_es_centrado() {
+        // (v0.93, R144) Cuatro líneas que llenan el área [53, 561]
+        // sin última corta: su centro es el del área (307) y antes
+        // salían centradas; con bordes alineados es justificado.
+        let lineas: Vec<Linea> = (0..4)
+            .map(|i| {
+                linea_frag(
+                    "texto de cuerpo que llena el renglón completo",
+                    53.0,
+                    100.0 + 13.0 * i as f32,
+                    10.0,
+                    508.0,
+                    false,
+                )
+            })
+            .collect();
+        let bloques = bloques_r10(&lineas, 10.0);
+        assert_eq!(alineacion_r144(&bloques[0].0), (false, true));
+        // Con última corta sigue justificado (el caso clásico).
+        let lineas: Vec<Linea> = (0..4)
+            .map(|i| {
+                linea_frag(
+                    "texto de cuerpo que llena el renglón completo",
+                    53.0,
+                    100.0 + 13.0 * i as f32,
+                    10.0,
+                    if i < 3 { 508.0 } else { 200.0 },
+                    false,
+                )
+            })
+            .collect();
+        let bloques = bloques_r10(&lineas, 10.0);
+        assert_eq!(alineacion_r144(&bloques[0].0), (false, true));
+        // Tres líneas llenas también: ya no se exigen cuatro.
+        let bloques = bloques_r10(&lineas[..3], 10.0);
+        assert_eq!(alineacion_r144(&bloques[0].0), (false, true));
+        // Control: tres líneas con última corta son solo dos líneas
+        // llenas; la coincidencia de borde puede ser azar de un
+        // texto a la izquierda y no basta (umbral de R120).
+        let lineas = vec![
+            linea_frag("texto de cuerpo que llena el renglón completo", 53.0, 100.0, 10.0, 508.0, false),
+            linea_frag("texto de cuerpo que llena el renglón completo", 53.0, 113.0, 10.0, 508.0, false),
+            linea_frag("cierre corto.", 53.0, 126.0, 10.0, 200.0, false),
+        ];
+        let bloques = bloques_r10(&lineas, 10.0);
+        assert_eq!(alineacion_r144(&bloques[0].0), (false, false));
+    }
+
+    #[test]
+    fn r144_centrado_real_e_izquierda_no_son_justificado() {
+        // Centrado real: anchos distintos, márgenes simétricos
+        // sobre el centro del área (307), x0 variable.
+        let lineas = vec![
+            linea_frag("primera línea centrada del bloque", 157.0, 100.0, 10.0, 300.0, false),
+            linea_frag("segunda más corta", 207.0, 113.0, 10.0, 200.0, false),
+            linea_frag("tercera línea del bloque centrado", 177.0, 126.0, 10.0, 260.0, false),
+        ];
+        let bloques = bloques_r10(&lineas, 10.0);
+        assert_eq!(alineacion_r144(&bloques[0].0), (true, false));
+        // Verso centrado de igual ancho: bordes alineados pero
+        // márgenes reales simétricos (104 pt a cada lado) y sin
+        // estiramiento: centrado, no justificado.
+        let lineas: Vec<Linea> = (0..3)
+            .map(|i| {
+                linea_frag(
+                    "verso del mismo ancho siempre",
+                    157.0,
+                    100.0 + 13.0 * i as f32,
+                    10.0,
+                    300.0,
+                    false,
+                )
+            })
+            .collect();
+        let bloques = bloques_r10(&lineas, 10.0);
+        assert_eq!(alineacion_r144(&bloques[0].0), (true, false));
+        // A la izquierda: borde izquierdo común, derecho variable.
+        let lineas = vec![
+            linea_frag("texto a la izquierda que casi llena", 53.0, 100.0, 10.0, 460.0, false),
+            linea_frag("segunda línea también a la izquierda", 53.0, 113.0, 10.0, 430.0, false),
+            linea_frag("tercera línea del párrafo izquierdo", 53.0, 126.0, 10.0, 470.0, false),
+            linea_frag("cierre corto.", 53.0, 139.0, 10.0, 120.0, false),
+        ];
+        let bloques = bloques_r10(&lineas, 10.0);
+        assert_eq!(alineacion_r144(&bloques[0].0), (false, false));
+    }
+
+    #[test]
+    fn r144_dos_lineas_justificado_solo_con_estiramiento() {
+        // Dos líneas llenas con espacios estirados (huecos de 8 pt
+        // a cuerpo 10): justificado. Sin estiramiento ni llenado
+        // del área, dos líneas de igual ancho no bastan.
+        let linea_palabras = |y: f32, hueco: f32| {
+            let mut frags = Vec::new();
+            let mut x = 53.0;
+            for _ in 0..7 {
+                frags.push(frag_lista("palabra", x, y, 10.0, 64.0));
+                x += 64.0 + hueco;
+            }
+            // Última palabra hasta el borde derecho común (561).
+            frags.push(frag_lista("cierre", x, y, 10.0, 561.0 - x));
+            Linea {
+                fragmentos: frags,
+                x: 53.0,
+                y,
+                tamano: 10.0,
+                capitular: None,
+            }
+        };
+        let bloques = bloques_r10(&[linea_palabras(100.0, 8.0), linea_palabras(113.0, 8.0)], 10.0);
+        assert_eq!(alineacion_r144(&bloques[0].0), (false, true));
+        // Control: dos líneas iguales sin estiramiento y sin
+        // llenar el área (borde derecho en 513, holgura 48).
+        let lineas = vec![
+            linea_frag("texto de cuerpo que llena el renglón", 53.0, 100.0, 10.0, 460.0, false),
+            linea_frag("texto de cuerpo que llena el renglón", 53.0, 113.0, 10.0, 460.0, false),
+        ];
+        let bloques = bloques_r10(&lineas, 10.0);
+        assert_eq!(alineacion_r144(&bloques[0].0), (false, false));
+    }
+
     #[test]
     fn r18_referencias_se_agrupan_con_estilo_referencia() {
         // (v0.61, R18) Dos entradas de bibliografía en una columna:
@@ -5013,6 +5366,8 @@ mod tests {
             ultimos_nivel: [None; 3],
             primeros: [None; 3],
             siguiente_num_id: 2,
+            ultimo_num_id_vineta: 0,
+            vinetas_nivel: [None; 9],
             x_base: 0.0,
         };
         let mut muestras_paso = Vec::new();
@@ -5073,6 +5428,8 @@ mod tests {
             ultimos_nivel: [None; 3],
             primeros: [None; 3],
             siguiente_num_id: 2,
+            ultimo_num_id_vineta: 0,
+            vinetas_nivel: [None; 9],
             x_base: 0.0,
         };
         let mut muestras_paso = Vec::new();
@@ -5393,7 +5750,7 @@ mod tests {
         let l3 = linea_frag("types.", 66.97, 324.0, 10.0, 300.0, false);
         let b = parrafo_de_lineas(
             &[l1, l2, l3],
-            Some(Lista { num_id: 1, nivel: 0, inicios: [None, None, None], sangria_texto_pt: -1.0, colgante_pt: -1.0 }),
+            Some(Lista { num_id: 1, nivel: 0, inicios: [None, None, None], sangria_texto_pt: -1.0, colgante_pt: -1.0, vineta: None }),
             396.0,
             &[],
             &[],
@@ -5430,7 +5787,7 @@ mod tests {
         let l = linea_frag("Nota corta.", 126.25, 300.0, 10.0, 180.0, false);
         let b = parrafo_de_lineas(
             std::slice::from_ref(&l),
-            Some(Lista { num_id: 1, nivel: 0, inicios: [None, None, None], sangria_texto_pt: -1.0, colgante_pt: -1.0 }),
+            Some(Lista { num_id: 1, nivel: 0, inicios: [None, None, None], sangria_texto_pt: -1.0, colgante_pt: -1.0, vineta: None }),
             396.0,
             &[],
             &[],
@@ -5672,7 +6029,7 @@ mod tests {
             y: 611.0,
             x0: 36.6,
             x1: 770.6,
-        }];
+         color: None, grosor_pt: 0.0 }];
         assert!(
             bloque_dos_columnas(&[nombre, cargo], 792.0, &Config::default(), &reglas)
                 .is_none(),
@@ -5687,6 +6044,8 @@ mod tests {
             ultimos_nivel: [None; 3],
             primeros: [None; 3],
             siguiente_num_id: 2,
+            ultimo_num_id_vineta: 0,
+            vinetas_nivel: [None; 9],
             x_base: 0.0,
         };
         let mut muestras_paso = Vec::new();

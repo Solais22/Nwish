@@ -45,6 +45,11 @@ pub struct Lista {
     /// (texto − marcador). -1 = no medida (manda la numeración).
     pub sangria_texto_pt: f32,
     pub colgante_pt: f32,
+    /// (v0.94, R149) Carácter de viñeta medido en el PDF para este
+    /// ítem («-», «▪», «•»...), normalizado desde el área privada
+    /// (F0B7→•, F0A7→▪, 0x7F→•). None = numerada o viñeta sin
+    /// medir (manda el ciclo •/o/▪ del escritor).
+    pub vineta: Option<char>,
 }
 
 /// Fusión vertical de celda.
@@ -256,6 +261,24 @@ impl ElementoFila {
 /// Word se cierra el espacio que el PDF sí tenía (la portada del
 /// Cosmos: 20 pt entre el panel gris y la foto).
 
+/// Un borde de tabla medido del PDF (v0.92, R141): color y grosor
+/// reales de la línea dibujada.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BordeMedido {
+    pub color: (u8, u8, u8),
+    pub grosor_pt: f32,
+}
+
+/// Bordes medidos por orientación: las horizontales mandan en
+/// top/bottom/insideH y las verticales en left/right/insideV. Una
+/// orientación sin rejilla dibujada (booktabs: solo horizontales)
+/// queda None y sale sin borde en esa orientación.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BordesMedidos {
+    pub horizontal: Option<BordeMedido>,
+    pub vertical: Option<BordeMedido>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Bloque {
     Parrafo {
@@ -271,8 +294,10 @@ pub enum Bloque {
         /// Texto centrado en la página (todas las líneas centradas
         /// sobre el centro de la página). Se escribe jc=center.
         centrado: bool,
-        /// (v0.84, R120) Justificado medido: los renglones que no
-        /// son el último comparten borde derecho. jc=both.
+        /// (v0.84, R120; v0.93, R144) Justificado medido: bordes
+        /// alineados entre líneas (y estiramiento de espacios si
+        /// se mide), sin exigir última línea corta; se decide
+        /// antes que el centrado. jc=both.
         justificado: bool,
         /// (v0.84, R120) Sangría francesa medida (continuación −
         /// primera línea, pt) en referencias. 0 = la del estilo.
@@ -355,6 +380,12 @@ pub enum Bloque {
         /// tabla sale sin bordes (tblBorders none): una tabla de firmas
         /// sin líneas no debe salir con la rejilla de TableGrid.
         con_bordes: bool,
+        /// (v0.92, R141) Color y grosor MEDIDOS de la rejilla dibujada
+        /// (dominante por longitud en cada orientación). None = la
+        /// tabla no trae rejilla medida (detectada por alineación o
+        /// sintética): el escritor usa el gris de siempre solo en ese
+        /// caso, nunca sobre un borde medido.
+        bordes_medidos: Option<BordesMedidos>,
         /// Fila de título combinada (una sola celda con gridSpan = nº
         /// de columnas) que en el PDF va como línea suelta justo antes
         /// de la tabla: se escribe como primera fila de la tabla, sin
@@ -626,6 +657,10 @@ pub enum Bloque {
         /// escribe `espaciado_alrededor_imagenes`, como a las
         /// imágenes y formas en línea). 0.0 = sin medir.
         espacio_antes_pt: f32,
+        /// (v0.94, R145) Radio de esquina medido del rectángulo
+        /// que encierra el texto (panel redondeado): sale
+        /// roundRect con ese adj. 0.0 = esquinas vivas.
+        radio_pt: f32,
     },
     /// Cambio de formato de hoja: la sección que termina aquí tenía
     /// este tamaño (la siguiente empieza con otro). El escritor emite

@@ -1333,15 +1333,21 @@ pub fn lineas_pdf(paginas: &[PaginaExtraida], config: &Config) -> Vec<LineaPdf> 
             }
         }
         for linea in &mut lineas {
-            linea.sort_by(|a, b| {
-                a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
-            });
+            // (v0.90, R138/R139) Mismo orden de lectura que la
+            // reconstrucción: sin entrelazar el glifo de respaldo
+            // ni pasar el árabe a orden lógico, la línea del PDF
+            // no casa con su párrafo del Word y VERA la declara
+            // sin correspondencia aunque esté en su sitio.
+            let y_linea = linea[0].y;
+            let mut linea: Vec<Fragmento> =
+                linea.iter().map(|f| (*f).clone()).collect();
+            crate::lineas::ordenar_fragmentos_linea(&mut linea);
             // (v0.67, R47) Tracking de la línea fuera del hueco.
-            let seguimiento = crate::lineas::seguimiento_linea_refs(linea);
+            let seguimiento = crate::lineas::seguimiento_linea(&linea);
             let mut texto = String::new();
             for (k, f) in linea.iter().enumerate() {
                 if k > 0 {
-                    let prev = linea[k - 1];
+                    let prev = &linea[k - 1];
                     if crate::lineas::hueco_entre(prev, f)
                         > seguimiento + config.espacio_factor * f.tamano
                         && !texto.ends_with(char::is_whitespace)
@@ -1390,7 +1396,7 @@ pub fn lineas_pdf(paginas: &[PaginaExtraida], config: &Config) -> Vec<LineaPdf> 
                 texto,
                 x,
                 x1,
-                y: linea[0].y,
+                y: y_linea,
                 tamano,
                 pagina: p.numero as usize,
                 fragmentos,
@@ -4832,6 +4838,7 @@ fn aplicar_ajustes(doc: &mut DocumentoSalida, ajustes: Vec<Ajuste>, resumen: &mu
                         ancla_parrafo: false,
                         anclado: true,
                         espacio_antes_pt: 0.0,
+                        radio_pt: 0.0,
                     });
                 }
                 doc.bloques.splice(idx..=idx, nuevos);
@@ -4961,6 +4968,7 @@ fn aplicar_ajustes(doc: &mut DocumentoSalida, ajustes: Vec<Ajuste>, resumen: &mu
                 ancla_parrafo: true,
                 anclado: true,
                 espacio_antes_pt: 0.0,
+                radio_pt: 0.0,
             };
             let destino = if idx_parrafo < idx_figura {
                 idx_figura
@@ -5503,6 +5511,7 @@ mod pruebas {
             encabezado: None,
             filas: vec![],
             con_bordes: true,
+            bordes_medidos: None,
             titulo: None,
             medidas_fila: vec![],
             relleno_vertical_pt: 0.0,
@@ -5682,6 +5691,7 @@ mod pruebas {
                 ],
             ],
             con_bordes: true,
+            bordes_medidos: None,
             titulo: None,
             medidas_fila: vec![(160.0, 1, 11.0), (190.0, 1, 11.0), (220.0, 1, 11.0)],
             relleno_vertical_pt: 0.0,
@@ -5733,6 +5743,7 @@ mod pruebas {
                 ],
             ],
             con_bordes: true,
+            bordes_medidos: None,
             titulo: None,
             medidas_fila: vec![],
             relleno_vertical_pt: 0.0,
@@ -5766,6 +5777,7 @@ mod pruebas {
                 ],
             ],
             con_bordes: true,
+            bordes_medidos: None,
             titulo: None,
             medidas_fila: vec![],
             relleno_vertical_pt: 0.0,
@@ -5892,6 +5904,7 @@ mod pruebas {
                 encabezado: None,
                 filas: vec![],
                 con_bordes: true,
+                bordes_medidos: None,
                 titulo: None,
                 medidas_fila: vec![],
                 relleno_vertical_pt: 0.0,

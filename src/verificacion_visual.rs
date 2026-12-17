@@ -51,6 +51,10 @@ pub struct PaginaVisual {
     pub imagenes_docx: usize,
     /// Puntuación 0..100 (50% palabras, 30% colores, 20% imágenes).
     pub puntuacion: f32,
+    /// Página perdida según el denominador independiente
+    /// (v0.91, R140): declarada en el original y sin contenido
+    /// legible; puntúa 0 aunque salga vacía en ambos lados.
+    pub perdida_independiente: bool,
 }
 
 /// Resultado de la verificación visual de todo el documento.
@@ -661,6 +665,7 @@ pub fn verificar_visual(
             imagenes_pdf,
             imagenes_docx,
             puntuacion,
+            perdida_independiente: false,
         });
         i = j;
     }
@@ -906,6 +911,8 @@ mod pruebas_verificacion_visual {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 

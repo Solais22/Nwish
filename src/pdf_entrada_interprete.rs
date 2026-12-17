@@ -7,10 +7,10 @@
 use lopdf::{Dictionary, Document, Object};
 use std::collections::HashMap;
 use crate::pdf_entrada::{
-    Degradado, DibujoVectorial, FormatoImagen, Fragmento, ImagenExtraida, LineaFina,
-    ReglaHorizontal, ReglaVertical, Relleno, colapsar_espacios, es_operador_conocido,
-    fuente_pendiente, mcid_de_pila, oc_visible_de_pila, tamano_mas_frecuente_doc,
-    texto_de_array_palabras,
+    ClaseArtefacto, ConteosArtefacto, Degradado, DibujoVectorial, FormatoImagen, Fragmento,
+    ImagenExtraida, LineaFina, ReglaHorizontal, ReglaVertical, Relleno, colapsar_espacios,
+    es_operador_conocido, fuente_pendiente, mcid_de_pila, oc_visible_de_pila,
+    tamano_mas_frecuente_doc, texto_de_array_palabras,
 };
 use crate::pdf_entrada_color::{
     EspacioColorResuelto, ExtGState, cmyk_a_rgb_f32, color_desde_sc, componentes_de,
@@ -28,6 +28,46 @@ use crate::pdf_entrada_texto::{
 use crate::pdf_entrada_dibujos::{Trazo, clasificar_forma, dibujo_consumido};
 use crate::pdf_entrada_imagenes::{decodificar_imagen, decodificar_imagen_datos};
 use crate::pdf_reparacion::{dict_get, nombre_a_str, resolver};
+
+/// Cota global de memoria (v0.95, R150; punto 9 de la auditoría
+/// v0.86). Qué pasa: un stream diminuto puede expandirse a millones
+/// de operadores `(a) Tj` y cada uno materializa un `Fragmento`
+/// (la auditoría midió 5,9 GB; nuestro sintético de 3 millones
+/// aborta por asignación con RSS de 2,1 GB en v0.94). Por qué: el
+/// tope de 512 MB por stream descomprimido acota los bytes de
+/// entrada, no los elementos que el intérprete genera con ellos.
+/// La cota cuenta elementos generados (fragmentos, imágenes,
+/// reglas, rellenos, líneas, degradados, dibujos, segmentos del
+/// trazado y entradas de las pilas de estado) por página y por
+/// documento, más los bytes de texto de los fragmentos del
+/// documento. Al alcanzarla se deja de procesar el resto de la
+/// página y la degradación se declara en el reporte (E009) y en
+/// el denominador del verificador: nunca silencio ni OOM. Los
+/// topes quedan muy por encima de un documento legítimo denso:
+/// la página más densa de los seis documentos de control genera
+/// 1.724 elementos y el documento más pesado 11.285 en total, y
+/// una página sintética densa de 4.000 fragmentos no se degrada.
+/// El tope por página también acota el tiempo: la reconstrucción
+/// de 10.000 fragmentos en un mismo renglón tarda ~17 s medidos
+/// (crece cuadrático), así que un tope mayor dejaría la bomba
+/// viva como cuelgue aunque la memoria quedara acotada.
+pub(crate) const MAX_ELEMENTOS_PAGINA: usize = 10_000;
+/// Puntos de trazado/polilínea por página: el detalle vectorial
+/// legítimo (un mapa, un logo) trae muchos más puntos que
+/// elementos estructurados, así que lleva su propio tope.
+pub(crate) const MAX_PUNTOS_PAGINA: usize = 100_000;
+pub(crate) const MAX_ELEMENTOS_DOCUMENTO: usize = 1_000_000;
+pub(crate) const MAX_TEXTO_DOCUMENTO: usize = 16_000_000;
+/// Texto acumulado por un solo operador Tj/TJ: una línea legítima
+/// mide miles de caracteres, no cientos de miles.
+pub(crate) const MAX_TEXTO_OPERADOR: usize = 262_144;
+/// Form XObjects anidados: un formulario que se invoca a sí mismo
+/// (directa o indirectamente) no debe agotar la pila del proceso.
+pub(crate) const MAX_FORMAS_ANIDADAS: usize = 32;
+/// Bytes de imagen retenidos en todo el documento (R150): un
+/// `Do` repetido sobre la misma imagen grande clona sus datos en
+/// cada colocación; el tope por stream no acota la suma.
+pub(crate) const MAX_BYTES_IMAGEN_DOCUMENTO: usize = 512 * 1024 * 1024;
 
 pub(crate) struct Interprete<'a> {
     pub(crate) doc: &'a Document,
@@ -64,6 +104,13 @@ pub(crate) struct Interprete<'a> {
     /// Propiedades de contenido marcado de la página (/Properties):
     /// nombre -> MCID (v0.14). Los BDC con nombre buscan aquí su MCID.
     pub(crate) propiedades: HashMap<String, u32>,
+    /// Propiedades de artefacto con nombre (/Properties, v0.87
+    /// R135): nombre -> clase leída de /Type y /Subtype, para los
+    /// `/Artifact /Nombre BDC` sin dict en línea.
+    pub(crate) propiedades_artefacto: HashMap<String, ClaseArtefacto>,
+    /// Conteos de artefactos de la página (v0.87, R135): lo
+    /// conservado por ser encabezado/pie y lo descartado por clase.
+    pub(crate) artefactos: ConteosArtefacto,
     /// Sombreados de los recursos (nombre -> color dominante).
     pub(crate) sombreados: HashMap<String, (u8, u8, u8)>,
     /// Patrones de sombreado de los recursos (nombre -> color dominante).
@@ -162,6 +209,25 @@ pub(crate) struct Interprete<'a> {
     /// un id de objeto sintético único (u32::MAX - n, 0) para que la
     /// deduplicación por id no las confunda entre sí.
     pub(crate) contador_inline: u32,
+    /// Cota de memoria alcanzada en esta página (v0.95, R150): se
+    /// dejó de procesar el resto del contenido y se declara.
+    pub(crate) cota_excedida: bool,
+    /// Elementos ya generados por las páginas anteriores (v0.95,
+    /// R150): la cota de documento es global, no por página.
+    pub(crate) elementos_previos: usize,
+    /// Bytes de texto ya generados por las páginas anteriores.
+    pub(crate) texto_previo: usize,
+    /// Bytes de texto de los fragmentos de esta página.
+    pub(crate) texto_pagina: usize,
+    /// Profundidad actual de Form XObjects anidados (R150).
+    pub(crate) profundidad_formas: usize,
+    /// Puntos de polilínea ya retenidos en dibujos de esta página
+    /// (R150): un trazado pintado pasa a dibujo y su trazado se
+    /// vacía, así que los puntos retenidos cuentan aparte.
+    pub(crate) puntos_dibujos: usize,
+    /// Bytes de imagen ya retenidos (páginas anteriores / esta).
+    pub(crate) bytes_imagenes_previos: usize,
+    pub(crate) bytes_imagenes_pagina: usize,
 }
 
 // (v0.41) Este grupo vive ahora en `crate::pdf_entrada_dibujos`.
@@ -184,6 +250,85 @@ impl<'a> Interprete<'a> {
             .find_map(|m| *m)
     }
 
+    /// Clase de artefacto vigente (v0.87, R135): la del bloque
+    /// /Artifact más interior abierto; None si el texto no está en
+    /// ningún artefacto. Un bloque no-artefacto anidado dentro de
+    /// un artefacto no cambia la clase, y un artefacto anidado en
+    /// otro manda con la suya mientras dura.
+    fn clase_artefacto_actual(&self) -> Option<ClaseArtefacto> {
+        self.estado
+            .pila_artefacto
+            .iter()
+            .rev()
+            .find_map(|c| *c)
+    }
+
+    /// Registra un fragmento de texto ya extraído según la clase de
+    /// artefacto vigente al dibujarse (v0.87, R135): encabezado/pie
+    /// declarados se conservan marcados en el fragmento; el resto
+    /// de clases se descarta pero se cuenta (fragmentos y palabras)
+    /// para el reporte y el denominador del verificador. El
+    /// fragmento de solo espacios no cuenta como contenido ni como
+    /// descarte: es un espacio de palabra.
+    /// Elementos generados en esta página (v0.95, R150): todo lo
+    /// que el intérprete materializa y puede crecer sin cota con
+    /// un stream de operadores repetidos.
+    fn elementos_pagina(&self) -> usize {
+        self.fragmentos.len()
+            + self.imagenes.len()
+            + self.imagenes_fallidas.len()
+            + self.reglas_horizontales.len()
+            + self.reglas_verticales.len()
+            + self.rellenos.len()
+            + self.lineas_finas.len()
+            + self.degradados.len()
+            + self.dibujos.len()
+            + self.estado.pila_ctm.len()
+            + self.estado.pila_marcado.len()
+            + self.estado.pila_artefacto.len()
+            + self.pila_oc.len()
+            + self.pila_clip.len()
+    }
+
+    /// true si la cota de memoria (R150) ya se alcanzó o se
+    /// alcanza con los elementos actuales; marca la degradación.
+    fn cota_alcanzada(&mut self) -> bool {
+        if self.cota_excedida {
+            return true;
+        }
+        let elementos = self.elementos_pagina();
+        let puntos = self.trazado.len() + self.puntos_dibujos;
+        if elementos >= MAX_ELEMENTOS_PAGINA
+            || puntos >= MAX_PUNTOS_PAGINA
+            || self.elementos_previos + elementos + puntos >= MAX_ELEMENTOS_DOCUMENTO
+            || self.texto_previo + self.texto_pagina >= MAX_TEXTO_DOCUMENTO
+        {
+            self.cota_excedida = true;
+            return true;
+        }
+        false
+    }
+
+    fn registrar_fragmento(&mut self, clase: Option<ClaseArtefacto>, frag: Fragmento) {
+        // Cota de memoria (v0.95, R150): alcanzado el tope, el
+        // fragmento no se materializa; la degradación ya quedó
+        // marcada y se declara en el reporte.
+        if self.cota_alcanzada() {
+            return;
+        }
+        if let Some(clase) = clase {
+            if !frag.texto.trim().is_empty() {
+                let palabras = frag.texto.split_whitespace().count();
+                self.artefactos.registrar(clase, palabras);
+            }
+            if !clase.conserva() {
+                return;
+            }
+        }
+        self.texto_pagina += frag.texto.len();
+        self.fragmentos.push(frag);
+    }
+
     pub(crate) fn ejecutar(&mut self, contenido: &[u8]) {
         let mut tok = Tokenizador::nuevo(contenido);
         let mut pila: Vec<Token> = Vec::new();
@@ -195,6 +340,17 @@ impl<'a> Interprete<'a> {
         let limite_tokens = contenido.len() + 1024;
         let mut n_tokens = 0usize;
         while let Some(t) = tok.siguiente() {
+            // Cota de memoria (v0.95, R150): si ya se alcanzó (en
+            // esta página o en un Form XObject), no se procesa el
+            // resto del contenido. Un token recortado por el
+            // tokenizador (cadena/arreglo/anidamiento enormes)
+            // también es degradación declarada.
+            if tok.truncado {
+                self.cota_excedida = true;
+            }
+            if self.cota_excedida {
+                break;
+            }
             n_tokens += 1;
             if n_tokens > limite_tokens {
                 self.contenido_truncado = true;
@@ -218,6 +374,13 @@ impl<'a> Interprete<'a> {
                         }
                         self.ejecutar_operador(&op, &mut pila);
                         pila.clear();
+                        // Cota de memoria (R150): un operador puede
+                        // generar muchos elementos de golpe (pintar
+                        // un trazado, q/BDC repetidos); se comprueba
+                        // tras cada operador y se corta la página.
+                        if self.cota_alcanzada() {
+                            break;
+                        }
                     } else {
                         // Operador desconocido (v0.28): en un PDF válido
                         // son operadores que el motor no maneja (d, J, j,
@@ -231,8 +394,20 @@ impl<'a> Interprete<'a> {
                         pila.clear();
                     }
                 }
-                otro => pila.push(otro),
+                otro => {
+                    // Cota de memoria (R150): operandos sin operador
+                    // (`1 1 1 1 ...`) no deben crecer sin tope; un
+                    // operador legítimo trae unos pocos operandos.
+                    if pila.len() >= 4096 {
+                        self.cota_excedida = true;
+                        break;
+                    }
+                    pila.push(otro)
+                }
             }
+        }
+        if tok.truncado {
+            self.cota_excedida = true;
         }
     }
 
@@ -362,6 +537,19 @@ impl<'a> Interprete<'a> {
             self.registrar_rectangulos_finos_como_lineas();
         }
         let dibujo = self.dibujo_desde_trazado(trazo_visible, relleno_visible);
+        // (v0.92, R141) Borde medido al pintar: color y grosor del
+        // trazo, para que la rejilla de la tabla salga con el color y
+        // el grosor del PDF y no con el gris fijo del escritor.
+        let rgb = |c: (f32, f32, f32)| {
+            (
+                (c.0.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.1.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.2.clamp(0.0, 1.0) * 255.0).round() as u8,
+            )
+        };
+        let color_trazo = rgb(self.estado.color_trazo);
+        let color_relleno = rgb(self.estado.color_texto);
+        let grosor_trazo = self.estado.ancho_linea.max(0.1);
         for trazo in &self.trazado {
             match trazo {
                 Trazo::Linea((x0, y0), (x1, y1)) => {
@@ -392,6 +580,8 @@ impl<'a> Interprete<'a> {
                             y: y_sup,
                             x0: x0.min(*x1),
                             x1: x0.max(*x1),
+                            color: Some(color_trazo),
+                            grosor_pt: grosor_trazo,
                         });
                     } else if trazo_visible
                         && (x1 - x0).abs() <= 0.5
@@ -401,6 +591,8 @@ impl<'a> Interprete<'a> {
                             x: *x0,
                             y0: self.alto_pagina - y0.max(*y1),
                             y1: self.alto_pagina - y0.min(*y1),
+                            color: Some(color_trazo),
+                            grosor_pt: grosor_trazo,
                         });
                     }
                 }
@@ -506,17 +698,44 @@ impl<'a> Interprete<'a> {
                             }
                         }
                     }
+                    // (v0.92, R141) Qué borde medido lleva cada arista
+                    // del rectángulo: si hay trazo visible, el del
+                    // trazo; si solo hay relleno y el rectángulo es
+                    // FINO en esa orientación (<=2 pt), el borde se
+                    // dibujó como relleno (Skia/Chrome) y manda su
+                    // color con su espesor; un rectángulo de fondo
+                    // grande solo aporta geometría (None/0): su
+                    // relleno es sombreado de celda, no un borde, y
+                    // teñir la rejilla con él inventaría el color.
+                    let borde_h = if trazo_visible {
+                        (Some(color_trazo), grosor_trazo)
+                    } else if relleno_visible && alto <= 2.0 {
+                        (Some(color_relleno), alto.max(0.1))
+                    } else {
+                        (None, 0.0)
+                    };
+                    let borde_v = if trazo_visible {
+                        (Some(color_trazo), grosor_trazo)
+                    } else if relleno_visible && ancho <= 2.0 {
+                        (Some(color_relleno), ancho.max(0.1))
+                    } else {
+                        (None, 0.0)
+                    };
                     if (trazo_visible || relleno_visible) && ancho >= 40.0 {
                         self.reglas_horizontales.push(ReglaHorizontal {
                             y: y_sup,
                             x0: *x0,
                             x1: *x1,
+                            color: borde_h.0,
+                            grosor_pt: borde_h.1,
                         });
                         if alto > 1.5 {
                             self.reglas_horizontales.push(ReglaHorizontal {
                                 y: y_inf,
                                 x0: *x0,
                                 x1: *x1,
+                                color: borde_h.0,
+                                grosor_pt: borde_h.1,
                             });
                         }
                     }
@@ -526,6 +745,8 @@ impl<'a> Interprete<'a> {
                                 x,
                                 y0: y_sup,
                                 y1: y_inf,
+                                color: borde_v.0,
+                                grosor_pt: borde_v.1,
                             });
                         }
                     }
@@ -536,6 +757,9 @@ impl<'a> Interprete<'a> {
         self.punto_actual = None;
         self.inicio_subtrazado = None;
         if let Some(d) = dibujo {
+            // Cota de memoria (R150): los puntos retenidos cuentan
+            // como elementos aunque el trazado se vacíe al pintar.
+            self.puntos_dibujos += d.polilineas.iter().map(|p| p.len()).sum::<usize>();
             self.dibujos.push(d);
         }
     }
@@ -1298,14 +1522,58 @@ impl<'a> Interprete<'a> {
                 }
             }
             "BDC" | "BMC" => {
-                // Si la etiqueta es /Artifact, entramos en artefacto (encabezado/pie).
-                let es_artefacto = pila.iter().any(|t| match t {
-                    Token::Nombre(n) => n == "Artifact",
-                    _ => false,
-                });
-                if es_artefacto {
-                    e.artefacto += 1;
-                }
+                // Artefactos (v0.87, R135): la etiqueta es el primer
+                // operando. Si es /Artifact, la clase se lee del
+                // /Type y /Subtype del dict en línea o, si el BDC
+                // usa un nombre, de /Properties de la página; sin
+                // subtipo es disposición/decoración. Cada bloque
+                // apila su clase (None si no es artefacto) y cada
+                // EMC desapila exactamente uno: cerrar un /Span
+                // anidado ya no filtra el resto del artefacto.
+                let etiqueta = match pila.first() {
+                    Some(Token::Nombre(n)) => Some(n.as_str()),
+                    _ => None,
+                };
+                let clase = if etiqueta == Some("Artifact") {
+                    let mut tipo: Option<String> = None;
+                    let mut subtipo: Option<String> = None;
+                    let mut nombre_props: Option<String> = None;
+                    for t in pila.iter().skip(1) {
+                        match t {
+                            Token::Dict(entradas) => {
+                                for (clave, valor) in entradas {
+                                    if let Token::Nombre(v) = valor {
+                                        match clave.as_str() {
+                                            "Type" => tipo = Some(v.clone()),
+                                            "Subtype" => subtipo = Some(v.clone()),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            Token::Nombre(n) => nombre_props = Some(n.clone()),
+                            _ => {}
+                        }
+                    }
+                    if tipo.is_some() || subtipo.is_some() {
+                        Some(ClaseArtefacto::desde(
+                            tipo.as_deref(),
+                            subtipo.as_deref(),
+                        ))
+                    } else if let Some(n) = nombre_props {
+                        Some(
+                            self.propiedades_artefacto
+                                .get(&n)
+                                .copied()
+                                .unwrap_or(ClaseArtefacto::Disposicion),
+                        )
+                    } else {
+                        Some(ClaseArtefacto::Disposicion)
+                    }
+                } else {
+                    None
+                };
+                e.pila_artefacto.push(clase);
                 // Contenido marcado (v0.14): el MCID de este bloque es
                 // la llave para el árbol de estructura. Viene en el
                 // diccionario en línea << /MCID n >> o, si el BDC usa
@@ -1321,9 +1589,7 @@ impl<'a> Interprete<'a> {
                 self.pila_oc.push(oc_oculta);
             }
             "EMC" => {
-                if e.artefacto > 0 {
-                    e.artefacto -= 1;
-                }
+                e.pila_artefacto.pop();
                 e.pila_marcado.pop();
                 if self.pila_oc.pop() == Some(true) {
                     self.oc_oculto = self.oc_oculto.saturating_sub(1);
@@ -1419,6 +1685,15 @@ impl<'a> Interprete<'a> {
         formato: FormatoImagen,
         aviso: Option<String>,
     ) {
+        // Cota de memoria (R150): bytes de imagen retenidos en
+        // todo el documento; un Do repetido no los multiplica
+        // sin tope.
+        if self.bytes_imagenes_previos + self.bytes_imagenes_pagina + datos.len()
+            > MAX_BYTES_IMAGEN_DOCUMENTO
+        {
+            self.cota_excedida = true;
+            return;
+        }
         if let Some(a) = aviso {
             self.imagenes_fallidas.push(a);
         }
@@ -1434,6 +1709,7 @@ impl<'a> Interprete<'a> {
         let [a, b, c, d, _, _] = self.estado.ctm;
         let ejes_alineados = b.abs() <= 0.001 && c.abs() <= 0.001;
         let orden = self.siguiente_orden();
+        self.bytes_imagenes_pagina += datos.len();
         self.imagenes.push(ImagenExtraida {
             x: x0,
             y: self.alto_pagina - (y0 + alto),
@@ -1748,6 +2024,20 @@ impl<'a> Interprete<'a> {
 
     /// Ejecuta el contenido de un Form XObject con su matriz y recursos.
     fn ejecutar_forma(&mut self, id: lopdf::ObjectId) {
+        // Cota de memoria (v0.95, R150): un Form XObject que se
+        // invoca a sí mismo recursaría hasta agotar la pila del
+        // proceso; pasado el anidamiento legítimo se declara la
+        // degradación y no se entra.
+        if self.cota_excedida || self.profundidad_formas >= MAX_FORMAS_ANIDADAS {
+            self.cota_excedida = true;
+            return;
+        }
+        self.profundidad_formas += 1;
+        self.ejecutar_forma_interna(id);
+        self.profundidad_formas -= 1;
+    }
+
+    fn ejecutar_forma_interna(&mut self, id: lopdf::ObjectId) {
         let stream = match self.doc.get_object(id).ok().and_then(|o| o.as_stream().ok()) {
             Some(s) => s,
             None => return,
@@ -1772,6 +2062,8 @@ impl<'a> Interprete<'a> {
         let mut xobjects_extra: HashMap<String, lopdf::ObjectId> = HashMap::new();
         let mut propiedades_oc_id_extra: HashMap<String, lopdf::ObjectId> = HashMap::new();
         let mut propiedades_oc_dict_extra: HashMap<String, Dictionary> = HashMap::new();
+        let mut propiedades_artefacto_extra: HashMap<String, ClaseArtefacto> =
+            HashMap::new();
         let mut espacios_color_extra: HashMap<String, EspacioColorResuelto> =
             HashMap::new();
         if let Ok(obj_rec) = stream.dict.get(b"Resources") {
@@ -1820,7 +2112,24 @@ impl<'a> Interprete<'a> {
                                     if let Some(res_p) = resolver(self.doc, obj_p) {
                                         if let Ok(dict_p) = res_p.as_dict() {
                                             propiedades_oc_dict_extra
-                                                .insert(nombre_p, dict_p.clone());
+                                                .insert(nombre_p.clone(), dict_p.clone());
+                                            // (v0.87, R135) Clase de
+                                            // artefacto del formulario.
+                                            let tipo = dict_get(dict_p, b"Type")
+                                                .and_then(|o| resolver(self.doc, o))
+                                                .map(|o| nombre_a_str(&o));
+                                            let subtipo = dict_get(dict_p, b"Subtype")
+                                                .and_then(|o| resolver(self.doc, o))
+                                                .map(|o| nombre_a_str(&o));
+                                            if tipo.is_some() || subtipo.is_some() {
+                                                propiedades_artefacto_extra.insert(
+                                                    nombre_p,
+                                                    ClaseArtefacto::desde(
+                                                        tipo.as_deref(),
+                                                        subtipo.as_deref(),
+                                                    ),
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1879,6 +2188,16 @@ impl<'a> Interprete<'a> {
         // marcado se vacía al entrar y se restaura al salir, para que
         // ningún MCID de la página se le atribuya por error (v0.14).
         let pila_marcado_vieja = std::mem::take(&mut self.estado.pila_marcado);
+        // La pila de artefactos se aísla igual (v0.87, R135), pero
+        // sembrada con la clase vigente: un /Artifact que envuelve
+        // el Do envuelve también el contenido del formulario (el
+        // encabezado que vive en un Form es encabezado), y los
+        // BDC/EMC del formulario no desapilan los de la página.
+        let clase_heredada = self.clase_artefacto_actual();
+        let pila_artefacto_vieja = std::mem::replace(
+            &mut self.estado.pila_artefacto,
+            clase_heredada.into_iter().map(Some).collect(),
+        );
         // La pila de capas también se aísla: los BDC/EMC del formulario
         // no deben desapilar los de la página, y el contador de capas
         // ocultas se restaura a su valor de entrada (v0.15).
@@ -1888,14 +2207,19 @@ impl<'a> Interprete<'a> {
         self.propiedades_oc_id.extend(propiedades_oc_id_extra);
         let propiedades_oc_dict_viejas = self.propiedades_oc_dict.clone();
         self.propiedades_oc_dict.extend(propiedades_oc_dict_extra);
+        let propiedades_artefacto_viejas = self.propiedades_artefacto.clone();
+        self.propiedades_artefacto
+            .extend(propiedades_artefacto_extra);
         let espacios_color_viejos = self.espacios_color.clone();
         self.espacios_color.extend(espacios_color_extra);
         self.ejecutar(&contenido);
         self.estado.pila_marcado = pila_marcado_vieja;
+        self.estado.pila_artefacto = pila_artefacto_vieja;
         self.pila_oc = pila_oc_vieja;
         self.oc_oculto = oc_oculto_viejo;
         self.propiedades_oc_id = propiedades_oc_id_viejas;
         self.propiedades_oc_dict = propiedades_oc_dict_viejas;
+        self.propiedades_artefacto = propiedades_artefacto_viejas;
         self.espacios_color = espacios_color_viejos;
         // (v0.43, punto 13) Los mapeos de fuente se acumulan ANTES de
         // restaurar las de la página: las del formulario solo viven
@@ -1924,9 +2248,26 @@ impl<'a> Interprete<'a> {
     }
 
     fn mostrar_texto(&mut self, bytes: &[u8]) {
-        if self.estado.artefacto > 0 || !self.estado.en_texto {
+        if !self.estado.en_texto || self.cota_excedida {
             return;
         }
+        // Cota de memoria (R150): una sola cadena enorme no debe
+        // materializar texto y posiciones sin tope.
+        let bytes = if bytes.len() > MAX_TEXTO_OPERADOR {
+            self.cota_excedida = true;
+            &bytes[..MAX_TEXTO_OPERADOR]
+        } else {
+            bytes
+        };
+        // Artefacto vigente (v0.87, R135): el texto se extrae igual
+        // (para contar palabras si se descarta y para que la
+        // posición avance); registrar_fragmento decide al final.
+        let clase_artefacto = self.clase_artefacto_actual();
+        // Un artefacto descartable no debe disparar avisos del
+        // cuerpo (fuente por defecto, glifos sin decodificar): su
+        // descarte ya va contado como artefacto.
+        let artefacto_descartable =
+            matches!(clase_artefacto, Some(c) if !c.conserva());
         // Capa oculta (v0.15, Paquete C): el texto de una capa apagada
         // no sale en el Word (y se cuenta para el reporte).
         if self.oc_oculto > 0 {
@@ -1962,7 +2303,9 @@ impl<'a> Interprete<'a> {
         // legibles; el reintento de reparación aún puede recuperar
         // las reales, así que la página no cuenta como "llena".
         if std::ptr::eq(info, fuente_por_defecto()) {
-            self.uso_fuente_defecto = true;
+            if !artefacto_descartable {
+                self.uso_fuente_defecto = true;
+            }
         }
         let m = self.matriz_texto();
         let escala = (m[0] * m[0] + m[1] * m[1]).sqrt();
@@ -1971,6 +2314,9 @@ impl<'a> Interprete<'a> {
             return;
         }
         let (mut texto, mut ancho_tx) = (String::new(), 0.0f32);
+        // (v0.90, R138) x de página de cada carácter, para entrelazar
+        // por posición de glifo en la línea (ver Fragmento::glifos_x).
+        let mut posiciones: Vec<f32> = Vec::new();
         let mut tx = self.estado.tx;
         let th = self.estado.th / 100.0;
         // (v0.45, WC) Posición del texto visible: la tx antes del
@@ -2004,6 +2350,7 @@ impl<'a> Interprete<'a> {
                 .as_ref()
                 .map(|s| s.is_empty() || s.chars().any(|c| !c.is_whitespace()))
                 .unwrap_or(true);
+            let pos_x = aplicar(m, tx, 0.0).0;
             if vertical {
                 let (w1y, v1x, v1y) = info.metricas_verticales(codigo);
                 let (gx, gy) = aplicar(
@@ -2036,20 +2383,28 @@ impl<'a> Interprete<'a> {
                 }
             }
             match decodificado {
-                Some(s) => texto.push_str(&s),
+                Some(s) => {
+                    for _ in s.chars() {
+                        posiciones.push(pos_x);
+                    }
+                    texto.push_str(&s);
+                }
                 None => {
-                    self.sin_decodificar += 1;
+                    if !artefacto_descartable {
+                        self.sin_decodificar += 1;
+                    }
+                    posiciones.push(pos_x);
                     texto.push('\u{FFFD}');
                 }
             }
         }
         let (mut x0, mut y0) = aplicar(m, self.estado.tx, 0.0);
-        let (x1, _) = aplicar(m, tx, 0.0);
+        let (x1, y1) = aplicar(m, tx, 0.0);
         self.estado.tx = tx;
         // En vertical, la posición del fragmento es la del primer
         // glifo (arriba de la columna) y su ancho es el cuadro em:
         // la columna se agrupa por x y se ordena por y.
-        let mut ancho = (x1 - x0).abs();
+        let mut ancho = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
         let mut angulo = self.angulo_texto(m);
         if vertical {
             if let Some((gx, gy)) = primera_pos {
@@ -2066,23 +2421,27 @@ impl<'a> Interprete<'a> {
         // Tj, y descartarlo pegaba las palabras. Se conserva como un
         // solo espacio (colapsar_espacios ya dejó uno); sin texto no
         // hay fragmento.
-        let mut texto = colapsar_espacios(&texto);
+        let (mut texto, mut posiciones) = colapsar_con_posiciones(&texto, &posiciones);
         if texto.is_empty() {
             return;
         }
         if texto.trim().is_empty() {
             texto = " ".to_string();
+            posiciones.truncate(1);
         }
         // (v0.45, WC) Recorte al texto visible: la x y el ancho
         // describen lo que se ve, no el relleno de espacios del
         // productor (ver recortar_a_visible). Solo horizontal.
         if !vertical {
+            if tx_ini_visible.is_some() {
+                posiciones = recortar_posiciones(&texto, posiciones);
+            }
             let (t, x, a) = recortar_a_visible(texto, m, tx_ini_visible, tx_fin_visible, x0, ancho);
             texto = t;
             x0 = x;
             ancho = a;
         }
-        self.fragmentos.push(Fragmento {
+        let frag = Fragmento {
             texto,
             x: x0,
             y: self.alto_pagina - y0,
@@ -2110,14 +2469,24 @@ impl<'a> Interprete<'a> {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
-        });
+            artefacto: clase_artefacto.filter(|c| c.conserva()),
+            glifos_x: posiciones,
+        };
+        self.registrar_fragmento(clase_artefacto, frag);
         let _ = ancho_tx;
     }
 
     fn mostrar_array(&mut self, items: &[Token]) {
-        if self.estado.artefacto > 0 || !self.estado.en_texto {
+        if !self.estado.en_texto || self.cota_excedida {
             return;
         }
+        // Artefacto vigente (v0.87, R135): igual que mostrar_texto.
+        let clase_artefacto = self.clase_artefacto_actual();
+        // Un artefacto descartable no debe disparar avisos del
+        // cuerpo (fuente por defecto, glifos sin decodificar): su
+        // descarte ya va contado como artefacto.
+        let artefacto_descartable =
+            matches!(clase_artefacto, Some(c) if !c.conserva());
         // Texto invisible (Tr 3) o usado solo como recorte (Tr 4-7,
         // v0.11): no llega al documento; se cuenta para el reporte.
         if self.estado.modo_renderizado >= 3 {
@@ -2141,7 +2510,9 @@ impl<'a> Interprete<'a> {
         };
         // Fuente por defecto (v0.28): igual que en mostrar_texto.
         if std::ptr::eq(info, fuente_por_defecto()) {
-            self.uso_fuente_defecto = true;
+            if !artefacto_descartable {
+                self.uso_fuente_defecto = true;
+            }
         }
         let m = self.matriz_texto();
         let escala = (m[0] * m[0] + m[1] * m[1]).sqrt();
@@ -2151,6 +2522,8 @@ impl<'a> Interprete<'a> {
         }
         let th = self.estado.th / 100.0;
         let mut texto = String::new();
+        // (v0.90, R138) x de cada carácter (ver mostrar_texto).
+        let mut posiciones: Vec<f32> = Vec::new();
         let mut tx = self.estado.tx;
         let tx_inicio = tx;
         // (v0.45, WC) Posición del texto visible (igual que en
@@ -2187,6 +2560,13 @@ impl<'a> Interprete<'a> {
         let umbral_hueco = umbral_hueco_columna(ancho_espacio, tam_fuente, th);
         let mut partidor = PartidorHuecos::nuevo(umbral_hueco);
         for item in items {
+            // Cota de memoria (R150): el texto acumulado por un
+            // solo TJ no crece sin tope aunque el arreglo traiga
+            // millones de cadenas cortas.
+            if texto.len() > MAX_TEXTO_OPERADOR {
+                self.cota_excedida = true;
+                break;
+            }
             match item {
                 Token::Cadena(bytes) => {
                     for codigo in self.codigos_de_bytes(bytes, info.es_cid) {
@@ -2198,6 +2578,7 @@ impl<'a> Interprete<'a> {
                                     || s.chars().any(|c| !c.is_whitespace())
                             })
                             .unwrap_or(true);
+                        let pos_x = aplicar(m, tx, 0.0).0;
                         if vertical {
                             let (w1y, v1x, v1y) = info.metricas_verticales(codigo);
                             let (gx, gy) = aplicar(
@@ -2236,9 +2617,17 @@ impl<'a> Interprete<'a> {
                             }
                         }
                         match decodificado {
-                            Some(s) => texto.push_str(&s),
+                            Some(s) => {
+                                for _ in s.chars() {
+                                    posiciones.push(pos_x);
+                                }
+                                texto.push_str(&s);
+                            }
                             None => {
-                                self.sin_decodificar += 1;
+                                if !artefacto_descartable {
+                                    self.sin_decodificar += 1;
+                                }
+                                posiciones.push(pos_x);
                                 texto.push('\u{FFFD}');
                             }
                         }
@@ -2282,8 +2671,15 @@ impl<'a> Interprete<'a> {
                             } else {
                                 (ratio.round() as usize).min(10)
                             };
+                            // (v0.90, R138) El espacio insertado lleva
+                            // la x del inicio del hueco: si el hueco
+                            // es el sitio de un glifo de respaldo,
+                            // ese espacio es su marcador.
+                            let hueco_pt = desplazamiento / 1000.0 * tam_fuente * th;
+                            let pos_espacio = aplicar(m, tx - hueco_pt, 0.0).0;
                             for _ in 0..n.max(1) {
                                 texto.push(' ');
+                                posiciones.push(pos_espacio);
                             }
                         }
                     }
@@ -2297,6 +2693,7 @@ impl<'a> Interprete<'a> {
                     // caracteres no ASCII.
                     if !texto.is_empty() && !texto.ends_with(' ') {
                         texto.push(' ');
+                        posiciones.push(aplicar(m, tx, 0.0).0);
                         if vertical {
                             ty_v -= ancho_espacio / 1000.0 * tam_fuente * th;
                         } else {
@@ -2304,6 +2701,7 @@ impl<'a> Interprete<'a> {
                         }
                     }
                     for ch in pal.chars() {
+                        let pos_x = aplicar(m, tx, 0.0).0;
                         let codigo = ch as u16;
                         let ancho = if (ch as u32) < 128 {
                             info.ancho(codigo)
@@ -2326,13 +2724,22 @@ impl<'a> Interprete<'a> {
                         }
                         if (ch as u32) < 128 {
                             match info.decodificar(codigo) {
-                                Some(s) => texto.push_str(&s),
+                                Some(s) => {
+                                    for _ in s.chars() {
+                                        posiciones.push(pos_x);
+                                    }
+                                    texto.push_str(&s);
+                                }
                                 None => {
-                                    self.sin_decodificar += 1;
+                                    if !artefacto_descartable {
+                                        self.sin_decodificar += 1;
+                                    }
+                                    posiciones.push(pos_x);
                                     texto.push('\u{FFFD}');
                                 }
                             }
                         } else {
+                            posiciones.push(pos_x);
                             texto.push(ch);
                         }
                     }
@@ -2341,12 +2748,12 @@ impl<'a> Interprete<'a> {
             }
         }
         let (mut x0, mut y0) = aplicar(m, tx_inicio, 0.0);
-        let (x1, _) = aplicar(m, tx, 0.0);
+        let (x1, y1) = aplicar(m, tx, 0.0);
         self.estado.tx = tx;
         // En vertical, la posición es la del primer glifo (arriba de
         // la columna) y el ancho es el cuadro em (igual que en
         // mostrar_texto).
-        let mut ancho = (x1 - x0).abs();
+        let mut ancho = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
         let mut angulo = self.angulo_texto(m);
         if vertical {
             if let Some((gx, gy)) = primera_pos {
@@ -2362,37 +2769,54 @@ impl<'a> Interprete<'a> {
         // o más, cada pieza sale como su propio fragmento con su x y
         // su ancho, para que `segmentos_de_linea` vea las dos columnas.
         let piezas = partidor.cerrar(&texto);
-        let mut emisiones: Vec<(String, f32, f32)> = Vec::new();
+        let mut emisiones: Vec<(String, f32, f32, Vec<f32>)> = Vec::new();
         if vertical || piezas.len() <= 1 {
             // (v0.52, W1) Igual que en mostrar_texto: el fragmento de
             // solo espacios es un espacio de palabra y se conserva.
-            let mut texto = colapsar_espacios(&texto);
+            let (mut texto, mut posiciones) =
+                colapsar_con_posiciones(&texto, &posiciones);
             if texto.is_empty() {
                 return;
             }
             if texto.trim().is_empty() {
                 texto = " ".to_string();
+                posiciones.truncate(1);
             }
             // (v0.45, WC) Recorte al texto visible: la x y el ancho
             // describen lo que se ve, no el relleno de espacios del
             // productor (ver recortar_a_visible). Solo horizontal.
             if !vertical {
+                if tx_ini_visible.is_some() {
+                    posiciones = recortar_posiciones(&texto, posiciones);
+                }
                 let (t, x, a) =
                     recortar_a_visible(texto, m, tx_ini_visible, tx_fin_visible, x0, ancho);
                 texto = t;
                 x0 = x;
                 ancho = a;
             }
-            emisiones.push((texto, x0, ancho));
+            emisiones.push((texto, x0, ancho, posiciones));
         } else {
             let mut inicio = 0usize;
             for (fin, tx_ini, tx_fin) in piezas {
                 let crudo = &texto[inicio..fin];
+                // (v0.90, R138) Las posiciones de la pieza son las de
+                // sus caracteres (inicio/fin son bytes del texto).
+                let pos_pieza: Vec<f32> = if posiciones.len()
+                    == texto.chars().count()
+                {
+                    let c_ini = texto[..inicio].chars().count();
+                    let c_fin = c_ini + crudo.chars().count();
+                    posiciones[c_ini..c_fin].to_vec()
+                } else {
+                    Vec::new()
+                };
                 inicio = fin;
-                let t = colapsar_espacios(crudo);
+                let (t, pos_pieza) = colapsar_con_posiciones(crudo, &pos_pieza);
                 if t.trim().is_empty() {
                     continue;
                 }
+                let pos_pieza = recortar_posiciones(&t, pos_pieza);
                 let (x_ini, _) = aplicar(m, tx_ini, 0.0);
                 let (x_fin, _) = aplicar(m, tx_fin, 0.0);
                 let (t, x, a) = recortar_a_visible(
@@ -2403,11 +2827,12 @@ impl<'a> Interprete<'a> {
                     x_ini,
                     (x_fin - x_ini).abs(),
                 );
-                emisiones.push((t, x, a));
+                emisiones.push((t, x, a, pos_pieza));
             }
         }
-        for (texto, x0, ancho) in emisiones {
-            self.fragmentos.push(Fragmento {
+        let mut frags: Vec<Fragmento> = Vec::new();
+        for (texto, x0, ancho, posiciones) in emisiones {
+            frags.push(Fragmento {
             texto,
             x: x0,
             y: self.alto_pagina - y0,
@@ -2435,7 +2860,12 @@ impl<'a> Interprete<'a> {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
-        });
+            artefacto: clase_artefacto.filter(|c| c.conserva()),
+            glifos_x: posiciones,
+            });
+        }
+        for frag in frags {
+            self.registrar_fragmento(clase_artefacto, frag);
         }
     }
 
@@ -2545,6 +2975,49 @@ impl PartidorHuecos {
 /// primer y último carácter visible, registradas durante el bucle
 /// de códigos; `m` es la matriz de texto. Solo se usa en
 /// horizontal: en vertical la posición es la del primer glifo.
+/// (v0.90, R138) Colapsa espacios como `colapsar_espacios`
+/// llevando la x de cada carácter: el espacio que queda conserva
+/// la x del primero de la racha. Si las posiciones no miden lo
+/// mismo que el texto, se devuelven vacías (quien las usa estima).
+fn colapsar_con_posiciones(texto: &str, pos: &[f32]) -> (String, Vec<f32>) {
+    if pos.len() != texto.chars().count() {
+        return (colapsar_espacios(texto), Vec::new());
+    }
+    let mut salida = String::with_capacity(texto.len());
+    let mut posiciones: Vec<f32> = Vec::with_capacity(pos.len());
+    let mut espacios = 0usize;
+    for (c, x) in texto.chars().zip(pos.iter()) {
+        if c == ' ' {
+            espacios += 1;
+            if espacios == 1 {
+                salida.push(' ');
+                posiciones.push(*x);
+            }
+        } else {
+            espacios = 0;
+            salida.push(c);
+            posiciones.push(*x);
+        }
+    }
+    (salida, posiciones)
+}
+
+/// (v0.90, R138) Recorta las posiciones como `recortar_a_visible`
+/// recorta el texto (`trim` por ambos extremos): devuelve la
+/// sublista de los caracteres que quedan.
+fn recortar_posiciones(texto: &str, pos: Vec<f32>) -> Vec<f32> {
+    if pos.len() != texto.chars().count() {
+        return Vec::new();
+    }
+    let ini = texto.chars().take_while(|c| c.is_whitespace()).count();
+    let fin = texto.chars().count()
+        - texto.chars().rev().take_while(|c| c.is_whitespace()).count();
+    if ini >= fin {
+        return Vec::new();
+    }
+    pos[ini..fin].to_vec()
+}
+
 fn recortar_a_visible(
     texto: String,
     m: Matriz,
@@ -2565,12 +3038,17 @@ fn recortar_a_visible(
     // pegadas («[11]Harsh»). Igual un ajuste final inflaba el ancho.
     let recortado = texto.trim();
     let _ = (x0, ancho);
-    let (x_ini, _) = aplicar(m, tx_ini, 0.0);
-    let (x_fin, _) = aplicar(m, tx_fin, 0.0);
+    let (x_ini, y_ini) = aplicar(m, tx_ini, 0.0);
+    let (x_fin, y_fin) = aplicar(m, tx_fin, 0.0);
+    // (v0.94, R146) El ancho es el largo en la dirección de
+    // lectura, no la extensión en x: en texto girado 90° la
+    // extensión en x es ~0 y el largo real se perdía (el cuadro
+    // girado se estimaba por caracteres y salía angosto/corto).
+    // En horizontal y boca abajo es el mismo |dx| de siempre.
     (
         recortado.to_string(),
         x_ini,
-        (x_fin - x_ini).abs(),
+        ((x_fin - x_ini).powi(2) + (y_fin - y_ini).powi(2)).sqrt(),
     )
 }
 

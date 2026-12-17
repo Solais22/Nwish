@@ -5,7 +5,7 @@ use crate::docx_salida::{
     escribir_docx, fuente_principal, tiene_portada, tomar_caracteres_saneados,
     tomar_imagenes_huerfanas,
 };
-use crate::pdf_entrada::{atrapar_panico, nombre_formato};
+use crate::pdf_entrada::{ConteosArtefacto, atrapar_panico, nombre_formato};
 use crate::config::{Config, ModoSalida};
 use crate::documento_logico::{DocumentoSalida, ReporteReconstruccion};
 use crate::reconstruccion::{reconstruir, tomar_rechazos_columnas};
@@ -243,18 +243,17 @@ pub struct ReporteConversion {
     pub adjuntos_carpeta: String,
     /// Fragmentos e imágenes descartados por estar en capas ocultas.
     pub contenido_oculto: usize,
+    /// Artefactos del PDF (v0.87, R135): encabezado/pie declarados
+    /// conservados y texto de artefacto descartado por clase,
+    /// contado y declarado en el reporte.
+    pub artefactos: ConteosArtefacto,
     /// El PDF está cifrado (v0.15, Paquete C).
     pub cifrado: bool,
-    /// Cifrado y sin contraseña que lo abra: el Word quedó vacío y el
-    /// reporte lo avisa con claridad (antes salía vacío en silencio).
-    pub cifrado_sin_contrasena: bool,
-    /// Cifrado sin contraseña que lo abra Y el usuario indicó una con
-    /// --password que no funcionó (v0.44): el aviso distingue este
-    /// caso del de «hace falta la contraseña».
-    pub cifrado_contrasena_indicada: bool,
     /// Diagnóstico de la conversión (v0.34): código del fallo cuando
-    /// el PDF no se pudo convertir del todo (cifrado sin contraseña,
-    /// contenido insuficiente...). None = sin diagnóstico.
+    /// el PDF no se pudo convertir del todo (contenido
+    /// insuficiente...). None = sin diagnóstico. (v0.89, R137: el
+    /// cifrado sin clave válida ya no llega al reporte: es error
+    /// E006 antes de convertir, sin Word vacío.)
     pub diagnostico_codigo: Option<CodigoError>,
     /// Detalle en español del diagnóstico (qué pasó).
     pub diagnostico_detalle: String,
@@ -286,6 +285,15 @@ pub struct ReporteConversion {
     pub visual_global: bool,
     pub visual_segmentos: usize,
     pub visual_peor_paginas: Vec<crate::verificacion_visual::PaginaVisual>,
+    /// Denominador independiente (v0.91, R140): páginas que el
+    /// árbol del PDF declara, páginas perdidas según el censo
+    /// del original y operadores de texto/imagen contados en los
+    /// flujos crudos. La similitud se topa con este denominador.
+    pub censo_paginas_declaradas: usize,
+    pub censo_paginas_perdidas: Vec<u32>,
+    pub censo_operaciones_texto: usize,
+    pub censo_operaciones_imagen: usize,
+    pub censo_eof_presente: bool,
     /// Verificación contra el renderizado (v0.74, R63): métrica de
     /// desviaciones visibles si se activó (`--verificar-render`) y
     /// el renderizador de prueba respondió; None si no se ejecutó
@@ -332,13 +340,7 @@ impl ReporteConversion {
             }
         ));
         s.push_str(&format!("Páginas del PDF: {}\n", self.paginas));
-        if self.cifrado_sin_contrasena {
-            if self.cifrado_contrasena_indicada {
-                s.push_str("PDF cifrado: sí, y no se pudo abrir (la contraseña indicada no lo abrió)\n");
-            } else {
-                s.push_str("PDF cifrado: sí, y no se pudo abrir (hace falta la contraseña)\n");
-            }
-        } else if self.cifrado {
+        if self.cifrado {
             s.push_str("PDF cifrado: sí (se abrió con contraseña)\n");
         }
         // Reparación de la tabla de referencias (v0.16).
@@ -614,6 +616,47 @@ impl ReporteConversion {
                 "Texto invisible descartado (Tr 3-7): {} fragmento(s)\n",
                 self.texto_invisible
             ));
+        }
+        // Artefactos (v0.87, R135): lo declarado encabezado/pie se
+        // conservó; lo demás se descartó contado por clase. Sin
+        // esta línea el descarte era silencioso y el verificador
+        // daba 100% sobre el documento mutilado.
+        if self.artefactos.hay_algo() {
+            let a = &self.artefactos;
+            if a.conservados() > 0 {
+                s.push_str(&format!(
+                    "Artefactos de encabezado/pie declarados conservados: {} fragmento(s) de encabezado, {} de pie\n",
+                    a.conservados_encabezado, a.conservados_pie
+                ));
+            }
+            let mut partes: Vec<String> = Vec::new();
+            if a.descartados_paginacion_fragmentos > 0 {
+                partes.push(format!(
+                    "paginación {} fragmento(s)/{} palabra(s)",
+                    a.descartados_paginacion_fragmentos,
+                    a.descartados_paginacion_palabras
+                ));
+            }
+            if a.descartados_marca_agua_fragmentos > 0 {
+                partes.push(format!(
+                    "marca de agua {} fragmento(s)/{} palabra(s)",
+                    a.descartados_marca_agua_fragmentos,
+                    a.descartados_marca_agua_palabras
+                ));
+            }
+            if a.descartados_disposicion_fragmentos > 0 {
+                partes.push(format!(
+                    "disposición/decoración {} fragmento(s)/{} palabra(s)",
+                    a.descartados_disposicion_fragmentos,
+                    a.descartados_disposicion_palabras
+                ));
+            }
+            if !partes.is_empty() {
+                s.push_str(&format!(
+                    "Texto de artefacto descartado (contado, no silencioso): {}\n",
+                    partes.join("; ")
+                ));
+            }
         }
         if !self.paginas_solo_invisible.is_empty() {
             let lista: Vec<String> = self
@@ -922,9 +965,34 @@ impl ReporteConversion {
         // Doble pasada de verificación (v0.13): siempre se muestra,
         // para que se vea que la comprobación corrió; los desajustes
         // van además como avisos.
+        // (v0.87, R135) El denominador incluye las palabras de
+        // artefacto descartadas; se dice en la misma línea para que
+        // la diferencia con el Word no parezca pérdida sin declarar.
+        // (v0.91, R140) Con páginas perdidas según el censo, el
+        // conteo de palabras solo cubre las legibles: se dice en
+        // la misma línea, o «80 en el PDF, 80 en el Word» sobre un
+        // truncado de 3 páginas parece una conversión completa.
+        let nota_perdidas = if self.censo_paginas_perdidas.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (solo páginas legibles: {} página(s) declaradas sin contenido legible no entran en el conteo)",
+                self.censo_paginas_perdidas.len()
+            )
+        };
+        let nota_artefactos = if self.artefactos.descartados_palabras() > 0 {
+            format!(
+                " (incluye {} palabras de artefacto descartadas, declaradas arriba)",
+                self.artefactos.descartados_palabras()
+            )
+        } else {
+            String::new()
+        };
         s.push_str(&format!(
-            "Verificación (doble pasada): {} palabras en el PDF, {} en el Word; {} tablas en el Word; {} imágenes en el Word ({} esperadas); densidad de espacios {:.1}/100 en el PDF, {:.1}/100 en el Word\n",
+            "Verificación (doble pasada): {} palabras en el PDF{}{}, {} en el Word; {} tablas en el Word; {} imágenes en el Word ({} esperadas); densidad de espacios {:.1}/100 en el PDF, {:.1}/100 en el Word\n",
             self.palabras_pdf,
+            nota_artefactos,
+            nota_perdidas,
             self.palabras_docx,
             self.tablas_docx,
             self.medios_docx,
@@ -932,6 +1000,39 @@ impl ReporteConversion {
             self.densidad_espacios_pdf,
             self.densidad_espacios_docx
         ));
+        // Denominador independiente (v0.91, R140): el censo del
+        // original va en el reporte de cada conversión, para que
+        // la nota se pueda contrastar contra lo declarado y no
+        // solo contra lo conservado.
+        if self.censo_paginas_declaradas > 0 {
+            let perdidas = if self.censo_paginas_perdidas.is_empty() {
+                "ninguna página perdida".to_string()
+            } else {
+                let lista: Vec<String> = self
+                    .censo_paginas_perdidas
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect();
+                format!(
+                    "{} página(s) perdida(s) (pág. {})",
+                    self.censo_paginas_perdidas.len(),
+                    lista.join(", ")
+                )
+            };
+            let eof = if self.censo_eof_presente {
+                ""
+            } else {
+                "; el archivo no trae %%EOF (puede estar truncado)"
+            };
+            s.push_str(&format!(
+                "Denominador independiente (censo del original): {} página(s) declaradas, {}; {} operaciones de texto y {} de imagen en los flujos originales{}\n",
+                self.censo_paginas_declaradas,
+                perdidas,
+                self.censo_operaciones_texto,
+                self.censo_operaciones_imagen,
+                eof
+            ));
+        }
         // Verificación visual por página (v0.35): similitud media y
         // las peores páginas (<85) con su desglose. Sin guiones al
         // inicio de línea a propósito: el corredor del corpus toma
@@ -956,6 +1057,13 @@ impl ReporteConversion {
                 self.visual_peor_paginas.len()
             ));
             for pv in self.visual_peor_paginas.iter().take(10) {
+                if pv.perdida_independiente {
+                    s.push_str(&format!(
+                        "  pág. {}: 0.0% (página declarada en el original sin contenido legible: pérdida según el denominador independiente)\n",
+                        pv.pagina
+                    ));
+                    continue;
+                }
                 let colores = if pv.colores_faltan.is_empty() {
                     "ninguno".to_string()
                 } else {
@@ -1111,8 +1219,10 @@ pub fn convertir_pdf_a_word(
 }
 
 /// Como `convertir_pdf_a_word`, con una contraseña para PDFs cifrados
-/// (v0.15, Paquete C): si el PDF está cifrado se prueba primero esta
-/// contraseña y luego las conocidas.
+/// (v0.15, Paquete C; v0.89, R137): si el PDF está cifrado se prueba
+/// solo esta contraseña (usuario o propietario), o la vacía de
+/// usuario si no se da ninguna; nunca se adivinan claves y sin
+/// clave válida devuelve error E006 sin producir .docx.
 pub fn convertir_pdf_a_word_con_contrasena(
     bytes: &[u8],
     contrasena: Option<&str>,
@@ -1146,16 +1256,20 @@ fn convertir_pdf_a_word_interno(
     // la Config la trae quien llama (el modo de salida vive en ella).
     let pdf = crate::pdf_entrada::leer_pdf_con_contrasena(bytes, contrasena, config)?;
     let mut reporte = ReporteConversion {
-        // Páginas totales del PDF (en un cifrado sin contraseña las
-        // páginas no se leyeron, pero el total sí se conoce).
         paginas: pdf.paginas_totales,
         cifrado: pdf.cifrado,
-        cifrado_sin_contrasena: pdf.cifrado_sin_contrasena,
-        cifrado_contrasena_indicada: pdf.cifrado_contrasena_indicada,
         reparado_xref: pdf.reparado_xref,
         objetos_recuperados: pdf.objetos_recuperados,
         // (v0.43) El modo de salida de esta conversión.
         modo: config.modo,
+        censo_paginas_declaradas: pdf
+            .censo
+            .paginas_declaradas_arbol
+            .max(pdf.paginas_totales)
+            .max(pdf.paginas.len()),
+        censo_operaciones_texto: pdf.censo.operaciones_texto(),
+        censo_operaciones_imagen: pdf.censo.operaciones_imagen(),
+        censo_eof_presente: pdf.censo.eof_presente,
         ..Default::default()
     };
     if pdf.reparado_xref {
@@ -1164,32 +1278,10 @@ fn convertir_pdf_a_word_interno(
             pdf.objetos_recuperados
         ));
     }
-    if pdf.cifrado_sin_contrasena {
-        // (v0.34) El diagnóstico del reporte lleva el código E006:
-        // la conversión "termina" con un Word vacío y el motivo queda
-        // codificado, no solo en el aviso. (v0.44) Si el usuario
-        // indicó una contraseña que no abrió el archivo, el aviso lo
-        // dice así en vez de pedir la contraseña.
-        reporte.diagnostico_codigo = Some(CodigoError::CifradoSinContrasena);
-        if pdf.cifrado_contrasena_indicada {
-            reporte.diagnostico_detalle =
-                "el PDF está cifrado y la contraseña indicada no lo abrió"
-                    .to_string();
-            reporte.avisos.push(
-                "Este PDF está cifrado y la contraseña indicada no lo abrió. El documento Word quedó vacío (sin texto, tablas ni imágenes). Vuelve a convertir con la contraseña correcta del PDF.".to_string(),
-            );
-        } else {
-            reporte.diagnostico_detalle =
-                "el PDF está cifrado y no se pudo leer su contenido: hace falta la contraseña"
-                    .to_string();
-            reporte.avisos.push(
-                "Este PDF está cifrado y no se pudo leer su contenido: hace falta la contraseña. El documento Word quedó vacío (sin texto, tablas ni imágenes). Vuelve a convertir indicando la contraseña del PDF.".to_string(),
-            );
-        }
-    }
     // Capas OCG (v0.15, Paquete C).
     reporte.capas = pdf.capas.clone();
     reporte.contenido_oculto = pdf.contenido_oculto;
+    reporte.artefactos = pdf.artefactos.clone();
     // Adjuntos (v0.15, Paquete C).
     for a in &pdf.adjuntos {
         reporte.adjuntos.push((a.nombre.clone(), a.tamano));
@@ -1387,7 +1479,7 @@ fn convertir_pdf_a_word_interno(
     // (tienen imagen), así que un libro escaneado no dispara el aviso.
     {
         let total = pdf.paginas_totales;
-        if total >= 2 && !pdf.cifrado_sin_contrasena {
+        if total >= 2 {
             let con_contenido = pdf
                 .paginas
                 .iter()
@@ -1662,9 +1754,13 @@ fn convertir_pdf_a_word_interno(
         reporte.medios_docx = ver.medios_docx;
         reporte.medios_esperados = ver.medios_esperados;
         let tolerancia = (ver.palabras_pdf * 2 / 100).max(10);
+        // (v0.87, R135) Las palabras de artefacto descartadas están
+        // en el denominador (palabras_pdf) pero no se esperan en el
+        // Word: su descarte es declarado, no una pérdida.
         let esperadas = ver
             .palabras_pdf
-            .saturating_sub(ver.marcadores_lista);
+            .saturating_sub(ver.marcadores_lista)
+            .saturating_sub(ver.palabras_artefacto_descartadas);
         let faltan = esperadas.saturating_sub(ver.palabras_docx);
         let sobran = ver.palabras_docx.saturating_sub(esperadas);
         if faltan > tolerancia {
@@ -1737,7 +1833,77 @@ fn convertir_pdf_a_word_interno(
         } else {
             vis.media
         };
+        // (v0.87, R135) Con texto de artefacto descartado la
+        // similitud no puede ser 100%: se topa en 99,9. El descarte
+        // es legítimo y va declarado con su conteo en el reporte;
+        // la nota mide lo que llegó, pero no puede fingir que no se
+        // quitó nada (antes: 100% sobre el documento mutilado).
+        if reporte.artefactos.descartados_palabras() > 0 {
+            reporte.visual_media = reporte.visual_media.min(99.9);
+        }
+        // (v0.91, R140) Denominador independiente: la nota se
+        // recalcula contra lo que el original declara (censo),
+        // no contra lo que la extracción conservó. Una página
+        // declarada sin contenido legible puntúa 0 (antes salía
+        // vacía en ambos lados y puntuaba 100: un truncado tras
+        // la página 1 daba similitud 100%), las que el árbol
+        // declara y no aparecieron cuentan en el denominador, y
+        // con pérdida parcial la nota se topa en 99,9.
+        let perdida = crate::verificacion::perdida_independiente(&pdf);
+        reporte.censo_paginas_perdidas = perdida.paginas_perdidas.clone();
+        let puntuaciones: Vec<(u32, f32)> = vis
+            .paginas
+            .iter()
+            .map(|pv| (pv.pagina, pv.puntuacion))
+            .collect();
+        reporte.visual_media = crate::verificacion::nota_con_denominador_independiente(
+            reporte.visual_media,
+            vis.global,
+            &puntuaciones,
+            &perdida,
+        );
         reporte.visual_peor_paginas = vis.peor;
+        for numero in &perdida.paginas_perdidas {
+            if !reporte
+                .visual_peor_paginas
+                .iter()
+                .any(|pv| pv.pagina == *numero)
+            {
+                reporte.visual_peor_paginas.push(
+                    crate::verificacion_visual::PaginaVisual {
+                        pagina: *numero,
+                        puntuacion: 0.0,
+                        perdida_independiente: true,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        reporte
+            .visual_peor_paginas
+            .sort_by(|a, b| a.puntuacion.partial_cmp(&b.puntuacion).unwrap_or(std::cmp::Ordering::Equal));
+        if !perdida.paginas_perdidas.is_empty() || perdida.paginas_faltantes_arbol > 0 {
+            let lista: Vec<String> = perdida
+                .paginas_perdidas
+                .iter()
+                .map(|n| n.to_string())
+                .collect();
+            reporte.avisos.push(format!(
+                "Verificación (denominador independiente): el original declara {} página(s) y {} no aportaron contenido legible{}: su contenido no está en el Word y la similitud se calculó con esas páginas puntuando 0, no sobre lo conservado.",
+                perdida.denominador_paginas,
+                perdida.paginas_perdidas.len() + perdida.paginas_faltantes_arbol,
+                if lista.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (pág. {})", lista.join(", "))
+                }
+            ));
+        } else if perdida.perdida_parcial && !pdf.censo.eof_presente {
+            reporte.avisos.push(
+                "Verificación (denominador independiente): el archivo no trae su marca %%EOF final y puede estar truncado; la similitud se topó en 99,9% porque no se puede certificar que el original esté completo."
+                    .to_string(),
+            );
+        }
         reporte.visual_global = vis.global;
         reporte.visual_segmentos = vis.segmentos;
         // (v0.76, R79) Similitud baja = aviso declarado: qué pasa
@@ -1794,6 +1960,19 @@ fn convertir_pdf_a_word_interno(
             );
             reporte.avisos.push(format!(
                 "Página {}: el contenido estaba dañado o era demasiado complejo y se procesó solo en parte; puede faltar texto.",
+                p.numero
+            ));
+        }
+        // Cota global de memoria (v0.95, R150): degradación
+        // declarada, nunca silencio ni muerte por OOM.
+        if p.cota_memoria {
+            log_aviso(
+                Some(CodigoError::LimiteRecurso),
+                &format!("página {}", p.numero),
+                "se alcanzó la cota de memoria del motor y el resto del contenido de la página no se procesó; puede faltar texto",
+            );
+            reporte.avisos.push(format!(
+                "Página {}: se alcanzó la cota de memoria del motor (elementos y texto por página y por documento, contra bombas de operadores) y el resto del contenido de la página no se procesó; puede faltar texto.",
                 p.numero
             ));
         }

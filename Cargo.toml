@@ -1,7 +1,10 @@
 [package]
 name = "nwish"
-version = "0.86.0"
+version = "0.97.0"
 edition = "2021"
+# Suelo real (v0.95): hayro-ccitt 0.5 y hayro-jbig2 0.4
+# declaran rust-version 1.92.
+rust-version = "1.92"
 description = "Nwish: motor offline de conversión Word (.docx) a PDF y PDF a Word para Amaranto, en Rust"
 license = "Apache-2.0"
 
@@ -42,3 +45,6 @@ aes = "=0.8.4"
 [profile.release]
 opt-level = 2
 
+
+[dev-dependencies]
+zip = "2"

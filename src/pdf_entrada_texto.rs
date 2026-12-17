@@ -4,6 +4,7 @@
 //! cambia la visibilidad a `pub(crate)` y los imports.
 
 use lopdf::{Document, Object};
+use crate::pdf_entrada::ClaseArtefacto;
 use crate::pdf_entrada_color::EspacioColorResuelto;
 use crate::pdf_entrada_filtros::descomprimir_stream;
 use crate::pdf_reparacion::{dict_get, nombre_a_str, resolver};
@@ -1323,11 +1324,25 @@ pub(crate) enum Token {
 pub(crate) struct Tokenizador<'a> {
     datos: &'a [u8],
     pos: usize,
+    /// Algún token se recortó por la cota de memoria (v0.95,
+    /// R150): cadena, arreglo o anidamiento enormes. El
+    /// intérprete lo lee y declara la degradación.
+    pub(crate) truncado: bool,
+    /// Profundidad de arreglos/diccionarios anidados (R150):
+    /// `[[[[...` recursaría hasta agotar la pila del proceso.
+    profundidad: usize,
 }
+
+/// Topes del tokenizador (v0.95, R150): un token legítimo de un
+/// content stream es una cadena de una línea o un arreglo TJ de
+/// una línea; estos topes quedan órdenes de magnitud por encima.
+const MAX_CADENA_TOKEN: usize = 1_048_576;
+const MAX_ITEMS_ARREGLO: usize = 262_144;
+const MAX_PROFUNDIDAD_TOKEN: usize = 64;
 
 impl<'a> Tokenizador<'a> {
     pub(crate) fn nuevo(datos: &'a [u8]) -> Self {
-        Tokenizador { datos, pos: 0 }
+        Tokenizador { datos, pos: 0, truncado: false, profundidad: 0 }
     }
 
     /// Posición actual (byte) en el contenido y acceso a los datos
@@ -1379,18 +1394,35 @@ impl<'a> Tokenizador<'a> {
             b'(' => Some(Token::Cadena(self.leer_cadena_literal())),
             b'<' => {
                 if self.pos + 1 < self.datos.len() && self.datos[self.pos + 1] == b'<' {
-                    self.pos += 2;
+                    if self.profundidad >= MAX_PROFUNDIDAD_TOKEN {
+                        // Cota de memoria (R150): anidamiento
+                        // patológico; se consume el `<<` y se
+                        // declara, sin recursar más.
+                        self.truncado = true;
+                        self.pos += 2;
+                        return Some(Token::Numero(0.0));
+                    }
                     // Diccionario << ... >>: se parsean sus entradas
                     // (v0.14: las propiedades de BDC traen aquí el
                     // /MCID del contenido marcado).
-                    Some(Token::Dict(self.leer_diccionario()))
+                    self.pos += 2;
+                    self.profundidad += 1;
+                    let entradas = self.leer_diccionario();
+                    self.profundidad -= 1;
+                    return Some(Token::Dict(entradas));
                 } else {
                     self.pos += 1;
                     let mut hex = Vec::new();
                     while self.pos < self.datos.len() && self.datos[self.pos] != b'>' {
                         let ch = self.datos[self.pos];
                         if !(ch as char).is_whitespace() {
-                            hex.push(ch);
+                            // Cota de memoria (R150): se consume
+                            // el resto sin almacenarlo.
+                            if hex.len() < 2 * MAX_CADENA_TOKEN {
+                                hex.push(ch);
+                            } else {
+                                self.truncado = true;
+                            }
                         }
                         self.pos += 1;
                     }
@@ -1409,7 +1441,14 @@ impl<'a> Tokenizador<'a> {
                 }
             }
             b'[' => {
+                if self.profundidad >= MAX_PROFUNDIDAD_TOKEN {
+                    // Cota de memoria (R150): ver diccionario.
+                    self.truncado = true;
+                    self.pos += 1;
+                    return Some(Token::Numero(0.0));
+                }
                 self.pos += 1;
+                self.profundidad += 1;
                 let mut items = Vec::new();
                 loop {
                     self.salta_espacios_y_comentarios();
@@ -1421,10 +1460,19 @@ impl<'a> Tokenizador<'a> {
                         break;
                     }
                     match self.siguiente() {
-                        Some(t) => items.push(t),
+                        // Cota de memoria (R150): se consume el
+                        // resto del arreglo sin almacenarlo.
+                        Some(t) => {
+                            if items.len() < MAX_ITEMS_ARREGLO {
+                                items.push(t)
+                            } else {
+                                self.truncado = true;
+                            }
+                        }
                         None => break,
                     }
                 }
+                self.profundidad -= 1;
                 Some(Token::Array(items))
             }
             b'/' => {
@@ -1571,6 +1619,13 @@ impl<'a> Tokenizador<'a> {
         let mut out = Vec::new();
         let mut nivel = 1;
         while self.pos < self.datos.len() && nivel > 0 {
+            // Cota de memoria (R150): la cadena se sigue
+            // consumiendo hasta su cierre, pero no se almacena
+            // más allá del tope (la capacidad queda acotada).
+            if out.len() > MAX_CADENA_TOKEN {
+                out.truncate(MAX_CADENA_TOKEN);
+                self.truncado = true;
+            }
             let c = self.datos[self.pos];
             match c {
                 b'(' => {
@@ -1678,11 +1733,21 @@ impl<'a> Tokenizador<'a> {
                     let op_len = sufijo.len() - 1; // sin el espacio
                     self.pos = inicio_contenido + (fin_linea - op_len);
                     linea = &linea[..linea.len() - sufijo.len()];
-                    return procesar_escapes_cadena(linea);
+                    let mut r = procesar_escapes_cadena(linea);
+                    if r.len() > MAX_CADENA_TOKEN {
+                        r.truncate(MAX_CADENA_TOKEN);
+                        self.truncado = true;
+                    }
+                    return r;
                 }
             }
             self.pos = inicio_contenido + fin_linea;
-            return procesar_escapes_cadena(linea);
+            let mut r = procesar_escapes_cadena(linea);
+            if r.len() > MAX_CADENA_TOKEN {
+                r.truncate(MAX_CADENA_TOKEN);
+                self.truncado = true;
+            }
+            return r;
         }
         out
     }
@@ -1817,7 +1882,14 @@ pub(crate) struct EstadoTexto {
     pub(crate) th: f32,   // escala horizontal (%)
     pub(crate) tl: f32,   // interlineado
     pub(crate) en_texto: bool,
-    pub(crate) artefacto: i32,
+    /// Pila de bloques de contenido marcado (v0.87, R135): cada
+    /// BDC/BMC apila Some(clase) si su etiqueta es /Artifact y None
+    /// si es otro bloque; cada EMC desapila exactamente uno. La
+    /// clase vigente es el Some más interior. Antes era un contador
+    /// que cualquier EMC decrementaba: cerrar un /Span anidado en
+    /// un artefacto filtraba el resto del artefacto al cuerpo, y
+    /// Header/Footer se descartaban igual que la decoración.
+    pub(crate) pila_artefacto: Vec<Option<ClaseArtefacto>>,
     pub(crate) tx: f32, // posición acumulada en el renglón actual (espacio de texto)
     /// Posición vertical acumulada (v0.17, WMode 1): en escritura
     /// vertical el texto avanza hacia abajo, no a la derecha; es el
@@ -1872,7 +1944,7 @@ impl EstadoTexto {
             th: 100.0,
             tl: 0.0,
             en_texto: false,
-            artefacto: 0,
+            pila_artefacto: Vec::new(),
             tx: 0.0,
             ty: 0.0,
             color_texto: (0.0, 0.0, 0.0),

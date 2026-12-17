@@ -16,8 +16,16 @@ use std::io::Cursor;
 /// Resultado de la verificación.
 #[derive(Debug, Default)]
 pub struct Verificacion {
-    /// Palabras del PDF (fragmentos extraídos, sin contar artefactos).
+    /// Palabras del PDF: fragmentos del cuerpo más las palabras de
+    /// artefacto descartadas (v0.87, R135), para que el denominador
+    /// no dé 100% sobre un documento al que se le quitó texto. El
+    /// encabezado/pie declarado no cuenta aquí: vive en la parte
+    /// header/footer del Word, que este conteo tampoco lee.
     pub palabras_pdf: usize,
+    /// Palabras de artefacto descartadas incluidas en palabras_pdf
+    /// (paginación, marca de agua, disposición): se restan de lo
+    /// esperado en el Word porque su descarte es declarado.
+    pub palabras_artefacto_descartadas: usize,
     /// Palabras del Word escrito (w:t de document.xml + footnotes.xml).
     pub palabras_docx: usize,
     /// Caracteres del texto del PDF (líneas reconstruidas, ver
@@ -172,10 +180,14 @@ fn contar_xml(
 pub(crate) fn lineas_texto_pagina(p: &PaginaExtraida, config: &Config) -> Vec<String> {
     // (v0.67, R47) Solo se quitan los fragmentos sin texto: el de
     // solo espacios es el espacio de palabra y delata el tracking.
+    // (v0.87, R135) El encabezado/pie declarado tampoco cuenta: en
+    // el Word vive en header/footer (que el conteo no lee) o, si no
+    // se levantó, es una línea repetida que la tolerancia cubre;
+    // contarlo por página inflaría el denominador con repeticiones.
     let mut frags: Vec<&Fragmento> = p
             .fragmentos
             .iter()
-            .filter(|f| !f.texto.is_empty())
+            .filter(|f| !f.texto.is_empty() && f.artefacto.is_none())
             .collect();
         let mut textos_lineas: Vec<String> = Vec::new();
         if p.rotacion == 90 || p.rotacion == 270 {
@@ -245,18 +257,23 @@ pub(crate) fn lineas_texto_pagina(p: &PaginaExtraida, config: &Config) -> Vec<St
                 }
             }
             for linea in &mut lineas {
-                linea.sort_by(|a, b| {
-                    a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
-                });
+                // (v0.90, R138/R139) Mismo orden de lectura que la
+                // reconstrucción (entrelazado por glifo y bidi
+                // intra-fragmento): si no, el verificador cuenta
+                // como palabras sueltas el saltillo y los dos
+                // puntos que el Word ya dejó en su sitio.
+                let mut linea: Vec<Fragmento> =
+                    linea.iter().map(|f| (*f).clone()).collect();
+                crate::lineas::ordenar_fragmentos_linea(&mut linea);
                 // (v0.67, R47) Tracking de la línea fuera del hueco;
                 // el hueco se mide con hueco_entre, como en
                 // corridas/texto_linea (también vale si la línea se
                 // lee al revés, RTL).
-                let seguimiento = crate::lineas::seguimiento_linea_refs(linea);
+                let seguimiento = crate::lineas::seguimiento_linea(&linea);
                 let mut texto = String::new();
                 for (k, f) in linea.iter().enumerate() {
                     if k > 0 {
-                        let prev = linea[k - 1];
+                        let prev = &linea[k - 1];
                         if crate::lineas::hueco_entre(prev, f)
                             > seguimiento + config.espacio_factor * f.tamano
                             && !texto.ends_with(char::is_whitespace)
@@ -385,7 +402,12 @@ pub fn verificar(
 ) -> Verificacion {
     let mut v = Verificacion::default();
     let (palabras, caracteres, espacios) = palabras_pdf(pdf, config);
-    v.palabras_pdf = palabras;
+    // (v0.87, R135) Denominador honesto: las palabras de artefacto
+    // descartadas cuentan como palabras del PDF. Sin esto, un PDF
+    // etiquetado al que se le quitaba el encabezado verificaba
+    // 18/18 y 100% sobre el documento mutilado.
+    v.palabras_artefacto_descartadas = pdf.artefactos.descartados_palabras();
+    v.palabras_pdf = palabras + v.palabras_artefacto_descartadas;
     v.caracteres_pdf = caracteres;
     v.espacios_pdf = espacios;
     v.marcadores_lista = listas;
@@ -434,6 +456,135 @@ pub fn verificar(
         }
     }
     v
+}
+
+/// Pérdida que el denominador independiente ve y el conteo de lo
+/// conservado no (v0.91, R140).
+#[derive(Debug, Default)]
+pub struct PerdidaIndependiente {
+    /// Páginas declaradas cuyo contenido no llegó legible
+    /// (flujos /Contents declarados y ninguno legible: truncado)
+    /// o a las que la extracción fue ciega (el censo cuenta
+    /// operadores de texto y no salió ni un fragmento, ni
+    /// invisible, ni oculto, ni campo). Puntúan 0 en la nota.
+    pub paginas_perdidas: Vec<u32>,
+    /// Páginas que el /Count del árbol declara y ni siquiera
+    /// aparecieron como objeto de página al leer.
+    pub paginas_faltantes_arbol: usize,
+    /// Denominador de páginas de la nota: el mayor de declaradas
+    /// en el árbol, totales y leídas. Nunca lo conservado.
+    pub denominador_paginas: usize,
+    /// Pérdida parcial de magnitud desconocida (contenido cortado
+    /// por el límite de tokens, glifos sin decodificar, imágenes
+    /// que no se pudieron convertir, o archivo sin %%EOF): la
+    /// nota se topa en 99,9, nunca 100%.
+    pub perdida_parcial: bool,
+}
+
+/// ¿Es una página perdida para el denominador independiente?
+/// Una página en blanco legítima (sin /Contents declarado, o con
+/// flujo legible vacío) no lo es; tampoco una de solo artefacto,
+/// invisible, capa oculta o formulario, cuyo descarte va
+/// declarado en el reporte.
+pub(crate) fn es_pagina_perdida(
+    censo: &crate::pdf_entrada::CensoPagina,
+    tiene_fragmentos: bool,
+    texto_invisible: usize,
+    contenido_oculto: usize,
+    tiene_campos: bool,
+) -> bool {
+    if tiene_fragmentos {
+        // La reparación recuperó el contenido aunque el censo
+        // del original no lo viera legible: no es pérdida.
+        return false;
+    }
+    if censo.flujos_declarados > 0 && censo.flujos_legibles == 0 {
+        return true;
+    }
+    censo.operaciones_texto > 0
+        && !tiene_fragmentos
+        && texto_invisible == 0
+        && contenido_oculto == 0
+        && !tiene_campos
+}
+
+/// Cruza el censo del original con lo extraído (v0.91, R140): lo
+/// que el original declara y no llegó, contado sin depender de
+/// lo que la reconstrucción conservó. Los descartes declarados
+/// de R135 (artefacto) ya entran en palabras_pdf; aquí entran
+/// las páginas enteras que el conteo de palabras ni veía.
+pub fn perdida_independiente(pdf: &PdfLeido) -> PerdidaIndependiente {
+    let denominador = pdf
+        .censo
+        .paginas_declaradas_arbol
+        .max(pdf.paginas_totales)
+        .max(pdf.paginas.len());
+    let mut perdida = PerdidaIndependiente {
+        paginas_faltantes_arbol: denominador.saturating_sub(pdf.paginas.len()),
+        denominador_paginas: denominador,
+        perdida_parcial: !pdf.censo.eof_presente,
+        ..PerdidaIndependiente::default()
+    };
+    for censo in &pdf.censo.paginas {
+        let pagina = pdf.paginas.iter().find(|p| p.numero == censo.numero);
+        let (fragmentos, invisible, oculto, campos) = match pagina {
+            Some(p) => (
+                p.fragmentos.iter().any(|f| !f.texto.trim().is_empty()),
+                p.texto_invisible,
+                p.contenido_oculto,
+                p.tiene_campos,
+            ),
+            None => (false, 0, 0, false),
+        };
+        if es_pagina_perdida(censo, fragmentos, invisible, oculto, campos) {
+            perdida.paginas_perdidas.push(censo.numero);
+        }
+    }
+    if pdf.paginas.iter().any(|p| {
+        p.contenido_truncado || p.cota_memoria || p.glifos_sin_decodificar > 0 || !p.imagenes_fallidas.is_empty()
+    }) {
+        perdida.perdida_parcial = true;
+    }
+    perdida
+}
+
+/// Nota de similitud con denominador independiente (v0.91,
+/// R140): las páginas perdidas puntúan 0 y las que el árbol
+/// declara y no aparecieron también; el denominador es el del
+/// censo, no el de las páginas que salieron. En modo global (sin
+/// segmento por página) la media se escala por la fracción de
+/// páginas legibles del denominador. Con pérdida parcial la nota
+/// se topa en 99,9: nunca 100% si hubo pérdida sin declarar.
+/// Sin pérdida, la nota queda intacta (una página en blanco
+/// legítima sigue puntuando 100 en ambos lados).
+pub fn nota_con_denominador_independiente(
+    media: f32,
+    global: bool,
+    puntuaciones: &[(u32, f32)],
+    perdida: &PerdidaIndependiente,
+) -> f32 {
+    let denominador = perdida.denominador_paginas;
+    if denominador == 0 {
+        return media;
+    }
+    let perdidas = perdida.paginas_perdidas.len() + perdida.paginas_faltantes_arbol;
+    let mut nota = if perdidas == 0 {
+        media
+    } else if global || puntuaciones.is_empty() {
+        let legibles = denominador.saturating_sub(perdidas);
+        media * legibles as f32 / denominador as f32
+    } else {
+        let suma: f32 = puntuaciones
+            .iter()
+            .filter(|(numero, _)| !perdida.paginas_perdidas.contains(numero))
+            .map(|(_, p)| *p)
+            .sum();
+        suma / denominador as f32
+    };
+    if perdidas > 0 || perdida.perdida_parcial {
+        nota = nota.min(99.9);
+    }
+    nota
 }
 
 #[cfg(test)]
@@ -562,6 +713,8 @@ mod pruebas_tracking_r47 {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -580,6 +733,7 @@ mod pruebas_tracking_r47 {
             imagenes_fallidas: vec![],
             texto_rotado: false,
             contenido_truncado: false,
+            cota_memoria: false,
             uso_fuente_defecto: false,
             glifos_sin_decodificar: 0,
             reglas_horizontales: vec![],
@@ -593,6 +747,7 @@ mod pruebas_tracking_r47 {
             anotaciones: vec![],
             fuentes_mapeadas: vec![],
             contenido_oculto: 0,
+            artefactos: Default::default(),
             destinos_enlace: vec![],
             dibujos_agrupados: 0,
             racimos_dibujos: 0,
@@ -638,5 +793,123 @@ mod pruebas_tracking_r47 {
         let lineas = lineas_texto_pagina(&p, &Config::default());
         assert_eq!(lineas, vec!["Hola mundo".to_string()]);
         assert_eq!(palabras_pagina(&p, &Config::default()), 2);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_denominador_independiente_r140 {
+    use super::*;
+    use crate::pdf_entrada::{contar_operaciones_censo, CensoPagina};
+
+    fn perdida(perdidas: Vec<u32>, faltantes: usize, denominador: usize, parcial: bool) -> PerdidaIndependiente {
+        PerdidaIndependiente {
+            paginas_perdidas: perdidas,
+            paginas_faltantes_arbol: faltantes,
+            denominador_paginas: denominador,
+            perdida_parcial: parcial,
+        }
+    }
+
+    #[test]
+    fn r140_truncado_global_no_da_100() {
+        // El caso de la auditoría: 3 páginas declaradas, 2 sin
+        // contenido legible, media de lo conservado 100%. Con
+        // denominador independiente la nota es 33,3, no 100.
+        let p = perdida(vec![2, 3], 0, 3, true);
+        let nota = nota_con_denominador_independiente(100.0, true, &[(1, 100.0)], &p);
+        assert!((nota - 33.333).abs() < 0.01, "nota {nota}");
+    }
+
+    #[test]
+    fn r140_pagina_perdida_puntua_cero_por_pagina() {
+        // Por página: la perdida no puntúa 100 por estar vacía en
+        // ambos lados; puntúa 0 y el denominador es el declarado.
+        let p = perdida(vec![2], 0, 3, false);
+        let nota = nota_con_denominador_independiente(
+            100.0,
+            false,
+            &[(1, 100.0), (2, 100.0), (3, 90.0)],
+            &p,
+        );
+        assert!((nota - 63.333).abs() < 0.01, "nota {nota}");
+    }
+
+    #[test]
+    fn r140_faltantes_del_arbol_cuentan_en_el_denominador() {
+        // El /Count declara 4 y solo aparecieron 3 objetos de
+        // página: la que falta también baja la nota.
+        let p = perdida(vec![], 1, 4, false);
+        let nota = nota_con_denominador_independiente(100.0, true, &[], &p);
+        assert!((nota - 75.0).abs() < 0.01, "nota {nota}");
+    }
+
+    #[test]
+    fn r140_perdida_parcial_topa_en_99_9() {
+        // Sin páginas perdidas pero con pérdida parcial (sin
+        // %%EOF, glifos sin decodificar...): nunca 100%.
+        let p = perdida(vec![], 0, 3, true);
+        let nota = nota_con_denominador_independiente(100.0, false, &[(1, 100.0)], &p);
+        assert!((nota - 99.9).abs() < 0.01, "nota {nota}");
+    }
+
+    #[test]
+    fn r140_sin_perdida_la_nota_queda_intacta() {
+        // Página en blanco legítima incluida: sin pérdida la nota
+        // no se mueve, 100 sigue siendo 100.
+        let p = perdida(vec![], 0, 3, false);
+        assert_eq!(nota_con_denominador_independiente(100.0, false, &[(1, 100.0)], &p), 100.0);
+        assert_eq!(nota_con_denominador_independiente(87.5, true, &[], &p), 87.5);
+    }
+
+    #[test]
+    fn r140_es_pagina_perdida_distingue_blanco_y_truncado() {
+        let truncada = CensoPagina {
+            numero: 2,
+            flujos_declarados: 1,
+            flujos_legibles: 0,
+            operaciones_texto: 0,
+            operaciones_imagen: 0,
+        };
+        assert!(es_pagina_perdida(&truncada, false, 0, 0, false));
+        // Si la reparación recuperó fragmentos, no es pérdida.
+        assert!(!es_pagina_perdida(&truncada, true, 0, 0, false));
+        // Blanco legítima: sin /Contents declarado.
+        let blanco = CensoPagina { numero: 2, ..CensoPagina::default() };
+        assert!(!es_pagina_perdida(&blanco, false, 0, 0, false));
+        // Flujo legible vacío: blanco con contenido declarado.
+        let vacia = CensoPagina {
+            numero: 2,
+            flujos_declarados: 1,
+            flujos_legibles: 1,
+            ..CensoPagina::default()
+        };
+        assert!(!es_pagina_perdida(&vacia, false, 0, 0, false));
+        // Ciega: el censo ve texto y la extracción no sacó nada.
+        let ciega = CensoPagina {
+            numero: 2,
+            flujos_declarados: 1,
+            flujos_legibles: 1,
+            operaciones_texto: 10,
+            operaciones_imagen: 0,
+        };
+        assert!(es_pagina_perdida(&ciega, false, 0, 0, false));
+        // Pero si el descarte va declarado (invisible, oculto,
+        // formulario o fragmentos de artefacto) no es pérdida.
+        assert!(!es_pagina_perdida(&ciega, true, 0, 0, false));
+        assert!(!es_pagina_perdida(&ciega, false, 3, 0, false));
+        assert!(!es_pagina_perdida(&ciega, false, 0, 2, false));
+        assert!(!es_pagina_perdida(&ciega, false, 0, 0, true));
+    }
+
+    #[test]
+    fn r140_censo_cuenta_operadores_sin_decodificar() {
+        // Tj/TJ/Do cuentan; lo que va dentro de una cadena no, y
+        // los datos de una imagen en línea tampoco.
+        let flujo = b"BT /F1 12 Tf (Hola Tj Do mundo) Tj [(a) 10 (b)] TJ ET /Im0 Do";
+        assert_eq!(contar_operaciones_censo(flujo), (2, 1));
+        let con_inline = b"BI /W 1 /H 1 ID \x00Tj Do\xff EI BT (x) Tj ET";
+        assert_eq!(contar_operaciones_censo(con_inline), (1, 0));
+        let hex = b"BT <486f6c61> Tj ET % Tj Do\n";
+        assert_eq!(contar_operaciones_censo(hex), (1, 0));
     }
 }

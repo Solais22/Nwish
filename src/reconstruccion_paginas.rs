@@ -42,6 +42,7 @@ pub(crate) fn partir_pliego(pagina: &PaginaExtraida) -> (PaginaExtraida, PaginaE
     // Contadores de la página: en la primera mitad, para no duplicar
     // los totales del reporte.
     der.contenido_oculto = 0;
+    der.artefactos = Default::default();
     der.dibujos_agrupados = 0;
     der.racimos_dibujos = 0;
     der.texto_invisible = 0;
@@ -95,7 +96,7 @@ pub(crate) fn partir_pliego(pagina: &PaginaExtraida) -> (PaginaExtraida, PaginaE
         .filter_map(|r| {
             let x1 = r.x1.min(mitad);
             if x1 > r.x0 {
-                Some(ReglaHorizontal { y: r.y, x0: r.x0, x1 })
+                Some(ReglaHorizontal { y: r.y, x0: r.x0, x1 , color: r.color, grosor_pt: r.grosor_pt })
             } else {
                 None
             }
@@ -111,7 +112,7 @@ pub(crate) fn partir_pliego(pagina: &PaginaExtraida) -> (PaginaExtraida, PaginaE
             let x0 = r.x0.max(mitad) - mitad;
             let x1 = r.x1 - mitad;
             if x1 > x0 {
-                Some(ReglaHorizontal { y: r.y, x0, x1 })
+                Some(ReglaHorizontal { y: r.y, x0, x1 , color: r.color, grosor_pt: r.grosor_pt })
             } else {
                 None
             }
@@ -546,6 +547,7 @@ pub(crate) fn partir_imposicion(
     // Contadores de la página: en la primera mitad, para no duplicar
     // los totales del reporte (igual que partir_pliego).
     der.contenido_oculto = 0;
+    der.artefactos = Default::default();
     der.dibujos_agrupados = 0;
     der.racimos_dibujos = 0;
     der.texto_invisible = 0;
@@ -795,7 +797,7 @@ pub(crate) fn partir_imposicion(
         .iter()
         .filter_map(|r| {
             recortar_horizontal(r.x0, r.y, r.x1, false)
-                .map(|(x0, y, x1)| ReglaHorizontal { y, x0, x1 })
+                .map(|(x0, y, x1)| ReglaHorizontal { y, x0, x1 , color: r.color, grosor_pt: r.grosor_pt })
         })
         .collect();
     der.reglas_horizontales = pagina
@@ -803,7 +805,7 @@ pub(crate) fn partir_imposicion(
         .iter()
         .filter_map(|r| {
             recortar_horizontal(r.x0, r.y, r.x1, true)
-                .map(|(x0, y, x1)| ReglaHorizontal { y, x0, x1 })
+                .map(|(x0, y, x1)| ReglaHorizontal { y, x0, x1 , color: r.color, grosor_pt: r.grosor_pt })
         })
         .collect();
     izq.lineas_finas = pagina
@@ -856,7 +858,7 @@ pub(crate) fn partir_imposicion(
                 return None;
             }
             recortar_vertical(r.x, r.y0, r.y1, false)
-                .map(|(x, y0, y1)| ReglaVertical { x, y0, y1 })
+                .map(|(x, y0, y1)| ReglaVertical { x, y0, y1 , color: r.color, grosor_pt: r.grosor_pt })
         })
         .collect();
     der.reglas_verticales = pagina
@@ -867,7 +869,7 @@ pub(crate) fn partir_imposicion(
                 return None;
             }
             recortar_vertical(r.x, r.y0, r.y1, true)
-                .map(|(x, y0, y1)| ReglaVertical { x, y0, y1 })
+                .map(|(x, y0, y1)| ReglaVertical { x, y0, y1 , color: r.color, grosor_pt: r.grosor_pt })
         })
         .collect();
     // Dibujos: por el centro de su caja (las polilíneas del dibujo

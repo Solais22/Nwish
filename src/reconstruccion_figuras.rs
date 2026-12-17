@@ -1171,7 +1171,7 @@ pub(crate) fn recoger_texto_en_formas(
             // (v0.77, R82) Centrado medido: si el centro del texto
             // coincide con el centro de la forma (±3 pt), el
             // párrafo dentro va centrado aunque el de origen no lo
-            // trajera marcado (un nombre salía 7–12 pt a la
+            // trajera marcado (Betsabé salía 7–12 pt a la
             // izquierda dentro de su cápsula).
             let centrado = centrado
                 || ((x0 + x1) / 2.0 - (x_pt + ancho_pt / 2.0)).abs() <= 3.0;
@@ -1690,6 +1690,7 @@ pub(crate) fn recoger_nombres_en_cajas(
                         ancla_parrafo: false,
                         anclado: true,
                         espacio_antes_pt: 0.0,
+                        radio_pt: 0.0,
                     }
                 })
                 .collect()
@@ -2313,6 +2314,7 @@ pub(crate) fn anclar_rotulos_diagrama(
             ancla_parrafo: false,
             anclado: true,
             espacio_antes_pt: 0.0,
+            radio_pt: 0.0,
         };
         anclados += 1;
     }
@@ -2583,6 +2585,7 @@ pub(crate) fn recoger_etiquetas_en_dibujos(
                     ancla_parrafo: false,
                     anclado: true,
                     espacio_antes_pt: 0.0,
+                    radio_pt: 0.0,
                 };
                 let y_cuadro = base - tam;
                 cuadros.push((cuadro, y_cuadro));
@@ -2976,6 +2979,57 @@ pub(crate) fn anclar_a_parrafo(
         // siguiente va debajo de ellas (ver el comentario de la
         // función). El hueco se mide hasta ese bloque, con mínimo
         // del alto de las fotos.
+        // (v0.94, R147) Fondo vacío en banda propia: qué pasa —
+        // una forma rellena sin texto encima, anclada a párrafo
+        // como fondo (detras), no reservaba nada (pie_foto la
+        // excluye) y su hueco anterior medido nunca se pagaba: la
+        // forma salía desplazada hacia arriba, pegada al bloque
+        // anterior, y el hueco se compensaba en el antes del
+        // párrafo siguiente. Por qué es general: si ningún texto
+        // fluye sobre el fondo (sin_fondos_con_texto), el bloque
+        // siguiente va debajo de su pie y trae antes medido
+        // (≥4 pt), no es el fondo de un panel: es una figura en
+        // su banda y reserva como las demás (R114 paga su antes
+        // delante del portador).
+        let pie_fotos = pie_fotos.or_else(|| {
+            if pagina_diagrama || !sin_fondos_con_texto || j >= bloques.len() {
+                return None;
+            }
+            let antes = match &bloques[i].0 {
+                Bloque::Forma {
+                    ancla_parrafo: true,
+                    espacio_antes_pt,
+                    ..
+                } => *espacio_antes_pt,
+                _ => 0.0,
+            };
+            if antes < 4.0 {
+                return None;
+            }
+            let pie_fondo = (i..j)
+                .filter_map(|k| match &bloques[k].0 {
+                    Bloque::Forma {
+                        ancla_parrafo: true,
+                        detras: true,
+                        texto_dentro,
+                        y_pt,
+                        alto_pt,
+                        ..
+                    // y_pt ya es dy desde la racha (paso 1):
+                    // el pie en coordenadas de página es
+                    // y_racha + dy + alto.
+                    } if texto_dentro.is_empty() => {
+                        Some(y_racha + *y_pt + *alto_pt)
+                    }
+                    _ => None,
+                })
+                .fold(None, |a: Option<f32>, p| Some(a.map_or(p, |x: f32| x.max(p))))?;
+            if bloques[j].1 >= pie_fondo {
+                Some(pie_fondo)
+            } else {
+                None
+            }
+        });
         if let Some(pie) = pie_fotos {
             if j < bloques.len() {
                 let y_siguiente = bloques[j].1;
@@ -4905,6 +4959,8 @@ mod pruebas_marca_produccion {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -5084,6 +5140,8 @@ mod pruebas {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -5116,6 +5174,7 @@ mod pruebas {
             encabezado: Some(vec![celda_sombreada("1F4E79"); 5]),
             filas: vec![vec![crate::documento_logico::Celda::vacia(); 5]],
             con_bordes: true,
+            bordes_medidos: None,
             titulo: None,
             medidas_fila: vec![(100.0, 1, 10.0), (119.0, 1, 10.0)],
             relleno_vertical_pt: 8.0,
@@ -5273,6 +5332,8 @@ mod pruebas_topes_membrete {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -5291,6 +5352,7 @@ mod pruebas_topes_membrete {
             imagenes_fallidas: vec![],
             texto_rotado: false,
             contenido_truncado: false,
+            cota_memoria: false,
             uso_fuente_defecto: false,
             glifos_sin_decodificar: 0,
             reglas_horizontales: vec![],
@@ -5304,6 +5366,7 @@ mod pruebas_topes_membrete {
             anotaciones: vec![],
             fuentes_mapeadas: vec![],
             contenido_oculto: 0,
+            artefactos: Default::default(),
             destinos_enlace: vec![],
             dibujos_agrupados: 0,
             racimos_dibujos: 0,
@@ -5624,6 +5687,8 @@ mod pruebas_texto_en_formas {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -6019,6 +6084,8 @@ mod pruebas_etiquetas_en_dibujos {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -6282,6 +6349,7 @@ mod pruebas_etiquetas_en_dibujos {
                 inicios: [Some(4), None, None],
                 sangria_texto_pt: -1.0,
                 colgante_pt: -1.0,
+                vineta: None,
             });
         }
         let mut bloques: Vec<(Bloque, f32)> = vec![dibujo(60.0, 80.0, 434.0, 242.0), (bloque, y)];

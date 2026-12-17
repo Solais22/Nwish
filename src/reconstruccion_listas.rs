@@ -73,6 +73,9 @@ pub(crate) struct Marcador {
     pub(crate) componentes: Vec<u32>,
     /// Caracteres del marcador (sin el espacio posterior).
     pub(crate) ancho: usize,
+    /// (v0.94, R149) Carácter de viñeta medido, normalizado
+    /// (F0B7→•, F0A7→▪, 0x7F→•); None en numeradas.
+    pub(crate) vineta: Option<char>,
 }
 
 pub(crate) fn romano_a_numero(s: &str) -> Option<u32> {
@@ -197,6 +200,11 @@ pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcad
                 valor: None,
                 componentes: Vec::new(),
                 ancho: 1,
+                vineta: Some(match primero {
+                    '\u{f0b7}' | '\u{7f}' => '•',
+                    '\u{f0a7}' => '▪',
+                    c => c,
+                }),
             });
         }
         return None;
@@ -243,6 +251,7 @@ pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcad
                             valor: componentes.last().copied(),
                             componentes: componentes.clone(),
                             ancho: idx + 1,
+                            vineta: None,
                         });
                     }
                 }
@@ -257,6 +266,7 @@ pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcad
                             valor: componentes.last().copied(),
                             componentes: componentes.clone(),
                             ancho: idx + 1,
+                            vineta: None,
                         });
                     }
                 }
@@ -291,6 +301,7 @@ pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcad
                     valor: digitos.parse().ok(),
                     componentes: digitos.parse().ok().into_iter().collect(),
                     ancho: i + 1,
+                    vineta: None,
                 });
             }
         }
@@ -310,6 +321,7 @@ pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcad
                     valor: Some(valor),
                     componentes: vec![valor],
                     ancho: 2,
+                    vineta: None,
                 });
             }
         }
@@ -337,6 +349,7 @@ pub(crate) fn marcador_de_linea(linea: &Linea, config: &Config) -> Option<Marcad
                     valor: romano_a_numero(&romano),
                     componentes: romano_a_numero(&romano).into_iter().collect(),
                     ancho: romano.len() + 1,
+                    vineta: None,
                 });
             }
         }
@@ -460,8 +473,17 @@ pub(crate) struct EstadoListas {
     /// startOverride por nivel). Se reinicia al empezar un grupo
     /// nuevo. (v0.60, R13)
     pub(crate) primeros: [Option<u32>; 3],
-    /// Siguiente numId para un grupo numerado nuevo (1 = viñetas).
+    /// Siguiente numId para un grupo nuevo (numerado o de viñetas:
+    /// desde v0.94, R149, cada grupo de viñetas lleva su numId para
+    /// conservar su marcador medido; el 1 queda para viñetas sin
+    /// medir de otros caminos).
     pub(crate) siguiente_num_id: u32,
+    /// (v0.94, R149) numId del grupo de viñetas actual (0 = ninguno).
+    pub(crate) ultimo_num_id_vineta: u32,
+    /// (v0.94, R149) Marcador medido por nivel del grupo actual:
+    /// si en el mismo nivel cambia el marcador («-» y luego
+    /// «▪» sin texto entre medias), es otra lista.
+    pub(crate) vinetas_nivel: [Option<char>; 9],
     /// x del marcador del primer ítem del grupo actual (para niveles).
     pub(crate) x_base: f32,
 }
@@ -628,6 +650,8 @@ mod pruebas_listas {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -898,6 +922,8 @@ mod pruebas_listas {
             ultimos_nivel: [Some(2), None, None],
             primeros: [Some(2), None, None],
             siguiente_num_id: 3,
+            ultimo_num_id_vineta: 0,
+            vinetas_nivel: [None; 9],
             x_base: 36.0,
         };
         let valido = |texto: &str, x: f32, estado: &EstadoListas| {

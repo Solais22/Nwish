@@ -96,6 +96,106 @@ pub(crate) fn encaja_elipse(p: &[(f32, f32)]) -> bool {
     })
 }
 
+/// (v0.73, R59; v0.94, R145) Radio de esquina medido de un
+/// contorno redondeado: si TODOS los puntos caen sobre un lado
+/// recto o sobre el arco de su esquina (±0,6 pt) con un mismo
+/// radio, devuelve ese radio en pt. Abstención (None) ante
+/// cualquier duda. `pts` sin el punto de cierre repetido y en
+/// coordenadas de la caja (0..ancho, 0..alto). Se exige evidencia
+/// de arco en las cuatro esquinas para no redondear un rectángulo
+/// de esquinas vivas, y se elige el radio de menor desviación.
+pub(crate) fn radio_esquina_medida(pts: &[(f32, f32)], ancho: f32, alto: f32) -> Option<f32> {
+    const TOL: f32 = 0.6;
+    if pts.len() < 12 || ancho <= 2.0 || alto <= 2.0 {
+        return None;
+    }
+    // La caja declarada debe ser la envolvente real del contorno.
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    if x0.abs() > TOL || y0.abs() > TOL || (x1 - ancho).abs() > TOL || (y1 - alto).abs() > TOL {
+        return None;
+    }
+    // Evidencia de arco: puntos que no están sobre ningún lado,
+    // repartidos en las cuatro esquinas.
+    let mut esquinas = [0usize; 4];
+    for &(x, y) in pts {
+        if x > TOL && x < ancho - TOL && y > TOL && y < alto - TOL {
+            let i = (x > ancho / 2.0) as usize + 2 * (y > alto / 2.0) as usize;
+            esquinas[i] += 1;
+        }
+    }
+    if esquinas.iter().any(|&n| n == 0) || esquinas.iter().sum::<usize>() < 8 {
+        return None;
+    }
+    // Desviación máxima de los puntos para un radio candidato:
+    // en zona de esquina, distancia al arco; fuera, distancia al
+    // lado más cercano.
+    let desviacion = |r: f32| -> f32 {
+        let mut peor = 0.0_f32;
+        for &(x, y) in pts {
+            let en_x = x < r - TOL || x > ancho - r + TOL;
+            let en_y = y < r - TOL || y > alto - r + TOL;
+            let d = if en_x && en_y {
+                let cx = if x < ancho / 2.0 { r } else { ancho - r };
+                let cy = if y < alto / 2.0 { r } else { alto - r };
+                (((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - r).abs()
+            } else {
+                x.min(ancho - x).min(y).min(alto - y).abs()
+            };
+            peor = peor.max(d);
+            if peor > TOL {
+                break;
+            }
+        }
+        peor
+    };
+    let r_max = ancho.min(alto) / 2.0;
+    if r_max < 1.0 {
+        return None;
+    }
+    // Barrido grueso (0,25 pt) y refinado (±0,25 en pasos de
+    // 0,05) alrededor del mejor: el radio que menos se desvía.
+    let mut mejor: Option<(f32, f32)> = None; // (desviación, radio)
+    let mut r = 1.0_f32;
+    while r <= r_max + 0.01 {
+        let d = desviacion(r.min(r_max));
+        if d <= TOL && mejor.is_none_or(|(bd, _)| d < bd) {
+            mejor = Some((d, r.min(r_max)));
+        }
+        r += 0.25;
+    }
+    let (_, r_grueso) = mejor?;
+    let mut r = (r_grueso - 0.25).max(0.5);
+    while r <= (r_grueso + 0.25).min(r_max) + 0.001 {
+        let d = desviacion(r);
+        if d <= TOL && mejor.is_none_or(|(bd, _)| d < bd - 0.001) {
+            mejor = Some((d, r));
+        }
+        r += 0.05;
+    }
+    mejor.map(|(_, r)| r)
+}
+
+/// (v0.74, R69) Escalera de sustitución a formas predefinidas:
+/// qué pasa — una forma libre custGeom se ve bien pero no es la
+/// forma editable de Word (no se le cambia el radio ni el tipo
+/// desde la galería); por qué — el PDF trae el contorno, no el
+/// tipo. Regla general: si el contorno encaja con una forma
+/// predefinida dentro de tolerancia medida, se emite el preset
+/// equivalente con su ajuste, conservando color de fondo, color
+/// y grosor de contorno y texto dentro (todo eso vive fuera de
+/// la geometría, en el mismo wps:wsp). Si ninguna encaja, forma
+/// libre como hoy; imagen solo último recurso declarado (R44).
+/// La pastilla (R59) es el rectángulo redondeado: preset
+/// roundRect con adj = radio / lado menor (en 100000avos, tope
+/// 50000 = estadio). Antes salía custGeom de 4 lados + 4 arcos
+/// (v0.73); el preset es la misma silueta y editable como forma.
+
 /// True si el camino es un rectángulo de esquinas redondeadas: la
 /// caja se llena casi entera (área del polígono ≥ 85% de la caja),
 /// los cuatro lados tienen un tramo recto que cubre ≥ 30% del lado
@@ -2075,6 +2175,8 @@ mod pruebas_logos {
             lang: None,
             campo_formulario: None,
             de_ocr: false,
+            artefacto: None,
+            glifos_x: Vec::new(),
         }
     }
 
@@ -2622,11 +2724,11 @@ mod pruebas_logos {
     }
 
     fn regla_h(y: f32, x0: f32, x1: f32) -> ReglaHorizontal {
-        ReglaHorizontal { y, x0, x1 }
+        ReglaHorizontal { y, x0, x1, color: None, grosor_pt: 0.0 }
     }
 
     fn regla_v(x: f32, y0: f32, y1: f32) -> ReglaVertical {
-        ReglaVertical { x, y0, y1 }
+        ReglaVertical { x, y0, y1, color: None, grosor_pt: 0.0 }
     }
 
     /// (v0.54, REGLA 1b) Teléfono de juguete: cuerpo oscuro
@@ -3235,11 +3337,11 @@ mod pruebas_formas_v051 {
     }
 
     fn regla_h(y: f32, x0: f32, x1: f32) -> ReglaHorizontal {
-        ReglaHorizontal { y, x0, x1 }
+        ReglaHorizontal { y, x0, x1, color: None, grosor_pt: 0.0 }
     }
 
     fn regla_v(x: f32, y0: f32, y1: f32) -> ReglaVertical {
-        ReglaVertical { x, y0, y1 }
+        ReglaVertical { x, y0, y1, color: None, grosor_pt: 0.0 }
     }
 
     fn linea_roja_demo() -> DibujoVectorial {

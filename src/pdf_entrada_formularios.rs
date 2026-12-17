@@ -7,7 +7,7 @@ use lopdf::{Dictionary, Document, Object};
 use std::collections::HashMap;
 use std::io::Cursor;
 use crate::pdf_reparacion::{dict_get, nombre_a_str, resolver};
-use crate::pdf_entrada::PaginaExtraida;
+use crate::pdf_entrada::{CensoIndependiente, ConteosArtefacto, PaginaExtraida};
 use crate::pdf_entrada_texto::{cadena_pdf_a_str, fecha_pdf_a_iso};
 use crate::pdf_entrada_filtros::descomprimir_stream;
 
@@ -17,20 +17,12 @@ pub struct PdfLeido {
     pub paginas: Vec<PaginaExtraida>,
     /// El PDF trae /Encrypt (v0.15, Paquete C).
     pub cifrado: bool,
-    /// Cifrado y ninguna contraseña funcionó: no se pudo leer nada del
-    /// contenido; `paginas` viene vacío y `paginas_totales` dice cuántas
-    /// páginas trae el PDF (sin leerlas).
-    pub cifrado_sin_contrasena: bool,
-    /// Cifrado sin contraseña que lo abra y el usuario indicó una con
-    /// --password que no funcionó (v0.44): distingue el aviso de
-    /// «la contraseña indicada no abrió el archivo» del de
-    /// «hace falta la contraseña».
-    pub cifrado_contrasena_indicada: bool,
-    /// Cifrado pero se abrió con una contraseña (la del usuario o una
-    /// de las conocidas). El contenido se leyó normal.
+    /// Cifrado y se abrió con la contraseña indicada (usuario o
+    /// propietario) o con la vacía de usuario (v0.89, R137: sin
+    /// clave válida la lectura devuelve error E006, no un
+    /// documento vacío). El contenido se leyó normal.
     pub cifrado_abierto: bool,
-    /// Páginas totales del PDF según su árbol de páginas (igual a
-    /// `paginas.len()` salvo en un cifrado sin contraseña).
+    /// Páginas totales del PDF según su árbol de páginas.
     pub paginas_totales: usize,
     /// Campos de formulario AcroForm del PDF (v0.15, Paquete C).
     pub campos: Vec<CampoFormulario>,
@@ -62,6 +54,10 @@ pub struct PdfLeido {
     pub tiene_javascript: bool,
     /// Fragmentos e imágenes descartados por estar en capas ocultas.
     pub contenido_oculto: usize,
+    /// Artefactos de todo el documento (v0.87, R135): encabezado/pie
+    /// declarados conservados y texto de artefacto descartado por
+    /// clase, sumado de las páginas.
+    pub artefactos: ConteosArtefacto,
     /// Fuentes reescritas a su gemela métrica en todo el documento:
     /// (familia del PDF, familia escrita), sin repetir.
     pub fuentes_mapeadas: Vec<(String, String)>,
@@ -90,6 +86,12 @@ pub struct PdfLeido {
     /// Tamaños de fuente usados como reserva para un Tf sin tamaño
     /// válido en todo el documento (v0.30): se avisan en el reporte.
     pub tamano_fuente_reserva: Vec<f32>,
+    /// Denominador independiente del verificador (v0.91, R140):
+    /// censo del original (páginas declaradas, flujos /Contents
+    /// declarados contra legibles, operadores de texto e imagen,
+    /// %%EOF) levantado antes de extraer, para que una página
+    /// perdida en un truncado no pueda puntuar 100%.
+    pub censo: CensoIndependiente,
     /// Metadatos del PDF (/Info + XMP, v0.17, Paquete D): van a las
     /// propiedades del .docx (core.xml).
     pub metadatos: MetadatosPdf,
